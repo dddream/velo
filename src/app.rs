@@ -36,13 +36,14 @@ use crate::ui::theme::{apply_theme, Palette};
 use crate::ui::toolbar::{show_toolbar, ToolbarState};
 use crate::ui::{AppAction, DragState};
 use crate::win;
+use crate::win::drives::DriveProbeUpdate;
 use crate::win::ole_drop::{DropZone, OleDropHost, OsDropEvent};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, Color32, CornerRadius, RichText};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct Toast {
@@ -62,9 +63,9 @@ pub struct VeloApp {
     next_tab_id: u64,
 
     drives: Vec<DriveInfo>,
-    drives_tx: Sender<Vec<DriveInfo>>,
-    drives_rx: Receiver<Vec<DriveInfo>>,
-    drives_refreshing: Arc<AtomicBool>,
+    drives_tx: Sender<DriveProbeUpdate>,
+    drives_rx: Receiver<DriveProbeUpdate>,
+    drives_in_flight: Arc<Mutex<HashSet<String>>>,
     last_watch_refresh: Instant,
     pending_watch_dirs: Vec<PathBuf>,
     dir_cache: DirCache,
@@ -129,9 +130,12 @@ impl VeloApp {
         let (watch_tx, watch_rx) = unbounded();
         let (bg_note_tx, bg_note_rx) = unbounded();
         let (drives_tx, drives_rx) = unbounded();
-        let drives_refreshing = Arc::new(AtomicBool::new(false));
+        let drives_in_flight = Arc::new(Mutex::new(HashSet::new()));
         let ops = FileOpsEngine::new(cc.egui_ctx.clone());
-        let drives = Vec::new();
+        let drives: Vec<DriveInfo> = win::drives::list_drives_fast(&[])
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect();
         let dirs_first = config.dirs_first;
 
         let mut next_tab_id = 1u64;
@@ -191,7 +195,7 @@ impl VeloApp {
             drives,
             drives_tx,
             drives_rx,
-            drives_refreshing,
+            drives_in_flight,
             last_watch_refresh: Instant::now() - Duration::from_secs(5),
             pending_watch_dirs: Vec::new(),
             dir_cache: DirCache::new(),
@@ -292,23 +296,22 @@ impl VeloApp {
         self.rebuild_active_view(pane, ctx);
     }
 
-    /// Refreshes mounted drive list & free space completely off the UI thread so sleeping HDDs
-    /// or slow network shares can never freeze the main window.
-    fn refresh_drives_async(&self, ctx: &egui::Context) {
-        if self.drives_refreshing.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let tx = self.drives_tx.clone();
-        let flag = Arc::clone(&self.drives_refreshing);
-        let ctx_bg = ctx.clone();
-        let _ = std::thread::Builder::new()
-            .name("velo-drives".to_string())
-            .spawn(move || {
-                let list = win::drives::list_drives();
-                let _ = tx.send(list);
-                flag.store(false, Ordering::SeqCst);
-                ctx_bg.request_repaint();
-            });
+    /// Stage 1: instantly updates mounted drive letters (< 0.5 ms, zero disk/network I/O).
+    /// Stage 2: queries labels & free space off the UI thread with isolated per-drive workers for
+    /// removable/network shares so an offline NAS/VPN drive can never hide C:\ or D:\.
+    fn refresh_drives_async(&mut self, ctx: &egui::Context) {
+        let fast = win::drives::list_drives_fast(&self.drives);
+        self.drives = fast.iter().map(|(d, _)| d.clone()).collect();
+        let targets: Vec<(String, u32)> = fast
+            .into_iter()
+            .map(|(d, dtype)| (d.root, dtype))
+            .collect();
+        win::drives::spawn_enrich_drives(
+            targets,
+            Arc::clone(&self.drives_in_flight),
+            self.drives_tx.clone(),
+            ctx.clone(),
+        );
     }
 
     fn release_watchers_under(&mut self, targets: &[PathBuf]) {
@@ -765,8 +768,16 @@ impl VeloApp {
             }
         }
 
-        while let Ok(updated_drives) = self.drives_rx.try_recv() {
-            self.drives = updated_drives;
+        while let Ok(upd) = self.drives_rx.try_recv() {
+            if let Some(slot) = self
+                .drives
+                .iter_mut()
+                .find(|d| d.root.eq_ignore_ascii_case(&upd.info.root))
+            {
+                if !upd.info.label.is_empty() || upd.info.total_bytes > 0 {
+                    *slot = upd.info;
+                }
+            }
         }
 
         let mut immediate_refresh_dirs: Vec<PathBuf> = Vec::new();
