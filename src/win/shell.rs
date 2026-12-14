@@ -1,10 +1,10 @@
 use crate::win::to_wide_null;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::UI::Shell::{
     SHFileOperationW, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
@@ -197,15 +197,21 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("無法開啟檔案總管: {}", e))
 }
 
-/// Moves one or more paths into the Windows Recycle Bin safely.
+/// Moves one or more paths into the Windows Recycle Bin safely (STA COM-initialized).
 pub fn move_to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
     }
 
+    // SHFileOperationW is a Shell STA API; initialize COM on worker threads to avoid Shell RPC hangs.
+    let hr = unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) };
+    let should_uninit = hr == 0 || hr == 1;
+
     let mut from_buf: Vec<u16> = Vec::new();
     for p in paths {
-        from_buf.extend(p.as_os_str().encode_wide());
+        let s = p.to_string_lossy();
+        let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        from_buf.extend(clean.encode_utf16());
         from_buf.push(0);
     }
     from_buf.push(0); // double-null terminated
@@ -222,6 +228,9 @@ pub fn move_to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
     };
 
     let code = unsafe { SHFileOperationW(&mut op) };
+    if should_uninit {
+        unsafe { CoUninitialize() };
+    }
     if code != 0 {
         return Err(format!("移至資源回收筒失敗 (錯誤碼 0x{:X})", code));
     }

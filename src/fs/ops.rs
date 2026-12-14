@@ -1,5 +1,5 @@
 use crate::fs::undo::UndoEntry;
-use crate::win::recycle::fast_recycle_batch;
+use crate::win::recycle::fast_recycle_batch_with_progress;
 use crate::win::{from_wide_null, to_long_win_path};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
@@ -233,6 +233,16 @@ impl FileOpsEngine {
         });
     }
 
+    pub fn has_active_ops(&self) -> bool {
+        let st = self.shared.lock().unwrap();
+        st.tasks.iter().any(|t| {
+            matches!(
+                t.status,
+                OpStatus::Queued | OpStatus::Running | OpStatus::Paused | OpStatus::WaitingConflict
+            )
+        })
+    }
+
     pub fn take_refresh_dirs(&self) -> Vec<PathBuf> {
         let mut st = self.shared.lock().unwrap();
         std::mem::take(&mut st.completed_refresh_dirs)
@@ -372,7 +382,9 @@ fn worker_loop(engine: Arc<FileOpsEngine>, queue_rx: Receiver<QueuedTask>, ctx: 
             OpKind::Move { sources, dest_dir } => {
                 run_copy_or_move(&engine, task.id, sources, dest_dir, true, &task.control, &ctx)
             }
-            OpKind::RecycleBin { paths } => run_recycle_bin(&engine, task.id, paths, &ctx),
+            OpKind::RecycleBin { paths } => {
+                run_recycle_bin(&engine, task.id, paths, &task.control, &ctx)
+            }
             OpKind::FastDelete { paths } => {
                 run_fast_delete(&engine, task.id, paths, &task.control, &ctx)
             }
@@ -424,17 +436,36 @@ fn run_recycle_bin(
     engine: &FileOpsEngine,
     id: u64,
     paths: &[PathBuf],
+    ctrl: &TaskControl,
     ctx: &egui::Context,
 ) -> Result<(), String> {
+    let total = paths.len() as u64;
     engine.update_task(
         id,
         |t| {
-            t.files_total = paths.len() as u64;
+            t.files_total = total;
             t.current_item = "正在極速移至資源回收筒…".to_string();
         },
         ctx,
     );
-    let outcome = fast_recycle_batch(paths)?;
+    let mut last_ui = Instant::now() - Duration::from_secs(1);
+    let outcome = fast_recycle_batch_with_progress(paths, &ctrl.cancelled, |done, path| {
+        if last_ui.elapsed() >= Duration::from_millis(80) || done as u64 == total {
+            last_ui = Instant::now();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            engine.update_task(
+                id,
+                |t| {
+                    t.files_done = done as u64;
+                    t.current_item = format!("{} ({}/{})", name, done, total);
+                },
+                ctx,
+            );
+        }
+    })?;
     if !outcome.fast_records.is_empty() {
         engine.push_undo_entry(UndoEntry::FastRecycle {
             records: outcome.fast_records,
@@ -443,7 +474,7 @@ fn run_recycle_bin(
     engine.update_task(
         id,
         |t| {
-            t.files_done = paths.len() as u64;
+            t.files_done = total;
         },
         ctx,
     );

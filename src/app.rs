@@ -59,6 +59,11 @@ pub struct VeloApp {
     next_tab_id: u64,
 
     drives: Vec<DriveInfo>,
+    drives_tx: Sender<Vec<DriveInfo>>,
+    drives_rx: Receiver<Vec<DriveInfo>>,
+    drives_refreshing: Arc<AtomicBool>,
+    last_watch_refresh: Instant,
+    pending_watch_dirs: Vec<PathBuf>,
     dir_cache: DirCache,
     dir_sizes: DirSizeCache,
     thumbnails: ThumbnailCache,
@@ -119,8 +124,10 @@ impl VeloApp {
         let (view_tx, view_rx) = unbounded();
         let (watch_tx, watch_rx) = unbounded();
         let (bg_note_tx, bg_note_rx) = unbounded();
+        let (drives_tx, drives_rx) = unbounded();
+        let drives_refreshing = Arc::new(AtomicBool::new(false));
         let ops = FileOpsEngine::new(cc.egui_ctx.clone());
-        let drives = win::drives::list_drives();
+        let drives = Vec::new();
         let dirs_first = config.dirs_first;
 
         let mut next_tab_id = 1u64;
@@ -176,6 +183,11 @@ impl VeloApp {
             },
             next_tab_id,
             drives,
+            drives_tx,
+            drives_rx,
+            drives_refreshing,
+            last_watch_refresh: Instant::now() - Duration::from_secs(5),
+            pending_watch_dirs: Vec::new(),
             dir_cache: DirCache::new(),
             dir_sizes: DirSizeCache::new(),
             thumbnails: ThumbnailCache::new(),
@@ -220,6 +232,7 @@ impl VeloApp {
             toast: None,
         };
 
+        app.refresh_drives_async(&cc.egui_ctx);
         app.trigger_scan_active_tab(PaneId::Left, false, &cc.egui_ctx);
         if app.config.dual_pane {
             app.trigger_scan_active_tab(PaneId::Right, false, &cc.egui_ctx);
@@ -270,6 +283,49 @@ impl VeloApp {
         }
         self.last_whale_resort = Instant::now();
         self.rebuild_active_view(pane, ctx);
+    }
+
+    /// Refreshes mounted drive list & free space completely off the UI thread so sleeping HDDs
+    /// or slow network shares can never freeze the main window.
+    fn refresh_drives_async(&self, ctx: &egui::Context) {
+        if self.drives_refreshing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let tx = self.drives_tx.clone();
+        let flag = Arc::clone(&self.drives_refreshing);
+        let ctx_bg = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("velo-drives".to_string())
+            .spawn(move || {
+                let list = win::drives::list_drives();
+                let _ = tx.send(list);
+                flag.store(false, Ordering::SeqCst);
+                ctx_bg.request_repaint();
+            });
+    }
+
+    fn release_watchers_under(&mut self, targets: &[PathBuf]) {
+        let should_release = |watched: &Path| {
+            let w_low = watched.to_string_lossy().to_ascii_lowercase();
+            targets.iter().any(|t| {
+                let t_low = t.to_string_lossy().to_ascii_lowercase();
+                w_low == t_low || w_low.starts_with(&format!("{}\\", t_low))
+            })
+        };
+        if self
+            .left_watcher
+            .as_ref()
+            .map_or(false, |w| should_release(w.watched_dir()))
+        {
+            self.left_watcher = None;
+        }
+        if self
+            .right_watcher
+            .as_ref()
+            .map_or(false, |w| should_release(w.watched_dir()))
+        {
+            self.right_watcher = None;
+        }
     }
 
     fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
@@ -702,20 +758,26 @@ impl VeloApp {
             }
         }
 
-        let mut dirs_to_refresh: Vec<PathBuf> = Vec::new();
+        while let Ok(updated_drives) = self.drives_rx.try_recv() {
+            self.drives = updated_drives;
+        }
+
+        let mut immediate_refresh_dirs: Vec<PathBuf> = Vec::new();
         while let Ok(we) = self.watch_rx.try_recv() {
-            if !dirs_to_refresh.iter().any(|d| d == &we.dir) {
-                dirs_to_refresh.push(we.dir);
+            if !self.pending_watch_dirs.iter().any(|d| d == &we.dir) {
+                self.pending_watch_dirs.push(we.dir);
             }
         }
 
         for entry in self.ops.take_undo_entries() {
             self.undo.push(entry);
         }
+        let mut had_op_completion = false;
         for d in self.ops.take_refresh_dirs() {
+            had_op_completion = true;
             self.dir_sizes.invalidate_under(&d);
-            if !dirs_to_refresh.iter().any(|x| x == &d) {
-                dirs_to_refresh.push(d);
+            if !immediate_refresh_dirs.iter().any(|x| x == &d) {
+                immediate_refresh_dirs.push(d);
             }
             self.cut_paths.clear();
         }
@@ -723,14 +785,38 @@ impl VeloApp {
         while let Ok((msg, is_err, refresh_dir)) = self.bg_note_rx.try_recv() {
             self.set_toast(msg, is_err);
             if let Some(d) = refresh_dir {
-                dirs_to_refresh.push(d);
+                had_op_completion = true;
+                if !immediate_refresh_dirs.iter().any(|x| x == &d) {
+                    immediate_refresh_dirs.push(d);
+                }
             }
         }
 
-        if !dirs_to_refresh.is_empty() {
-            self.refresh_matching_panes(&dirs_to_refresh, ctx);
-            self.shelf.retain_existing();
-            self.drives = win::drives::list_drives();
+        // Throttle watcher-driven rescans (especially during bulk delete/copy storms) so UI stays 144 FPS
+        if !self.pending_watch_dirs.is_empty() {
+            let min_gap = if self.ops.has_active_ops() {
+                Duration::from_millis(900)
+            } else {
+                Duration::from_millis(300)
+            };
+            if had_op_completion || self.last_watch_refresh.elapsed() >= min_gap {
+                self.last_watch_refresh = Instant::now();
+                for d in self.pending_watch_dirs.drain(..) {
+                    if !immediate_refresh_dirs.iter().any(|x| x == &d) {
+                        immediate_refresh_dirs.push(d);
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+        }
+
+        if !immediate_refresh_dirs.is_empty() {
+            self.refresh_matching_panes(&immediate_refresh_dirs, ctx);
+            if had_op_completion && !self.shelf.items.is_empty() {
+                self.shelf.retain_existing();
+            }
+            self.refresh_drives_async(ctx);
         }
 
         if self.last_clip_check.elapsed() >= Duration::from_millis(600) {
@@ -1245,7 +1331,7 @@ impl VeloApp {
                     self.trigger_scan_active_tab(pane, false, ctx);
                 }
                 AppAction::RefreshAll => {
-                    self.drives = win::drives::list_drives();
+                    self.refresh_drives_async(ctx);
                     self.trigger_scan_active_tab(PaneId::Left, false, ctx);
                     if self.config.dual_pane {
                         self.trigger_scan_active_tab(PaneId::Right, false, ctx);
@@ -1334,7 +1420,7 @@ impl VeloApp {
                     }
                 }
                 AppAction::OpenDriveSwitcher => {
-                    self.drives = win::drives::list_drives();
+                    self.refresh_drives_async(ctx);
                     let cur = self
                         .pane(self.config.active_pane)
                         .active()
@@ -1699,6 +1785,8 @@ impl VeloApp {
                 AppAction::DeleteToRecycleBin(pane) => {
                     let paths = self.pane(pane).active().selected_paths_ordered();
                     if !paths.is_empty() {
+                        self.release_watchers_under(&paths);
+                        self.pane_mut(pane).active_mut().selected.clear();
                         self.ops.enqueue(OpKind::RecycleBin { paths });
                         self.task_ui.drawer_open = true;
                     }
@@ -1706,6 +1794,7 @@ impl VeloApp {
                 AppAction::RequestFastDelete(pane) => {
                     let paths = self.pane(pane).active().selected_paths_ordered();
                     if !paths.is_empty() {
+                        self.release_watchers_under(&paths);
                         self.task_ui.confirm_fast_delete = Some((pane, paths));
                     }
                 }
@@ -1842,7 +1931,7 @@ impl VeloApp {
                     self.task_ui.drawer_open = !self.task_ui.drawer_open;
                 }
                 AppAction::RefreshDrives => {
-                    self.drives = win::drives::list_drives();
+                    self.refresh_drives_async(ctx);
                 }
                 AppAction::OpenQuickLook(pane) => {
                     let (entry, next_entry) = {

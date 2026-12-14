@@ -1,15 +1,18 @@
 use crate::win::shell::move_to_recycle_bin as shell_recycle_fallback;
-use crate::win::to_wide_null;
+use crate::win::{to_long_win_path, to_wide_null};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, HANDLE};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows_sys::Win32::Storage::FileSystem::{
+    GetDriveTypeW, GetFileAttributesW, MoveFileExW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, INVALID_FILE_ATTRIBUTES,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 const DRIVE_FIXED: u32 = 3;
@@ -154,9 +157,49 @@ fn local_drive_root(path: &Path) -> Option<PathBuf> {
     }
 }
 
+fn win_long_path_buf(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s.starts_with(r"\\?\") || s.len() < 240 {
+        return path.to_path_buf();
+    }
+    if let Some(unc) = s.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{}", unc))
+    } else {
+        PathBuf::from(format!(r"\\?\{}", s))
+    }
+}
+
+fn win_move_long(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_w = to_long_win_path(src);
+    let dst_w = to_long_win_path(dst);
+    let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+    if ok != 0 {
+        return Ok(());
+    }
+    // Retry once after stripping READONLY attribute if present
+    let attrs = unsafe { GetFileAttributesW(src_w.as_ptr()) };
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+        let cleared = attrs & !FILE_ATTRIBUTE_READONLY;
+        let next_attrs = if cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            cleared
+        };
+        unsafe {
+            SetFileAttributesW(src_w.as_ptr(), next_attrs);
+        }
+        let ok2 = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), 0) };
+        if ok2 != 0 {
+            return Ok(());
+        }
+    }
+    let code = unsafe { GetLastError() };
+    Err(format!("MoveFileExW 失敗 (Win32 錯誤碼 {})", code))
+}
+
 /// Attempts an O(1) one-step atomic rename into `<Drive>:\$Recycle.Bin\<UserSID>`
-/// with standard Windows 10/11 `$I` v2 metadata.
-/// Moving a 20,000-file folder takes < 1 ms instead of tens of seconds via SHFileOperationW.
+/// with standard Windows 10/11 `$I` v2 metadata and `\\?\` long-path support.
+/// Moving even multi-GB files or 20,000-file folders takes < 1 ms instead of stalling SHFileOperationW.
 pub fn try_fast_recycle_one(path: &Path) -> Result<RecycledRecord, String> {
     let sid = current_user_sid().ok_or_else(|| "無法取得目前使用者 SID".to_string())?;
     let drive_root = local_drive_root(path).ok_or_else(|| "非本機磁碟路徑".to_string())?;
@@ -183,7 +226,8 @@ pub fn try_fast_recycle_one(path: &Path) -> Result<RecycledRecord, String> {
         fs::create_dir_all(&user_bin).map_err(|e| format!("無法建立使用者回收筒目錄: {}", e))?;
     }
 
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let long_src = win_long_path_buf(path);
+    let meta = fs::symlink_metadata(&long_src).map_err(|e| e.to_string())?;
     let original_size = if meta.is_dir() { 0 } else { meta.len() };
     let ext_suffix = if meta.is_dir() {
         String::new()
@@ -208,12 +252,12 @@ pub fn try_fast_recycle_one(path: &Path) -> Result<RecycledRecord, String> {
 
     let i_bytes = encode_recycle_i_v2(path, original_size, current_utc_filetime());
 
-    // Step 1: Atomic single rename (O(1) even for 50,000-file directories)
-    fs::rename(path, &r_path).map_err(|e| format!("一步回收 rename 失敗: {}", e))?;
+    // Step 1: Atomic single rename via Win32 MoveFileExW with \\?\ long-path support (O(1))
+    win_move_long(path, &r_path)?;
 
     // Step 2: Write standard Windows $I v2 metadata (rollback on failure)
     if let Err(e) = fs::write(&i_path, &i_bytes) {
-        let _ = fs::rename(&r_path, path);
+        let _ = win_move_long(&r_path, path);
         return Err(format!("寫入回收筒 $I 資訊檔失敗: {}", e));
     }
 
@@ -225,22 +269,43 @@ pub fn try_fast_recycle_one(path: &Path) -> Result<RecycledRecord, String> {
     })
 }
 
-/// Fast-recycles all eligible local NTFS paths in O(1), transparently falling back
-/// to `SHFileOperationW` for network shares, removable FAT32 drives, or locked items.
-pub fn fast_recycle_batch(paths: &[PathBuf]) -> Result<FastRecycleResult, String> {
+/// Fast-recycles all eligible local NTFS paths in O(1) with per-item progress & cancel support,
+/// transparently falling back to COM-initialized `SHFileOperationW` for network shares / FAT32.
+pub fn fast_recycle_batch_with_progress<F>(
+    paths: &[PathBuf],
+    cancelled: &AtomicBool,
+    mut on_progress: F,
+) -> Result<FastRecycleResult, String>
+where
+    F: FnMut(usize, &Path),
+{
     let mut res = FastRecycleResult::default();
     let mut fallback = Vec::new();
+    let mut done = 0usize;
 
     for p in paths {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(res);
+        }
         match try_fast_recycle_one(p) {
-            Ok(rec) => res.fast_records.push(rec),
+            Ok(rec) => {
+                res.fast_records.push(rec);
+                done += 1;
+                on_progress(done, p);
+            }
             Err(_) => fallback.push(p.clone()),
         }
     }
 
-    if !fallback.is_empty() {
-        shell_recycle_fallback(&fallback)?;
-        res.fallback_count = fallback.len();
+    // Fallback one item at a time so progress stays live and user can Cancel anytime
+    for p in &fallback {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(res);
+        }
+        shell_recycle_fallback(std::slice::from_ref(p))?;
+        res.fallback_count += 1;
+        done += 1;
+        on_progress(done, p);
     }
 
     Ok(res)
@@ -248,7 +313,8 @@ pub fn fast_recycle_batch(paths: &[PathBuf]) -> Result<FastRecycleResult, String
 
 /// Restores a fast-recycled item back to its exact original location (instant Undo).
 pub fn restore_recycled(record: &RecycledRecord) -> Result<(), String> {
-    if record.original_path.exists() {
+    let orig_long = win_long_path_buf(&record.original_path);
+    if orig_long.exists() {
         return Err(format!(
             "原位置已存在同名項目，無法還原：{}",
             record.original_path.display()
@@ -257,10 +323,10 @@ pub fn restore_recycled(record: &RecycledRecord) -> Result<(), String> {
     if !record.r_path.exists() {
         return Err("資源回收筒中的檔案已被清空或移動，無法還原".to_string());
     }
-    if let Some(parent) = record.original_path.parent() {
+    if let Some(parent) = orig_long.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    fs::rename(&record.r_path, &record.original_path)
+    win_move_long(&record.r_path, &record.original_path)
         .map_err(|e| format!("還原失敗: {}", e))?;
     let _ = fs::remove_file(&record.i_path);
     Ok(())
@@ -268,10 +334,11 @@ pub fn restore_recycled(record: &RecycledRecord) -> Result<(), String> {
 
 /// Moves a previously restored item back into the Recycle Bin (Redo).
 pub fn re_recycle(record: &RecycledRecord) -> Result<(), String> {
-    if !record.original_path.exists() {
+    let orig_long = win_long_path_buf(&record.original_path);
+    if !orig_long.exists() {
         return Err("項目已不存在，無法重做移至資源回收筒".to_string());
     }
-    fs::rename(&record.original_path, &record.r_path)
+    win_move_long(&record.original_path, &record.r_path)
         .map_err(|e| format!("重做移至資源回收筒失敗: {}", e))?;
     if let Err(e) = fs::write(&record.i_path, &record.i_bytes) {
         let _ = fs::rename(&record.r_path, &record.original_path);
