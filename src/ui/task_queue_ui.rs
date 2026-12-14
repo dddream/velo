@@ -45,8 +45,10 @@ impl TaskQueueUiState {
     }
 }
 
-/// Renders a sleek, single-line top progress strip right below the toolbar while background
-/// file operations run, and auto-hides shortly after completion (1.5s on success, 4.5s on error).
+/// Renders a permanent fixed-height (26px) top activity strip right below the toolbar so
+/// starting or finishing file operations NEVER shifts the file list or sidebar layout.
+/// When idle, the strip stays clean and quiet; when active, it shows live progress & controls
+/// and quietly clears after completion (1.5s on success, 4.5s on error).
 pub fn show_top_op_bar(
     ctx: &egui::Context,
     pal: &Palette,
@@ -87,44 +89,57 @@ pub fn show_top_op_bar(
         if Instant::now() >= hide_at {
             ui_state.banner_visible = false;
             ui_state.banner_hide_at = None;
-            return;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
-        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
+    let display_task = if ui_state.banner_visible && !ui_state.drawer_open {
+        active_tasks.first().copied().or_else(|| tasks.last())
     } else {
-        return;
-    }
-
-    // If user manually opened the full history drawer, don't duplicate it with the slim strip
-    if ui_state.drawer_open {
-        return;
-    }
-
-    let Some(display_task) = active_tasks.first().copied().or_else(|| tasks.last()) else {
-        ui_state.banner_visible = false;
-        return;
+        None
     };
 
-    let is_running = matches!(
-        display_task.status,
-        OpStatus::Running | OpStatus::Queued | OpStatus::WaitingConflict
-    );
-    let is_active = is_running || display_task.status == OpStatus::Paused;
-    let accent_color = match display_task.status {
-        OpStatus::Running | OpStatus::Queued => pal.accent,
-        OpStatus::Paused | OpStatus::WaitingConflict => pal.warning,
-        OpStatus::Done => pal.success,
-        OpStatus::Failed | OpStatus::Cancelled => pal.danger,
+    let (bg_fill, bottom_line_color, bottom_line_w) = match display_task {
+        Some(task) => {
+            let accent = match task.status {
+                OpStatus::Running | OpStatus::Queued => pal.accent,
+                OpStatus::Paused | OpStatus::WaitingConflict => pal.warning,
+                OpStatus::Done => pal.success,
+                OpStatus::Failed | OpStatus::Cancelled => pal.danger,
+            };
+            (pal.bg_elevated, accent, 1.5_f32)
+        }
+        None => (pal.bg_base, pal.border_subtle, 0.5_f32),
     };
 
     egui::TopBottomPanel::top("velo_top_op_bar")
+        .exact_height(26.0)
         .frame(
             egui::Frame::new()
-                .fill(pal.bg_elevated)
-                .stroke(egui::Stroke::new(0.8_f32, accent_color))
-                .inner_margin(egui::Margin::symmetric(12, 4)),
+                .fill(bg_fill)
+                .inner_margin(egui::Margin::symmetric(12, 0)),
         )
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            let rect = ui.max_rect();
+            ui.painter().hline(
+                egui::Rangef::new(rect.left() - 12.0, rect.right() + 12.0),
+                rect.bottom() - bottom_line_w * 0.5,
+                egui::Stroke::new(bottom_line_w, bottom_line_color),
+            );
+
+            let Some(display_task) = display_task else {
+                return;
+            };
+
+            let is_running = matches!(
+                display_task.status,
+                OpStatus::Running | OpStatus::Queued | OpStatus::WaitingConflict
+            );
+            let is_active = is_running || display_task.status == OpStatus::Paused;
+            let accent_color = bottom_line_color;
+
+            ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
                 if is_running {
