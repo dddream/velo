@@ -29,7 +29,9 @@ use crate::ui::search_panel::{show_search_panel, SearchPanelState};
 use crate::ui::settings_modal::{show_settings_modal, SettingsModalState};
 use crate::ui::shelf::{show_shelf_tray, ShelfState};
 use crate::ui::sidebar::show_sidebar;
-use crate::ui::task_queue_ui::{show_task_queue_window, NewItemModalState, TaskQueueUiState};
+use crate::ui::task_queue_ui::{
+    show_task_queue_window, show_top_op_bar, NewItemModalState, TaskQueueUiState,
+};
 use crate::ui::theme::{apply_theme, Palette};
 use crate::ui::toolbar::{show_toolbar, ToolbarState};
 use crate::ui::{AppAction, DragState};
@@ -1494,7 +1496,7 @@ impl VeloApp {
                     let dest_dir = self.right_pane.active().current_dir.clone();
                     if !sources.is_empty() {
                         self.ops.enqueue(OpKind::Copy { sources, dest_dir });
-                        self.task_ui.drawer_open = true;
+                        self.task_ui.notify_activity();
                     }
                 }
                 AppAction::SyncDiffRightToLeft => {
@@ -1502,7 +1504,7 @@ impl VeloApp {
                     let dest_dir = self.left_pane.active().current_dir.clone();
                     if !sources.is_empty() {
                         self.ops.enqueue(OpKind::Copy { sources, dest_dir });
-                        self.task_ui.drawer_open = true;
+                        self.task_ui.notify_activity();
                     }
                 }
                 AppAction::ToggleShowHidden => {
@@ -1668,7 +1670,7 @@ impl VeloApp {
                             }
                         };
                         self.ops.enqueue(kind);
-                        self.task_ui.drawer_open = true;
+                        self.task_ui.notify_activity();
                     }
                 }
                 AppAction::CopyPathsText(paths) => {
@@ -1788,7 +1790,7 @@ impl VeloApp {
                         self.release_watchers_under(&paths);
                         self.pane_mut(pane).active_mut().selected.clear();
                         self.ops.enqueue(OpKind::RecycleBin { paths });
-                        self.task_ui.drawer_open = true;
+                        self.task_ui.notify_activity();
                     }
                 }
                 AppAction::RequestFastDelete(pane) => {
@@ -1831,7 +1833,7 @@ impl VeloApp {
                         let dest_dir = self.pane(pane).active().current_dir.clone();
                         let sources = self.shelf.items.clone();
                         self.ops.enqueue(OpKind::Copy { sources, dest_dir });
-                        self.task_ui.drawer_open = true;
+                        self.task_ui.notify_activity();
                     }
                 }
                 AppAction::ShelfMoveTo(pane) => {
@@ -1839,14 +1841,14 @@ impl VeloApp {
                         let dest_dir = self.pane(pane).active().current_dir.clone();
                         let sources = std::mem::take(&mut self.shelf.items);
                         self.ops.enqueue(OpKind::Move { sources, dest_dir });
-                        self.task_ui.drawer_open = true;
+                        self.task_ui.notify_activity();
                     }
                 }
                 AppAction::ShelfRecycleAll => {
                     if !self.shelf.items.is_empty() {
                         let paths = std::mem::take(&mut self.shelf.items);
                         self.ops.enqueue(OpKind::RecycleBin { paths });
-                        self.task_ui.drawer_open = true;
+                        self.task_ui.notify_activity();
                     }
                 }
                 AppAction::CalculateDirSizes(dirs) => {
@@ -2053,7 +2055,7 @@ impl VeloApp {
                 AppAction::RecyclePaths(paths) => {
                     if !paths.is_empty() {
                         self.ops.enqueue(OpKind::RecycleBin { paths });
-                        self.task_ui.drawer_open = true;
+                        self.task_ui.notify_activity();
                     }
                 }
                 AppAction::DropTransfer {
@@ -2103,7 +2105,7 @@ impl VeloApp {
                                 dest_dir,
                             });
                         }
-                        self.task_ui.drawer_open = true;
+                        self.task_ui.notify_activity();
                     }
                 }
             }
@@ -2420,6 +2422,9 @@ impl eframe::App for VeloApp {
                     &mut actions,
                 );
             });
+
+        // Slim auto-hiding top activity strip for active/recently finished background file ops
+        show_top_op_bar(ctx, &pal, t, &self.ops, &mut self.task_ui);
 
         // Bottom File Shelf tray
         if self.shelf.open {

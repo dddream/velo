@@ -4,9 +4,12 @@ use crate::model::{format_size, PaneId};
 use crate::ui::theme::Palette;
 use eframe::egui::{self, CornerRadius, RichText};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 pub struct TaskQueueUiState {
     pub drawer_open: bool,
+    pub banner_visible: bool,
+    pub banner_hide_at: Option<Instant>,
     pub apply_conflict_to_all: bool,
     pub confirm_fast_delete: Option<(PaneId, Vec<PathBuf>)>,
     pub new_item_modal: Option<NewItemModalState>,
@@ -25,11 +28,223 @@ impl Default for TaskQueueUiState {
     fn default() -> Self {
         Self {
             drawer_open: false,
+            banner_visible: false,
+            banner_hide_at: None,
             apply_conflict_to_all: false,
             confirm_fast_delete: None,
             new_item_modal: None,
         }
     }
+}
+
+impl TaskQueueUiState {
+    /// Activates the unobtrusive slim top activity strip instead of popping up the full modal drawer.
+    pub fn notify_activity(&mut self) {
+        self.banner_visible = true;
+        self.banner_hide_at = None;
+    }
+}
+
+/// Renders a sleek, single-line top progress strip right below the toolbar while background
+/// file operations run, and auto-hides shortly after completion (1.5s on success, 4.5s on error).
+pub fn show_top_op_bar(
+    ctx: &egui::Context,
+    pal: &Palette,
+    t: &Strings,
+    ops: &FileOpsEngine,
+    ui_state: &mut TaskQueueUiState,
+) {
+    let tasks = {
+        let st = ops.shared.lock().unwrap();
+        st.tasks.clone()
+    };
+
+    let active_tasks: Vec<_> = tasks
+        .iter()
+        .filter(|task| {
+            matches!(
+                task.status,
+                OpStatus::Queued | OpStatus::Running | OpStatus::Paused | OpStatus::WaitingConflict
+            )
+        })
+        .collect();
+
+    if !active_tasks.is_empty() {
+        ui_state.banner_visible = true;
+        ui_state.banner_hide_at = None;
+    } else if ui_state.banner_visible {
+        let last_failed = tasks
+            .last()
+            .map_or(false, |task| task.status == OpStatus::Failed);
+        let hold = if last_failed {
+            Duration::from_millis(4500)
+        } else {
+            Duration::from_millis(1500)
+        };
+        let hide_at = *ui_state
+            .banner_hide_at
+            .get_or_insert_with(|| Instant::now() + hold);
+        if Instant::now() >= hide_at {
+            ui_state.banner_visible = false;
+            ui_state.banner_hide_at = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+    } else {
+        return;
+    }
+
+    // If user manually opened the full history drawer, don't duplicate it with the slim strip
+    if ui_state.drawer_open {
+        return;
+    }
+
+    let Some(display_task) = active_tasks.first().copied().or_else(|| tasks.last()) else {
+        ui_state.banner_visible = false;
+        return;
+    };
+
+    let is_running = matches!(
+        display_task.status,
+        OpStatus::Running | OpStatus::Queued | OpStatus::WaitingConflict
+    );
+    let is_active = is_running || display_task.status == OpStatus::Paused;
+    let accent_color = match display_task.status {
+        OpStatus::Running | OpStatus::Queued => pal.accent,
+        OpStatus::Paused | OpStatus::WaitingConflict => pal.warning,
+        OpStatus::Done => pal.success,
+        OpStatus::Failed | OpStatus::Cancelled => pal.danger,
+    };
+
+    egui::TopBottomPanel::top("velo_top_op_bar")
+        .frame(
+            egui::Frame::new()
+                .fill(pal.bg_elevated)
+                .stroke(egui::Stroke::new(0.8_f32, accent_color))
+                .inner_margin(egui::Margin::symmetric(12, 4)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+
+                if is_running {
+                    ui.add(egui::Spinner::new().size(13.0).color(pal.accent));
+                } else {
+                    let (dot_r, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_r.center(), 3.8, accent_color);
+                }
+
+                ui.label(
+                    RichText::new(&display_task.title)
+                        .strong()
+                        .size(12.0)
+                        .color(pal.text_primary),
+                );
+
+                if active_tasks.len() > 1 {
+                    ui.label(
+                        RichText::new(format!("+{}", active_tasks.len() - 1))
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.accent),
+                    );
+                }
+
+                let detail = if display_task.files_total > 0 && is_active {
+                    format!(
+                        "{} ({}/{})",
+                        display_task.current_item,
+                        display_task.files_done,
+                        display_task.files_total
+                    )
+                } else {
+                    display_task.current_item.clone()
+                };
+                ui.label(
+                    RichText::new(detail)
+                        .size(11.5)
+                        .color(if display_task.status == OpStatus::Failed {
+                            pal.danger
+                        } else {
+                            pal.text_secondary
+                        }),
+                );
+
+                if display_task.bytes_per_sec > 1.0 && display_task.status == OpStatus::Running {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}/s",
+                            format_size(display_task.bytes_per_sec as u64)
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.accent),
+                    );
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("×").size(13.0).color(pal.text_muted))
+                                .frame(false),
+                        )
+                        .clicked()
+                    {
+                        ui_state.banner_visible = false;
+                        ui_state.banner_hide_at = None;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(t.btn_queue)
+                                    .size(11.0)
+                                    .color(pal.text_secondary),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        ui_state.drawer_open = true;
+                    }
+
+                    if is_active {
+                        if ui.small_button(t.cancel).clicked() {
+                            ops.cancel_task(display_task.id);
+                        }
+                        if matches!(display_task.status, OpStatus::Running | OpStatus::Paused) {
+                            let lbl = if display_task.status == OpStatus::Paused {
+                                t.resume
+                            } else {
+                                t.pause
+                            };
+                            if ui.small_button(lbl).clicked() {
+                                ops.toggle_pause(display_task.id);
+                            }
+                        }
+                    }
+
+                    let progress = if display_task.bytes_total > 0 {
+                        (display_task.bytes_done as f32 / display_task.bytes_total as f32)
+                            .clamp(0.0, 1.0)
+                    } else if display_task.files_total > 0 {
+                        (display_task.files_done as f32 / display_task.files_total as f32)
+                            .clamp(0.0, 1.0)
+                    } else if display_task.status == OpStatus::Done {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_width(130.0)
+                            .desired_height(5.0)
+                            .animate(display_task.status == OpStatus::Running),
+                    );
+                });
+            });
+        });
 }
 
 pub fn show_task_queue_window(
@@ -330,7 +545,7 @@ pub fn show_task_queue_window(
     }
     if let Some(paths) = confirmed_delete {
         ops.enqueue(crate::fs::ops::OpKind::FastDelete { paths });
-        ui_state.drawer_open = true;
+        ui_state.notify_activity();
     }
     if close_confirm {
         ui_state.confirm_fast_delete = None;
