@@ -1,6 +1,8 @@
 pub mod clipboard;
+pub mod default_fm;
 pub mod drives;
 pub mod fonts;
+pub mod hotkey_ipc;
 pub mod ole_drag;
 pub mod ole_drop;
 pub mod recycle;

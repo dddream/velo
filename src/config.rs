@@ -5,6 +5,59 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GlobalHotkeyPreset {
+    AltShiftE,
+    CtrlAltE,
+    CtrlShiftE,
+    AltGrave,
+    Disabled,
+}
+
+impl Default for GlobalHotkeyPreset {
+    fn default() -> Self {
+        Self::AltShiftE
+    }
+}
+
+impl GlobalHotkeyPreset {
+    pub const ALL: [GlobalHotkeyPreset; 5] = [
+        GlobalHotkeyPreset::AltShiftE,
+        GlobalHotkeyPreset::CtrlAltE,
+        GlobalHotkeyPreset::CtrlShiftE,
+        GlobalHotkeyPreset::AltGrave,
+        GlobalHotkeyPreset::Disabled,
+    ];
+
+    pub fn shortcut_label(self) -> Option<&'static str> {
+        match self {
+            Self::AltShiftE => Some("Alt+Shift+E"),
+            Self::CtrlAltE => Some("Ctrl+Alt+E"),
+            Self::CtrlShiftE => Some("Ctrl+Shift+E"),
+            Self::AltGrave => Some("Alt+`"),
+            Self::Disabled => None,
+        }
+    }
+
+    /// Returns `(win32_modifiers, win32_vk)` for `RegisterHotKey`.
+    pub fn win32_binding(self) -> Option<(u32, u32)> {
+        const MOD_ALT: u32 = 0x0001;
+        const MOD_CONTROL: u32 = 0x0002;
+        const MOD_SHIFT: u32 = 0x0004;
+        const MOD_NOREPEAT: u32 = 0x4000;
+        const VK_E: u32 = 0x45;
+        const VK_OEM_3: u32 = 0xC0;
+
+        match self {
+            Self::AltShiftE => Some((MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_E)),
+            Self::CtrlAltE => Some((MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_E)),
+            Self::CtrlShiftE => Some((MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_E)),
+            Self::AltGrave => Some((MOD_ALT | MOD_NOREPEAT, VK_OEM_3)),
+            Self::Disabled => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[serde(alias = "Dark")]
     VeloDark,
@@ -97,6 +150,7 @@ pub struct AppConfig {
     pub language: Language,
     pub theme: ThemeMode,
     pub view_mode: ViewMode,
+    pub global_hotkey: GlobalHotkeyPreset,
     pub show_hidden: bool,
     pub dirs_first: bool,
     pub dual_pane: bool,
@@ -147,6 +201,7 @@ impl Default for AppConfig {
             language: Language::ZhTw,
             theme: ThemeMode::VeloDark,
             view_mode: ViewMode::Details,
+            global_hotkey: GlobalHotkeyPreset::AltShiftE,
             show_hidden: false,
             dirs_first: true,
             dual_pane: false,

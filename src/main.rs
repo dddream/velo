@@ -16,6 +16,13 @@ use std::sync::Arc;
 fn main() -> eframe::Result<()> {
     win::enable_dpi_awareness();
 
+    let launch_target = win::hotkey_ipc::parse_cli_launch_target(std::env::args());
+    if let Some(ref target) = launch_target {
+        if win::hotkey_ipc::try_forward_to_existing_instance(target) {
+            return Ok(());
+        }
+    }
+
     let (cfg, cfg_path) = AppConfig::load_portable();
     let title = i18n::strings(cfg.language).app_title;
     let initial_size = [
@@ -35,6 +42,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Velo",
         native_options,
-        Box::new(move |cc| Ok(Box::new(VeloApp::new(cc, cfg, cfg_path)))),
+        Box::new(move |cc| Ok(Box::new(VeloApp::new(cc, cfg, cfg_path, launch_target)))),
     )
 }

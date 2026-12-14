@@ -36,7 +36,12 @@ use crate::ui::theme::{apply_theme, Palette};
 use crate::ui::toolbar::{show_toolbar, ToolbarState};
 use crate::ui::{AppAction, DragState};
 use crate::win;
+use crate::win::default_fm::{
+    query_default_file_manager_status, restore_windows_default_file_manager,
+    set_as_default_file_manager, DefaultFmStatus,
+};
 use crate::win::drives::DriveProbeUpdate;
+use crate::win::hotkey_ipc::{HotkeyIpcHost, LaunchTarget, SystemIpcEvent};
 use crate::win::ole_drop::{DropZone, OleDropHost, OsDropEvent};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, Color32, CornerRadius, RichText};
@@ -111,6 +116,8 @@ pub struct VeloApp {
     dedup_modal: DedupModalState,
     drag: DragState,
     ole_drop: OleDropHost,
+    hotkey_ipc: HotkeyIpcHost,
+    default_fm_status: DefaultFmStatus,
     search_panel: SearchPanelState,
     batch_rename: BatchRenameModalState,
     settings_modal: SettingsModalState,
@@ -120,7 +127,12 @@ pub struct VeloApp {
 }
 
 impl VeloApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, config: AppConfig, config_path: PathBuf) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        config: AppConfig,
+        config_path: PathBuf,
+        initial_target: Option<LaunchTarget>,
+    ) -> Self {
         win::fonts::configure_windows_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, config.theme);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -167,10 +179,32 @@ impl VeloApp {
             tabs
         };
 
-        let left_tabs = build_tabs(&config.left_tabs, &mut next_tab_id);
+        let mut left_tabs = build_tabs(&config.left_tabs, &mut next_tab_id);
         let right_tabs = build_tabs(&config.right_tabs, &mut next_tab_id);
-        let left_active = config.left_active_tab.min(left_tabs.len() - 1);
+        let mut left_active = config.left_active_tab.min(left_tabs.len() - 1);
         let right_active = config.right_active_tab.min(right_tabs.len() - 1);
+
+        if let Some(target) = initial_target {
+            if let Some(idx) = left_tabs.iter().position(|tab| {
+                tab.current_dir
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&target.dir.to_string_lossy())
+            }) {
+                left_active = idx;
+                left_tabs[idx].pending_select = target.select;
+            } else {
+                let id = next_tab_id;
+                next_tab_id += 1;
+                let sort = SortSpec {
+                    dirs_first,
+                    ..SortSpec::default()
+                };
+                let mut tab = TabState::new(id, target.dir, sort);
+                tab.pending_select = target.select;
+                left_tabs.push(tab);
+                left_active = left_tabs.len() - 1;
+            }
+        }
 
         let initial_drop_dir = left_tabs[left_active].current_dir.clone();
 
@@ -235,6 +269,8 @@ impl VeloApp {
             dedup_modal: DedupModalState::default(),
             drag: DragState::default(),
             ole_drop: OleDropHost::new(initial_drop_dir),
+            hotkey_ipc: HotkeyIpcHost::new(),
+            default_fm_status: query_default_file_manager_status(),
             search_panel: SearchPanelState::default(),
             batch_rename: BatchRenameModalState::default(),
             settings_modal: SettingsModalState::default(),
@@ -1597,7 +1633,39 @@ impl VeloApp {
                     self.config_dirty = true;
                     self.save_config_now(ctx);
                 }
+                AppAction::SetGlobalHotkey(preset) => {
+                    self.config.global_hotkey = preset;
+                    self.hotkey_ipc.update_hotkey(preset);
+                    self.config_dirty = true;
+                    self.save_config_now(ctx);
+                    let t = i18n::strings(self.config.language);
+                    let label = preset.shortcut_label().unwrap_or(t.settings_hotkey_off);
+                    self.set_toast(format!("{}: {}", t.toast_hotkey_set, label), false);
+                }
+                AppAction::SetDefaultFileManager(enable) => {
+                    let t = i18n::strings(self.config.language);
+                    let res = if enable {
+                        set_as_default_file_manager()
+                    } else {
+                        restore_windows_default_file_manager()
+                    };
+                    self.default_fm_status = query_default_file_manager_status();
+                    match res {
+                        Ok(()) => {
+                            let msg = if enable {
+                                t.toast_default_fm_enabled
+                            } else {
+                                t.toast_default_fm_restored
+                            };
+                            self.set_toast(msg, false);
+                        }
+                        Err(e) => {
+                            self.set_toast(e, true);
+                        }
+                    }
+                }
                 AppAction::OpenSettings => {
+                    self.default_fm_status = query_default_file_manager_status();
                     self.settings_modal.open = true;
                 }
                 AppAction::ToggleHotkeyOverlay => {
@@ -2351,6 +2419,10 @@ impl eframe::App for VeloApp {
         }
 
         self.ole_drop.ensure_registered(ctx);
+        if let Some(hwnd) = self.ole_drop.hwnd() {
+            self.hotkey_ipc
+                .ensure_started(hwnd, self.config.global_hotkey, ctx);
+        }
         self.poll_background_events(ctx);
 
         let pal = Palette::for_mode(self.config.theme);
@@ -2783,6 +2855,9 @@ impl eframe::App for VeloApp {
             self.config.show_hidden,
             self.config.dirs_first,
             self.config.dual_pane,
+            self.config.global_hotkey,
+            self.hotkey_ipc.hotkey_conflict,
+            &self.default_fm_status,
             &self.config_path,
             &mut actions,
         );
@@ -2856,6 +2931,47 @@ impl eframe::App for VeloApp {
             right_drop_zone,
             ctx.pixels_per_point(),
         );
+
+        // Drain global hotkey & single-instance folder-open IPC events
+        for ev in self.hotkey_ipc.poll_events() {
+            match ev {
+                SystemIpcEvent::OpenTarget(target) => {
+                    let pane_id = active_pane;
+                    let existing_idx = self.pane(pane_id).tabs.iter().position(|tab| {
+                        tab.current_dir
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&target.dir.to_string_lossy())
+                    });
+                    if let Some(idx) = existing_idx {
+                        let pane = self.pane_mut(pane_id);
+                        pane.active_tab = idx;
+                        if let Some(sel) = target.select {
+                            pane.active_mut().pending_select = Some(sel);
+                        }
+                        self.trigger_scan_active_tab(pane_id, false, ctx);
+                    } else {
+                        let id = self.next_tab_id;
+                        self.next_tab_id += 1;
+                        let sort = SortSpec {
+                            dirs_first: self.config.dirs_first,
+                            ..SortSpec::default()
+                        };
+                        let mut tab = TabState::new(id, target.dir, sort);
+                        tab.pending_select = target.select;
+                        let pane = self.pane_mut(pane_id);
+                        pane.tabs.push(tab);
+                        pane.active_tab = pane.tabs.len() - 1;
+                        self.trigger_scan_active_tab(pane_id, false, ctx);
+                    }
+                    self.config_dirty = true;
+                }
+                SystemIpcEvent::HotkeyUpdated { preset, registered } => {
+                    if preset != crate::config::GlobalHotkeyPreset::Disabled && !registered {
+                        self.set_toast(t.settings_hotkey_conflict, true);
+                    }
+                }
+            }
+        }
 
         // Drain native Win32 OLE Drag-and-Drop events (Outlook attachments / .msg / Explorer / ZIP / browsers)
         for ev in self.ole_drop.poll_events() {
@@ -3118,6 +3234,7 @@ impl eframe::App for VeloApp {
             .collect();
         self.config.right_active_tab = self.right_pane.active_tab;
         let _ = self.config.save_to(&self.config_path);
+        self.hotkey_ipc.shutdown();
         self.ole_drop.revoke();
         self.dir_sizes.cancel_ongoing();
     }

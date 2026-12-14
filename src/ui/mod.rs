@@ -16,7 +16,7 @@ pub mod task_queue_ui;
 pub mod theme;
 pub mod toolbar;
 
-use crate::config::ThemeMode;
+use crate::config::{GlobalHotkeyPreset, ThemeMode};
 use crate::i18n::Language;
 use crate::model::{PaneId, SortColumn, TagColor, ViewMode};
 use std::path::PathBuf;
@@ -88,6 +88,8 @@ pub enum AppAction {
     SetViewMode(ViewMode),
     CycleViewMode,
     SetLanguage(Language),
+    SetGlobalHotkey(GlobalHotkeyPreset),
+    SetDefaultFileManager(bool),
     OpenSettings,
     ToggleHotkeyOverlay,
     SetTag {
