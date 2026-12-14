@@ -185,13 +185,15 @@ pub fn default_home_dir() -> PathBuf {
     PathBuf::from(r"C:\")
 }
 
+pub const CONFIG_FILE_NAME: &str = "velo.toml";
+
 pub fn portable_config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            return dir.join("config.toml");
+            return dir.join(CONFIG_FILE_NAME);
         }
     }
-    PathBuf::from("config.toml")
+    PathBuf::from(CONFIG_FILE_NAME)
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -352,7 +354,7 @@ mod tests {
     fn test_config_roundtrip() {
         let dir = std::env::temp_dir().join("velo_test_cfg_v2");
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("config.toml");
+        let path = dir.join(CONFIG_FILE_NAME);
 
         let mut cfg = AppConfig::default();
         cfg.dual_pane = true;
@@ -392,5 +394,14 @@ mod tests {
         assert!(!loaded.left_tabs.is_empty());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_portable_config_path_uses_velo_toml() {
+        let p = portable_config_path();
+        assert_eq!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some("velo.toml")
+        );
     }
 }

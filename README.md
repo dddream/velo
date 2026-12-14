@@ -19,7 +19,7 @@
 
 Windows File Explorer is notoriously sluggish on large directories, prone to third-party Shell extension freezes, and lacks modern keyboard-driven power workflows. **Velo** solves this from first principles:
 
-- **Single Portable Executable (~7.4 MB)** — Zero installers, zero third-party DLLs, zero registry bloat. Settings persist to a portable `config.toml` right next to `velo.exe`.
+- **Single Portable Executable (~7.4 MB)** — Zero installers, zero third-party DLLs, zero registry bloat. Settings persist to a portable `velo.toml` right next to `velo.exe`.
 - **Native Win32 I/O Speed** — Batched async directory scanning via `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), overlapped `ReadDirectoryChangesW` live file watching, off-thread sorting/filtering, Yazi-style LRU `DirCache` with 120 ms lookahead preloading, and O(1) NTFS `$Recycle.Bin` + multi-threaded Fast Delete.
 - **Zero Explorer Shell Extension Freezes** — Custom GPU-rendered vector icons and strictly isolated background thumbnail workers keep the UI responsive at all times.
 
@@ -159,7 +159,7 @@ MIT License — see [LICENSE](LICENSE).
 
 Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三方右鍵外掛拖慢，也缺少高效率的鍵盤與雙窗格工作流。**Velo** 用 Rust + `egui` 從底層重新打造：
 
-- **真正單檔免安裝（約 7.4 MB）**：單一 `velo.exe` 直接執行，零外部 DLL、不寫入系統登錄檔；設定以可攜式 `config.toml` 儲存在執行檔同層。
+- **真正單檔免安裝（約 7.4 MB）**：單一 `velo.exe` 直接執行，零外部 DLL、不寫入系統登錄檔；設定以可攜式 `velo.toml` 儲存在執行檔同層。
 - **Win32 原生極速引擎**：直接呼叫 `FindFirstFileExW`（`FIND_FIRST_EX_LARGE_FETCH`）批次非同步掃描、`ReadDirectoryChangesW` 即時監控、Yazi 風格 LRU 目錄快取與 120 ms 預載、O(1) NTFS 資源回收筒與多執行緒極速永久刪除。
 - **零 Shell 擴充卡頓**：全向量 GPU 自繪圖示，影片與系統縮圖隔離於獨立背景執行緒，介面隨時保持流暢。
 

@@ -700,7 +700,7 @@ static EN: Strings = Strings {
     settings_dirs_first: "Always list folders before files",
     settings_dual_pane: "Dual-Pane mode (F3)",
     settings_portable: "Portable Config File",
-    settings_open_cfg_folder: "Reveal config.toml",
+    settings_open_cfg_folder: "Reveal velo.toml",
     close: "Close",
     cancel: "Cancel",
     create: "Create",

@@ -4,5 +4,7 @@
 /.cargo/config.toml
 config.toml
 config.toml.tmp
+velo.toml
+velo.toml.tmp
 *.old
 *.log

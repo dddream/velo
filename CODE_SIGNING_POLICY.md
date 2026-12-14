@@ -24,7 +24,7 @@ All code changes, release approvals, and signing approvals require Multi-Factor 
 
 - **Own Source Only**: Only binaries built directly from this repository's public Rust source code and Cargo dependency lockfile (`Cargo.lock`) are signed. No proprietary or pre-compiled third-party executables are signed.
 - **Automated CI Only**: Developer machines never hold signing keys. Release artifacts are compiled and submitted for signing strictly from GitHub Actions running on tagged commits on `main`.
-- **Zero Telemetry & Privacy**: Velo makes **zero** network requests, collects no analytics or personal data, and stores all settings locally in `config.toml`. See [SECURITY.md](SECURITY.md) for the full Privacy & Security policy.
+- **Zero Telemetry & Privacy**: Velo makes **zero** network requests, collects no analytics or personal data, and stores all settings locally in `velo.toml`. See [SECURITY.md](SECURITY.md) for the full Privacy & Security policy.
 
 ## Attribution
 
