@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.4.1)"
+        required: true
+        default: "v0.4.1"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build single-file portable velo.exe (static CRT, scrubbed paths)
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$ws=/velo --remap-path-prefix=$cargoHome=/cargo"
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Stage release artifacts & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\velo.exe release_assets\velo.exe -Force
+          $hash = (Get-FileHash release_assets\velo.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  velo.exe" | Set-Content -Path release_assets\SHA256SUMS.txt -Encoding ascii
+          Get-Content release_assets\SHA256SUMS.txt
+
+      # Once approved by SignPath Foundation (https://signpath.org/), uncomment to auto-sign:
+      # - name: Sign velo.exe via SignPath
+      #   uses: signpath/github-action-submit-signing-request@v1
+      #   with:
+      #     api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+      #     organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+      #     project-slug: velo
+      #     signing-policy-slug: release-signing
+      #     github-artifact-id: ...
+
+      - name: Generate GitHub Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release_assets/velo.exe
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $shaLine = (Get-Content release_assets\SHA256SUMS.txt -Raw).Trim()
+          $fence = '```'
+          $lines = @(
+            "## Velo $tag — Standalone Portable Windows File Manager",
+            "",
+            "Built directly from public source on GitHub Actions (windows-latest, static CRT, zero external DLLs).",
+            "",
+            "### Verify Download",
+            "${fence}powershell",
+            "gh attestation verify velo.exe --owner dddream",
+            "Get-FileHash velo.exe -Algorithm SHA256",
+            "$fence",
+            "",
+            "### SHA-256",
+            "${fence}text",
+            $shaLine,
+            "$fence"
+          )
+          $lines | Set-Content -Path release_notes.md -Encoding utf8
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag --repo "${{ github.repository }}" *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+          if ($exists) {
+            gh release upload $tag release_assets\velo.exe release_assets\SHA256SUMS.txt --repo "${{ github.repository }}" --clobber
+            gh release edit $tag --repo "${{ github.repository }}" --notes-file release_notes.md
+          } else {
+            gh release create $tag release_assets\velo.exe release_assets\SHA256SUMS.txt --repo "${{ github.repository }}" --title "Velo $tag" --notes-file release_notes.md
+          }

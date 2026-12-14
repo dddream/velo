@@ -83,9 +83,16 @@ Windows File Explorer is notoriously sluggish on large directories, prone to thi
 | | `Ctrl + ,` | Settings (Language, Theme, Defaults) |
 | | `Shift + /` (`?`) | Visual Hotkey Cheat Sheet Overlay |
 
-### Download
+### Download & Verification
 
 Grab the standalone portable `velo.exe` from the [GitHub Releases](https://github.com/dddream/velo/releases) page — double-click and run, no installation required.
+
+Official CI releases include `SHA256SUMS.txt` and a cryptographic GitHub Build Provenance Attestation (see [SECURITY.md](SECURITY.md)):
+
+```powershell
+gh attestation verify velo.exe --owner dddream
+Get-FileHash velo.exe -Algorithm SHA256
+```
 
 ### Build from Source
 
@@ -219,9 +226,16 @@ Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三
 | | `Ctrl + ,` | 設定（語言、主題、預設行為） |
 | | `Shift + /`（`?` / `？`） | 顯示內建視覺化快捷鍵速查圖表 |
 
-### 下載與從原始碼編譯
+### 下載、驗證與從原始碼編譯
 
-可直接到 [GitHub Releases](https://github.com/dddream/velo/releases) 下載單檔免安裝的 `velo.exe`；或於 Windows 安裝 Rust 後自行編譯：
+可直接到 [GitHub Releases](https://github.com/dddream/velo/releases) 下載單檔免安裝的 `velo.exe`（附 `SHA256SUMS.txt` 與 GitHub 建置來源證明，詳見 [SECURITY.md](SECURITY.md)）：
+
+```powershell
+gh attestation verify velo.exe --owner dddream
+Get-FileHash velo.exe -Algorithm SHA256
+```
+
+或於 Windows 安裝 Rust 後自行編譯：
 
 ```powershell
 git clone https://github.com/dddream/velo.git
