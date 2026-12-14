@@ -73,6 +73,7 @@ pub struct VeloApp {
     whale_mode: bool,
     saved_sort_before_whale: Option<SortSpec>,
     last_whale_resort: Instant,
+    whale_last_size_gen: u64,
     last_wheel_view_change: Instant,
 
     preload_candidate: Option<(PathBuf, Instant)>,
@@ -187,6 +188,7 @@ impl VeloApp {
             whale_mode: false,
             saved_sort_before_whale: None,
             last_whale_resort: Instant::now(),
+            whale_last_size_gen: 0,
             last_wheel_view_change: Instant::now() - Duration::from_secs(5),
             preload_candidate: None,
             tag_modal: None,
@@ -238,6 +240,36 @@ impl VeloApp {
             PaneId::Left => &mut self.left_pane,
             PaneId::Right => &mut self.right_pane,
         }
+    }
+
+    /// Keeps Whale Space Analyzer active on the given pane: enforces largest-first sorting
+    /// and kicks off parallel size computation for any uncached subdirectories.
+    fn sync_whale_for_pane(&mut self, pane: PaneId, ctx: &egui::Context) {
+        if !self.whale_mode || pane != self.config.active_pane {
+            return;
+        }
+        {
+            let tab = self.pane_mut(pane).active_mut();
+            tab.sort = SortSpec {
+                column: SortColumn::Size,
+                order: SortOrder::Desc,
+                dirs_first: false,
+            };
+        }
+        let missing_dirs: Vec<PathBuf> = self
+            .pane(pane)
+            .active()
+            .entries
+            .iter()
+            .filter(|e| e.is_dir && !e.is_symlink)
+            .filter(|e| self.dir_sizes.get(&e.path).is_none())
+            .map(|e| e.path.clone())
+            .collect();
+        if !missing_dirs.is_empty() {
+            self.dir_sizes.compute_dirs(missing_dirs, ctx.clone());
+        }
+        self.last_whale_resort = Instant::now();
+        self.rebuild_active_view(pane, ctx);
     }
 
     fn set_toast(&mut self, text: impl Into<String>, is_error: bool) {
@@ -401,7 +433,11 @@ impl VeloApp {
         }
 
         if had_cache {
-            self.rebuild_active_view(pane_id, ctx);
+            if self.whale_mode && pane_id == self.config.active_pane {
+                self.sync_whale_for_pane(pane_id, ctx);
+            } else {
+                self.rebuild_active_view(pane_id, ctx);
+            }
         }
         self.sync_watcher(pane_id, cur_dir, ctx);
     }
@@ -490,8 +526,14 @@ impl VeloApp {
         self.thumbnails.bump_generation();
         self.trigger_scan_active_tab(pane_id, true, ctx);
 
-        // If Whale Mode is active on this pane, automatically compute subfolder sizes in new dir
+        // Keep Whale Mode's largest-first sort active immediately on the new directory
         if self.whale_mode && pane_id == self.config.active_pane {
+            let tab = self.pane_mut(pane_id).active_mut();
+            tab.sort = SortSpec {
+                column: SortColumn::Size,
+                order: SortOrder::Desc,
+                dirs_first: false,
+            };
             self.last_whale_resort = Instant::now() - Duration::from_secs(5);
         }
     }
@@ -525,6 +567,7 @@ impl VeloApp {
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
         let mut panes_to_rebuild: [bool; 2] = [false, false];
+        let mut whale_scan_finished_pane: Option<PaneId> = None;
         let mut diff_dirty = false;
 
         // Track first batch per scan_gen so a cached view cleanly swaps in fresh entries
@@ -580,6 +623,9 @@ impl VeloApp {
                         }
                         if p.active().id == tab_id {
                             panes_to_rebuild[if pane == PaneId::Left { 0 } else { 1 }] = true;
+                            if self.whale_mode && pane == self.config.active_pane {
+                                whale_scan_finished_pane = Some(pane);
+                            }
                             diff_dirty = true;
                         }
                     }
@@ -610,12 +656,29 @@ impl VeloApp {
             }
         }
 
-        // In Whale Mode, periodically re-sort as background folder sizes finish computing
-        if self.whale_mode && self.last_whale_resort.elapsed() >= Duration::from_millis(450) {
-            self.last_whale_resort = Instant::now();
-            let active = self.config.active_pane;
-            let idx = if active == PaneId::Left { 0 } else { 1 };
-            panes_to_rebuild[idx] = true;
+        // When a newly navigated folder finishes scanning under Whale Mode, immediately compute
+        // its subfolder sizes and enforce largest-first sorting so Whale stays active continuously!
+        if let Some(wp) = whale_scan_finished_pane {
+            self.sync_whale_for_pane(wp, ctx);
+            panes_to_rebuild[if wp == PaneId::Left { 0 } else { 1 }] = false;
+        }
+
+        // In Whale Mode, smoothly re-sort as background folder sizes complete (and never miss final update)
+        if self.whale_mode {
+            let size_gen = self.dir_sizes.completed_gen();
+            if size_gen != self.whale_last_size_gen {
+                if self.last_whale_resort.elapsed() >= Duration::from_millis(220)
+                    || !self.dir_sizes.has_computing()
+                {
+                    self.whale_last_size_gen = size_gen;
+                    self.last_whale_resort = Instant::now();
+                    let active = self.config.active_pane;
+                    let idx = if active == PaneId::Left { 0 } else { 1 };
+                    panes_to_rebuild[idx] = true;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(220));
+                }
+            }
         }
 
         if panes_to_rebuild[0] {
@@ -1129,6 +1192,9 @@ impl VeloApp {
                     if self.config.active_pane != pane {
                         self.config.active_pane = pane;
                         self.config_dirty = true;
+                        if self.whale_mode {
+                            self.sync_whale_for_pane(pane, ctx);
+                        }
                     }
                 }
                 AppAction::Navigate {
@@ -1219,6 +1285,9 @@ impl VeloApp {
                             self.trigger_scan_active_tab(pane, true, ctx);
                         } else {
                             self.sync_watcher(pane, dir, ctx);
+                            if self.whale_mode && pane == self.config.active_pane {
+                                self.sync_whale_for_pane(pane, ctx);
+                            }
                             self.recompute_diff_if_active();
                             if self.diff_mode && self.diff_only {
                                 self.rebuild_active_view(PaneId::Left, ctx);
@@ -1318,33 +1387,12 @@ impl VeloApp {
                     let active = self.config.active_pane;
                     if !self.whale_mode {
                         self.whale_mode = true;
-                        let dir = self.pane(active).active().current_dir.clone();
-                        self.config.set_view_mode_for(&dir, ViewMode::Details);
                         self.saved_sort_before_whale = Some(self.pane(active).active().sort);
-                        {
-                            let tab = self.pane_mut(active).active_mut();
-                            tab.sort = SortSpec {
-                                column: SortColumn::Size,
-                                order: SortOrder::Desc,
-                                dirs_first: false,
-                            };
-                        }
-                        // Automatically launch parallel subfolder size computation
-                        let dirs: Vec<PathBuf> = self
-                            .pane(active)
-                            .active()
-                            .entries
-                            .iter()
-                            .filter(|e| e.is_dir)
-                            .map(|e| e.path.clone())
-                            .collect();
-                        if !dirs.is_empty() {
-                            self.dir_sizes.compute_dirs(dirs, ctx.clone());
-                        }
-                        self.last_whale_resort = Instant::now();
-                        self.rebuild_active_view(active, ctx);
+                        self.whale_last_size_gen = self.dir_sizes.completed_gen();
+                        self.sync_whale_for_pane(active, ctx);
                     } else {
                         self.whale_mode = false;
+                        self.dir_sizes.cancel_ongoing();
                         if let Some(prev) = self.saved_sort_before_whale.take() {
                             self.pane_mut(active).active_mut().sort = prev;
                         }
@@ -2232,13 +2280,23 @@ impl eframe::App for VeloApp {
         let undo_label = self.undo.peek_undo_label();
         let redo_label = self.undo.peek_redo_label();
 
-        let active_view_mode = self.config.view_mode_for(&cur_dir);
-        let left_view_mode = self
-            .config
-            .view_mode_for(&self.left_pane.active().current_dir);
-        let right_view_mode = self
-            .config
-            .view_mode_for(&self.right_pane.active().current_dir);
+        let active_view_mode = if self.whale_mode {
+            ViewMode::Details
+        } else {
+            self.config.view_mode_for(&cur_dir)
+        };
+        let left_view_mode = if self.whale_mode && active_pane == PaneId::Left {
+            ViewMode::Details
+        } else {
+            self.config
+                .view_mode_for(&self.left_pane.active().current_dir)
+        };
+        let right_view_mode = if self.whale_mode && active_pane == PaneId::Right {
+            ViewMode::Details
+        } else {
+            self.config
+                .view_mode_for(&self.right_pane.active().current_dir)
+        };
 
         // Top minimalist Omnibar toolbar
         egui::TopBottomPanel::top("top_toolbar")

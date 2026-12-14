@@ -24,6 +24,7 @@ pub struct DirSizeInfo {
 pub struct DirSizeCache {
     entries: Arc<Mutex<HashMap<PathBuf, DirSizeInfo>>>,
     cancel_current: Mutex<Arc<AtomicBool>>,
+    completed_gen: Arc<AtomicU64>,
 }
 
 impl DirSizeCache {
@@ -31,7 +32,16 @@ impl DirSizeCache {
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
             cancel_current: Mutex::new(Arc::new(AtomicBool::new(false))),
+            completed_gen: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn completed_gen(&self) -> u64 {
+        self.completed_gen.load(Ordering::Relaxed)
+    }
+
+    pub fn has_computing(&self) -> bool {
+        self.entries.lock().unwrap().values().any(|v| v.computing)
     }
 
     pub fn get(&self, path: &Path) -> Option<DirSizeInfo> {
@@ -53,6 +63,8 @@ impl DirSizeCache {
     pub fn cancel_ongoing(&self) {
         let prev = self.cancel_current.lock().unwrap();
         prev.store(true, Ordering::SeqCst);
+        let mut map = self.entries.lock().unwrap();
+        map.retain(|_, v| !v.computing);
     }
 
     /// Computes sizes for a list of directories in parallel on background threads.
@@ -70,6 +82,8 @@ impl DirSizeCache {
 
         {
             let mut map = self.entries.lock().unwrap();
+            // Clear any leftover placeholders from cancelled batches so items never stay stuck "computing"
+            map.retain(|_, v| !v.computing);
             // Bound cache size to keep memory lean
             if map.len() > 2000 {
                 map.clear();
@@ -89,6 +103,7 @@ impl DirSizeCache {
         ctx.request_repaint();
 
         let entries = Arc::clone(&self.entries);
+        let completed_gen = Arc::clone(&self.completed_gen);
         std::thread::spawn(move || {
             dirs.par_iter().for_each(|dir| {
                 if cancel.load(Ordering::Relaxed) {
@@ -114,6 +129,7 @@ impl DirSizeCache {
                         },
                     );
                     drop(map);
+                    completed_gen.fetch_add(1, Ordering::Relaxed);
                     ctx.request_repaint();
                 } else {
                     let mut map = entries.lock().unwrap();
