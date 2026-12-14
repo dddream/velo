@@ -37,7 +37,7 @@ Get-FileHash velo.exe -Algorithm SHA256
 
 ## Code Signing Policy
 
-- Public open-source releases are prepared for automated CI signing via [SignPath Foundation](https://signpath.org/) (no developer-local signing keys are ever committed or shared).
+- Public open-source releases follow our full [Code Signing Policy](CODE_SIGNING_POLICY.md) and are prepared for automated CI signing via [SignPath Foundation](https://signpath.org/) (no developer-local signing keys are ever committed or shared).
 - Only commits merged to `main` and tagged `v*` are eligible for release builds.
 
 ## Reporting a Vulnerability
