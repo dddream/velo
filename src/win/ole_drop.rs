@@ -339,6 +339,10 @@ impl OleDropHost {
         self.hwnd.is_some()
     }
 
+    pub fn hwnd(&self) -> Option<HWND> {
+        self.hwnd
+    }
+
     /// Lazily locates Velo's top-level window on the GUI thread and registers our custom OLE `IDropTarget`.
     pub fn ensure_registered(&mut self, ctx: &egui::Context) {
         if self.hwnd.is_some() || self.attempted {

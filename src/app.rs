@@ -2993,42 +2993,66 @@ impl eframe::App for VeloApp {
             }
         }
 
-        // Floating Drag-and-Drop badge pill following mouse cursor
+        // Floating Drag-and-Drop badge pill + seamless Win32 OLE Drag-Out handoff (to Outlook / Explorer / etc.)
         if self.drag.active {
-            if let Some(pos) = ctx.pointer_interact_pos() {
-                let is_copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                let verb = if is_copy {
-                    t.drag_copy_hint
-                } else {
-                    t.drag_move_hint
-                };
-                egui::Area::new(egui::Id::new("velo_drag_pill"))
-                    .order(egui::Order::Tooltip)
-                    .fixed_pos(pos + egui::vec2(14.0, 14.0))
-                    .interactable(false)
-                    .show(ctx, |ui| {
-                        egui::Frame::new()
-                            .fill(pal.bg_elevated)
-                            .stroke(egui::Stroke::new(1.3_f32, pal.accent))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(10, 5))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {} {}",
-                                        verb,
-                                        self.drag.sources.len(),
-                                        t.items_unit
-                                    ))
-                                    .strong()
-                                    .size(12.0)
-                                    .color(pal.text_primary),
-                                );
-                            });
-                    });
+            let mut handed_off = false;
+            if !self.drag.sources.is_empty() {
+                if let Some(hwnd) = self.ole_drop.hwnd() {
+                    if win::ole_drag::should_handoff_to_os_drag(hwnd) {
+                        let sources = self.drag.sources.clone();
+                        self.drag.clear();
+                        let outcome = win::ole_drag::start_ole_file_drag(hwnd, &sources);
+                        if outcome.moved {
+                            self.trigger_scan_active_tab(PaneId::Left, false, ctx);
+                            if self.config.dual_pane {
+                                self.trigger_scan_active_tab(PaneId::Right, false, ctx);
+                            }
+                            self.refresh_drives_async(ctx);
+                        }
+                        handed_off = true;
+                        ctx.request_repaint();
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(16));
+                    }
+                }
             }
-            if ctx.input(|i| i.pointer.any_released() || !i.pointer.primary_down()) {
-                self.drag.clear();
+
+            if !handed_off {
+                if let Some(pos) = ctx.pointer_interact_pos() {
+                    let is_copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                    let verb = if is_copy {
+                        t.drag_copy_hint
+                    } else {
+                        t.drag_move_hint
+                    };
+                    egui::Area::new(egui::Id::new("velo_drag_pill"))
+                        .order(egui::Order::Tooltip)
+                        .fixed_pos(pos + egui::vec2(14.0, 14.0))
+                        .interactable(false)
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(pal.bg_elevated)
+                                .stroke(egui::Stroke::new(1.3_f32, pal.accent))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {} {}",
+                                            verb,
+                                            self.drag.sources.len(),
+                                            t.items_unit
+                                        ))
+                                        .strong()
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                    );
+                                });
+                        });
+                }
+                if ctx.input(|i| i.pointer.any_released() || !i.pointer.primary_down()) {
+                    self.drag.clear();
+                }
             }
         }
 

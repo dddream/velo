@@ -24,6 +24,86 @@ pub struct InlineRenameState {
     pub need_focus: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct MarqueeState {
+    pub start_content: Pos2,
+    pub current_content: Pos2,
+    pub active: bool,
+    pub base_selection: HashSet<PathBuf>,
+    pub additive: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MarqueeLayout {
+    Details {
+        row_h: f32,
+    },
+    Grid {
+        cols: usize,
+        cell_w: f32,
+        cell_h: f32,
+        gap: f32,
+        pad: f32,
+        row_stride: f32,
+        y_pad: f32,
+    },
+}
+
+fn marquee_intersecting_rows(
+    sel_rect: Rect,
+    total_rows: usize,
+    layout: MarqueeLayout,
+) -> Vec<usize> {
+    if total_rows == 0 {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    match layout {
+        MarqueeLayout::Details { row_h } => {
+            let first = ((sel_rect.top() / row_h).floor().max(0.0) as usize).min(total_rows);
+            let last_excl = ((sel_rect.bottom() / row_h).ceil().max(0.0) as usize).min(total_rows);
+            for r in first..last_excl {
+                let row_top = (r as f32) * row_h;
+                let row_bot = row_top + row_h;
+                if sel_rect.bottom() >= row_top && sel_rect.top() <= row_bot {
+                    hits.push(r);
+                }
+            }
+        }
+        MarqueeLayout::Grid {
+            cols,
+            cell_w,
+            cell_h,
+            gap,
+            pad,
+            row_stride,
+            y_pad,
+        } => {
+            let cols = cols.max(1);
+            let grid_rows = (total_rows + cols - 1) / cols;
+            let first_gr =
+                ((sel_rect.top() / row_stride).floor().max(0.0) as usize).min(grid_rows);
+            let last_gr_excl =
+                ((sel_rect.bottom() / row_stride).ceil().max(0.0) as usize).min(grid_rows);
+            for gr in first_gr..last_gr_excl {
+                let y = (gr as f32) * row_stride + y_pad;
+                for col in 0..cols {
+                    let row = gr * cols + col;
+                    if row >= total_rows {
+                        break;
+                    }
+                    let x = pad + (col as f32) * (cell_w + gap);
+                    let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
+                    if sel_rect.intersects(card) {
+                        hits.push(row);
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
 pub struct TabState {
     pub id: u64,
     pub current_dir: PathBuf,
@@ -50,6 +130,8 @@ pub struct TabState {
     pub last_scan_ms: f64,
     pub error: Option<String>,
     pub inline_rename: Option<InlineRenameState>,
+    pub marquee: Option<MarqueeState>,
+    pub marquee_scroll_to: Option<f32>,
     pub last_grid_cols: usize,
     pub last_scroll_y: f32,
 }
@@ -82,6 +164,8 @@ impl TabState {
             last_scan_ms: 0.0,
             error: None,
             inline_rename: None,
+            marquee: None,
+            marquee_scroll_to: None,
             last_grid_cols: 1,
             last_scroll_y: 0.0,
         }
@@ -420,12 +504,31 @@ pub fn show_pane(
                     let mut middle_clicked_row: Option<usize> = None;
                     let mut right_clicked_row: Option<usize> = None;
                     let mut started_drag_paths: Option<Vec<PathBuf>> = None;
+                    let mut drag_select_row: Option<usize> = None;
                     let mut dropped_into_dir: Option<PathBuf> = None;
                     let mut commit_rename: Option<(PathBuf, String)> = None;
                     let mut cancel_rename = false;
+                    let mut empty_clicked = false;
+                    let mut pressed_on_file_drag_zone = false;
                     let pane_body_rect = ui.available_rect_before_wrap();
 
-                    if view_mode == ViewMode::Details {
+                    let (ptr_primary_pressed, ptr_primary_down, ptr_press_origin, ptr_pos, ptr_mods) =
+                        ui.input(|i| {
+                            (
+                                i.pointer.primary_pressed(),
+                                i.pointer.primary_down(),
+                                i.pointer.press_origin(),
+                                i.pointer.interact_pos(),
+                                i.modifiers,
+                            )
+                        });
+                    let moved_enough_for_drag = ptr_primary_down
+                        && !ptr_mods.shift
+                        && ptr_press_origin
+                            .zip(ptr_pos)
+                            .map_or(false, |(o, p)| (p - o).length() >= 6.0);
+
+                    let (viewport_rect, scroll_y, content_h, marquee_layout) = if view_mode == ViewMode::Details {
                         tab.last_grid_cols = 1;
                         let row_h = 28.0;
 
@@ -433,10 +536,13 @@ pub fn show_pane(
                             .id_salt(("file_list", pane_id, tab.id, 0u8))
                             .max_height(list_h)
                             .min_scrolled_height(list_h)
+                            .drag_to_scroll(false)
                             .auto_shrink([false, false]);
 
                         // Smooth edge-tracking scroll (only moves when cursor exits viewport)
-                        if let Some(target_row) = tab.scroll_to_row.take() {
+                        if let Some(m_y) = tab.marquee_scroll_to.take() {
+                            scroll_area = scroll_area.vertical_scroll_offset(m_y.max(0.0));
+                        } else if let Some(target_row) = tab.scroll_to_row.take() {
                             let y_top = (target_row as f32) * row_h;
                             let y_bot = y_top + row_h;
                             let cur_y = tab.last_scroll_y;
@@ -472,7 +578,7 @@ pub fn show_pane(
 
                             let (rect, resp) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), row_h),
-                                Sense::click_and_drag(),
+                                Sense::click(),
                             );
 
                             let drop_folder_hover = drag.active
@@ -579,6 +685,7 @@ pub fn show_pane(
                                 );
                             }
 
+                            let mut name_hit_right = name_rect.right();
                             if is_renaming {
                                 if let Some(ref mut ren) = tab.inline_rename {
                                     let edit_rect = name_rect.shrink2(Vec2::new(0.0, 3.0));
@@ -602,11 +709,17 @@ pub fn show_pane(
                                     }
                                 }
                             } else {
-                                ui.painter().with_clip_rect(name_rect).text(
-                                    Pos2::new(name_rect.left(), rect.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    &entry.name,
+                                let galley = ui.painter().layout_no_wrap(
+                                    entry.name.clone(),
                                     FontId::proportional(13.0),
+                                    text_color,
+                                );
+                                name_hit_right =
+                                    (name_rect.left() + galley.size().x + 14.0).min(name_rect.right());
+                                let text_y = rect.center().y - galley.size().y * 0.5;
+                                ui.painter().with_clip_rect(name_rect).galley(
+                                    Pos2::new(name_rect.left(), text_y),
+                                    galley,
                                     text_color,
                                 );
 
@@ -791,10 +904,27 @@ pub fn show_pane(
                             );
 
                             if !is_renaming {
-                                if resp.drag_started() {
+                                // Only dragging from icon + filename text initiates a file drag;
+                                // dragging from blank space / right columns draws a multi-select box!
+                                let drag_hit_rect = Rect::from_min_max(
+                                    Pos2::new(rect.left() + 6.0, rect.top()),
+                                    Pos2::new(name_hit_right, rect.bottom()),
+                                );
+                                if ptr_primary_pressed
+                                    && ptr_pos.map_or(false, |p| drag_hit_rect.contains(p))
+                                {
+                                    pressed_on_file_drag_zone = true;
+                                }
+                                if !drag.active
+                                    && tab.marquee.is_none()
+                                    && started_drag_paths.is_none()
+                                    && moved_enough_for_drag
+                                    && ptr_press_origin.map_or(false, |o| drag_hit_rect.contains(o))
+                                {
                                     let paths = if is_selected {
                                         tab.selected_paths_ordered()
                                     } else {
+                                        drag_select_row = Some(row);
                                         vec![entry.path.clone()]
                                     };
                                     started_drag_paths = Some(paths);
@@ -802,9 +932,8 @@ pub fn show_pane(
                                 if resp.double_clicked() {
                                     double_clicked_row = Some(row);
                                 } else if resp.clicked() {
-                                    let mods = ui.input(|i| i.modifiers);
                                     clicked_row =
-                                        Some((row, mods.ctrl || mods.command, mods.shift));
+                                        Some((row, ptr_mods.ctrl || ptr_mods.command, ptr_mods.shift));
                                 } else if resp.middle_clicked() {
                                     middle_clicked_row = Some(row);
                                 }
@@ -845,8 +974,7 @@ pub fn show_pane(
                             Sense::click(),
                         );
                         if empty_resp.clicked() {
-                            actions.push(AppAction::FocusPane(pane_id));
-                            tab.selected.clear();
+                            empty_clicked = true;
                         }
                         let cur_dir = tab.current_dir.clone();
                         empty_resp.context_menu(|ui| {
@@ -866,6 +994,12 @@ pub fn show_pane(
                         });
                     });
                         tab.last_scroll_y = out.state.offset.y;
+                        (
+                            out.inner_rect,
+                            out.state.offset.y,
+                            out.content_size.y,
+                            MarqueeLayout::Details { row_h },
+                        )
                     } else {
                         // Compact List / Medium Thumbnails / Large Thumbnails (virtualized grid)
                         let is_compact = view_mode == ViewMode::CompactList;
@@ -908,10 +1042,13 @@ pub fn show_pane(
                             .id_salt(("file_list", pane_id, tab.id, view_mode as u8))
                             .max_height(list_h)
                             .min_scrolled_height(list_h)
+                            .drag_to_scroll(false)
                             .auto_shrink([false, false]);
 
                         // Smooth edge-tracking scroll for grid/thumbnail modes
-                        if let Some(target_row) = tab.scroll_to_row.take() {
+                        if let Some(m_y) = tab.marquee_scroll_to.take() {
+                            scroll_area = scroll_area.vertical_scroll_offset(m_y.max(0.0));
+                        } else if let Some(target_row) = tab.scroll_to_row.take() {
                             let target_grid_row = target_row / cols;
                             let y_top = (target_grid_row as f32) * row_stride;
                             let y_bot = y_top + row_stride;
@@ -963,7 +1100,7 @@ pub fn show_pane(
                                     let card_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
 
                                     let id = ui.id().with(("grid_item", pane_id, tab.id, row));
-                                    let resp = ui.interact(card_rect, id, Sense::click_and_drag());
+                                    let resp = ui.interact(card_rect, id, Sense::click());
 
                                     let drop_folder_hover = drag.active
                                         && entry.is_dir
@@ -1391,10 +1528,21 @@ pub fn show_pane(
                                         };
                                         resp.clone().on_hover_text(hover_info);
 
-                                        if resp.drag_started() {
+                                        if ptr_primary_pressed
+                                            && ptr_pos.map_or(false, |p| card_rect.contains(p))
+                                        {
+                                            pressed_on_file_drag_zone = true;
+                                        }
+                                        if !drag.active
+                                            && tab.marquee.is_none()
+                                            && started_drag_paths.is_none()
+                                            && moved_enough_for_drag
+                                            && ptr_press_origin.map_or(false, |o| card_rect.contains(o))
+                                        {
                                             let paths = if is_selected {
                                                 tab.selected_paths_ordered()
                                             } else {
+                                                drag_select_row = Some(row);
                                                 vec![entry.path.clone()]
                                             };
                                             started_drag_paths = Some(paths);
@@ -1402,11 +1550,10 @@ pub fn show_pane(
                                         if resp.double_clicked() {
                                             double_clicked_row = Some(row);
                                         } else if resp.clicked() {
-                                            let mods = ui.input(|i| i.modifiers);
                                             clicked_row = Some((
                                                 row,
-                                                mods.ctrl || mods.command,
-                                                mods.shift,
+                                                ptr_mods.ctrl || ptr_mods.command,
+                                                ptr_mods.shift,
                                             ));
                                         } else if resp.middle_clicked() {
                                             middle_clicked_row = Some(row);
@@ -1449,8 +1596,7 @@ pub fn show_pane(
                                 Sense::click(),
                             );
                             if empty_resp.clicked() {
-                                actions.push(AppAction::FocusPane(pane_id));
-                                tab.selected.clear();
+                                empty_clicked = true;
                             }
                             let cur_dir = tab.current_dir.clone();
                             empty_resp.context_menu(|ui| {
@@ -1470,6 +1616,152 @@ pub fn show_pane(
                             });
                         });
                         tab.last_scroll_y = out.state.offset.y;
+                        let y_pad = if is_compact { 2.0 } else { gap * 0.5 };
+                        (
+                            out.inner_rect,
+                            out.state.offset.y,
+                            out.content_size.y,
+                            MarqueeLayout::Grid {
+                                cols,
+                                cell_w,
+                                cell_h,
+                                gap,
+                                pad,
+                                row_stride,
+                                y_pad,
+                            },
+                        )
+                    };
+
+                    // Rubber-band marquee multi-select box (all 4 view modes, virtualized + auto-scroll)
+                    let mut marquee_suppress_click = false;
+                    if ptr_primary_pressed
+                        && !drag.active
+                        && started_drag_paths.is_none()
+                        && tab.inline_rename.is_none()
+                        && !pressed_on_file_drag_zone
+                    {
+                        if let Some(p) = ptr_pos {
+                            if viewport_rect.contains(p) {
+                                let content_pt = Pos2::new(
+                                    (p.x - viewport_rect.left()).clamp(0.0, viewport_rect.width()),
+                                    (p.y - viewport_rect.top() + scroll_y).max(0.0),
+                                );
+                                let additive = ptr_mods.ctrl || ptr_mods.command;
+                                tab.marquee = Some(MarqueeState {
+                                    start_content: content_pt,
+                                    current_content: content_pt,
+                                    active: false,
+                                    base_selection: if additive {
+                                        tab.selected.clone()
+                                    } else {
+                                        HashSet::new()
+                                    },
+                                    additive,
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(mut m) = tab.marquee.take() {
+                        if ptr_primary_down && !drag.active {
+                            if let Some(p) = ptr_pos {
+                                if m.active {
+                                    let max_scroll = (content_h - viewport_rect.height()).max(0.0);
+                                    if p.y < viewport_rect.top() + 24.0 && scroll_y > 0.0 {
+                                        let speed = ((viewport_rect.top() + 24.0 - p.y) * 0.45)
+                                            .clamp(3.0, 22.0);
+                                        tab.marquee_scroll_to = Some((scroll_y - speed).max(0.0));
+                                        ui.ctx().request_repaint();
+                                    } else if p.y > viewport_rect.bottom() - 24.0
+                                        && scroll_y < max_scroll
+                                    {
+                                        let speed = ((p.y - (viewport_rect.bottom() - 24.0)) * 0.45)
+                                            .clamp(3.0, 22.0);
+                                        tab.marquee_scroll_to =
+                                            Some((scroll_y + speed).min(max_scroll));
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+
+                                m.current_content = Pos2::new(
+                                    (p.x - viewport_rect.left()).clamp(0.0, viewport_rect.width()),
+                                    (p.y - viewport_rect.top() + scroll_y).max(0.0),
+                                );
+                                if !m.active && (m.current_content - m.start_content).length() >= 5.0
+                                {
+                                    m.active = true;
+                                    actions.push(AppAction::FocusPane(pane_id));
+                                }
+                                if m.active {
+                                    marquee_suppress_click = true;
+                                    let sel_rect =
+                                        Rect::from_two_pos(m.start_content, m.current_content);
+                                    let hit_rows = marquee_intersecting_rows(
+                                        sel_rect,
+                                        total_rows,
+                                        marquee_layout,
+                                    );
+                                    if m.additive {
+                                        tab.selected = m.base_selection.clone();
+                                        for r in &hit_rows {
+                                            if let Some(entry) = tab
+                                                .visible_indices
+                                                .get(*r)
+                                                .and_then(|&idx| tab.entries.get(idx))
+                                            {
+                                                if tab.selected.contains(&entry.path) {
+                                                    tab.selected.remove(&entry.path);
+                                                } else {
+                                                    tab.selected.insert(entry.path.clone());
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        tab.selected.clear();
+                                        for r in &hit_rows {
+                                            if let Some(entry) = tab
+                                                .visible_indices
+                                                .get(*r)
+                                                .and_then(|&idx| tab.entries.get(idx))
+                                            {
+                                                tab.selected.insert(entry.path.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Some(&last_r) = hit_rows.last() {
+                                        tab.cursor_row = Some(last_r);
+                                        tab.anchor_row = hit_rows.first().copied();
+                                    }
+
+                                    let s_start = Pos2::new(
+                                        viewport_rect.left() + m.start_content.x,
+                                        viewport_rect.top() + m.start_content.y - scroll_y,
+                                    );
+                                    let s_cur = Pos2::new(
+                                        viewport_rect.left() + m.current_content.x,
+                                        viewport_rect.top() + m.current_content.y - scroll_y,
+                                    );
+                                    let box_rect = Rect::from_two_pos(s_start, s_cur);
+                                    let fill = Color32::from_rgba_unmultiplied(
+                                        pal.accent.r(),
+                                        pal.accent.g(),
+                                        pal.accent.b(),
+                                        44,
+                                    );
+                                    ui.painter().with_clip_rect(viewport_rect).rect(
+                                        box_rect,
+                                        CornerRadius::same(2),
+                                        fill,
+                                        Stroke::new(1.2_f32, pal.accent),
+                                        StrokeKind::Inside,
+                                    );
+                                }
+                            }
+                            tab.marquee = Some(m);
+                        } else if m.active {
+                            marquee_suppress_click = true;
+                        }
                     }
 
                     // Dual-pane drop onto the OTHER pane's body
@@ -1491,6 +1783,10 @@ pub fn show_pane(
                     }
 
                     if let Some(paths) = started_drag_paths {
+                        if let Some(r) = drag_select_row {
+                            tab.select_row(r, false, false);
+                        }
+                        tab.marquee = None;
                         drag.sources = paths;
                         drag.source_pane = Some(pane_id);
                         drag.active = true;
@@ -1517,9 +1813,16 @@ pub fn show_pane(
                         actions.push(AppAction::CancelInlineRename(pane_id));
                     }
 
-                    if let Some((row, ctrl, shift)) = clicked_row {
-                        actions.push(AppAction::FocusPane(pane_id));
-                        tab.select_row(row, ctrl, shift);
+                    if !marquee_suppress_click && !drag.active {
+                        if let Some((row, ctrl, shift)) = clicked_row {
+                            actions.push(AppAction::FocusPane(pane_id));
+                            tab.select_row(row, ctrl, shift);
+                        } else if empty_clicked {
+                            actions.push(AppAction::FocusPane(pane_id));
+                            if !(ptr_mods.ctrl || ptr_mods.command) {
+                                tab.selected.clear();
+                            }
+                        }
                     }
                     if let Some(row) = right_clicked_row {
                         actions.push(AppAction::FocusPane(pane_id));
@@ -2073,4 +2376,37 @@ fn show_pane_status_bar(
                 });
             });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_marquee_intersecting_rows_details_and_grid() {
+        // Details view: 28px rows, marquee sweeping rows 2..=5
+        let sel = Rect::from_min_max(Pos2::new(260.0, 60.0), Pos2::new(500.0, 150.0));
+        let hits = marquee_intersecting_rows(sel, 20, MarqueeLayout::Details { row_h: 28.0 });
+        assert_eq!(hits, vec![2, 3, 4, 5]);
+
+        // Grid view: 3 cols, 100x100 cards, gap 10, pad 10, stride 110, y_pad 5
+        // Col 0: x in [10, 110], Col 1: x in [120, 220], Col 2: x in [230, 330]
+        // Row 0: y in [5, 105], Row 1: y in [115, 215]
+        let grid_sel = Rect::from_min_max(Pos2::new(130.0, 80.0), Pos2::new(250.0, 140.0));
+        let grid_hits = marquee_intersecting_rows(
+            grid_sel,
+            8,
+            MarqueeLayout::Grid {
+                cols: 3,
+                cell_w: 100.0,
+                cell_h: 100.0,
+                gap: 10.0,
+                pad: 10.0,
+                row_stride: 110.0,
+                y_pad: 5.0,
+            },
+        );
+        // Hits (row 0, col 1=1 & col 2=2) and (row 1, col 1=4 & col 2=5)
+        assert_eq!(grid_hits, vec![1, 2, 4, 5]);
+    }
 }
