@@ -1,0 +1,724 @@
+use crate::fs::ops::generate_unique_path;
+use crate::win::{from_wide_null, to_wide_null};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::null_mut;
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ, REG_SZ,
+};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub struct SevenZipBin {
+    pub path: PathBuf,
+    pub is_gui: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExternalTools {
+    pub seven_zip: Option<SevenZipBin>,
+    pub ffmpeg: Option<PathBuf>,
+}
+
+impl ExternalTools {
+    pub fn detect() -> Self {
+        Self {
+            seven_zip: detect_7zip(),
+            ffmpeg: detect_ffmpeg(),
+        }
+    }
+
+    pub fn has_7zip(&self) -> bool {
+        self.seven_zip.is_some()
+    }
+
+    pub fn has_ffmpeg(&self) -> bool {
+        self.ffmpeg.is_some()
+    }
+}
+
+fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    let subkey_w = to_wide_null(subkey);
+    let val_w = to_wide_null(value_name);
+    unsafe {
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut reg_type = 0u32;
+        let mut byte_len = 0u32;
+        let q1 = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            null_mut(),
+            &mut byte_len,
+        );
+        if q1 != 0 || byte_len == 0 || reg_type != REG_SZ {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize + 1) / 2 + 1];
+        let q2 = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        );
+        RegCloseKey(hkey);
+        if q2 != 0 {
+            return None;
+        }
+        let s = from_wide_null(&buf);
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+}
+
+fn find_in_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(exe_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn probe_7zip_dir(dir: &Path) -> Option<SevenZipBin> {
+    let gui = dir.join("7zG.exe");
+    if gui.is_file() {
+        return Some(SevenZipBin {
+            path: gui,
+            is_gui: true,
+        });
+    }
+    let cli = dir.join("7z.exe");
+    if cli.is_file() {
+        return Some(SevenZipBin {
+            path: cli,
+            is_gui: false,
+        });
+    }
+    None
+}
+
+/// Auto-detects installed 7-Zip (`7zG.exe` GUI preferred for password prompts & progress dialog,
+/// falling back to `7z.exe`):
+/// 1. Next to `velo.exe` (optional portable kit)
+/// 2. Windows Registry (`HKLM`/`HKCU\SOFTWARE\7-Zip`)
+/// 3. Standard install folders (`Program Files\7-Zip`, `Program Files (x86)\7-Zip`, Scoop)
+/// 4. `%PATH%`
+pub fn detect_7zip() -> Option<SevenZipBin> {
+    // 1. Portable next to velo.exe
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Some(found) = probe_7zip_dir(dir) {
+                return Some(found);
+            }
+            if let Some(found) = probe_7zip_dir(&dir.join("7-Zip")) {
+                return Some(found);
+            }
+        }
+    }
+
+    // 2. Windows Registry
+    let reg_checks = [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\7-Zip", "Path64"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\7-Zip", "Path"),
+        (HKEY_CURRENT_USER, r"SOFTWARE\7-Zip", "Path64"),
+        (HKEY_CURRENT_USER, r"SOFTWARE\7-Zip", "Path"),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\7-Zip", "Path"),
+    ];
+    for (hive, subkey, val) in reg_checks {
+        if let Some(p) = read_reg_string(hive, subkey, val) {
+            if let Some(found) = probe_7zip_dir(Path::new(p.trim())) {
+                return Some(found);
+            }
+        }
+    }
+
+    // 3. Common install locations
+    let mut dirs = vec![
+        PathBuf::from(r"C:\Program Files\7-Zip"),
+        PathBuf::from(r"C:\Program Files (x86)\7-Zip"),
+    ];
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        dirs.push(PathBuf::from(&profile).join(r"scoop\apps\7zip\current"));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Programs").join("7-Zip"));
+    }
+    for d in dirs {
+        if let Some(found) = probe_7zip_dir(&d) {
+            return Some(found);
+        }
+    }
+
+    // 4. PATH
+    if let Some(p) = find_in_path("7zG.exe") {
+        return Some(SevenZipBin {
+            path: p,
+            is_gui: true,
+        });
+    }
+    if let Some(p) = find_in_path("7z.exe") {
+        return Some(SevenZipBin {
+            path: p,
+            is_gui: false,
+        });
+    }
+    None
+}
+
+/// Auto-detects `ffmpeg.exe` without bloating `velo.exe`:
+/// 1. Next to `velo.exe` (`velo_dir\ffmpeg.exe` or `velo_dir\ffmpeg\bin\ffmpeg.exe`)
+/// 2. `%PATH%`
+/// 3. Standard Windows locations (`C:\ffmpeg\bin\ffmpeg.exe`, `C:\ffmpeg\ffmpeg.exe`,
+///    `Program Files\ffmpeg\bin\ffmpeg.exe`, WinGet Links, Scoop, Chocolatey)
+pub fn detect_ffmpeg() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for rel in ["ffmpeg.exe", r"ffmpeg\bin\ffmpeg.exe", r"bin\ffmpeg.exe"] {
+                let cand = dir.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    if let Some(p) = find_in_path("ffmpeg.exe") {
+        return Some(p);
+    }
+
+    let mut candidates = vec![
+        PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"),
+        PathBuf::from(r"C:\ffmpeg\ffmpeg.exe"),
+        PathBuf::from(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\ffmpeg\bin\ffmpeg.exe"),
+        PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
+    ];
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(&local).join(r"Microsoft\WinGet\Links\ffmpeg.exe"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        candidates.push(PathBuf::from(&profile).join(r"scoop\shims\ffmpeg.exe"));
+        candidates.push(PathBuf::from(&profile).join(r"scoop\apps\ffmpeg\current\bin\ffmpeg.exe"));
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn ext_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+pub fn is_builtin_zip_path(path: &Path) -> bool {
+    matches!(ext_lower(path).as_str(), "zip" | "cbz")
+}
+
+pub fn is_7zip_archive_path(path: &Path) -> bool {
+    matches!(
+        ext_lower(path).as_str(),
+        "zip"
+            | "cbz"
+            | "7z"
+            | "rar"
+            | "cbr"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "xz"
+            | "txz"
+            | "bz2"
+            | "tbz2"
+            | "zst"
+            | "lz4"
+            | "iso"
+            | "cab"
+            | "wim"
+            | "apk"
+            | "jar"
+            | "001"
+    )
+}
+
+pub fn is_extractable_path(path: &Path, has_7zip: bool) -> bool {
+    if has_7zip {
+        is_7zip_archive_path(path)
+    } else {
+        is_builtin_zip_path(path)
+    }
+}
+
+pub fn is_convertible_image_path(path: &Path) -> bool {
+    matches!(
+        ext_lower(path).as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "tga"
+            | "gif"
+            | "heic"
+            | "heif"
+            | "avif"
+            | "dng"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "arw"
+            | "orf"
+            | "rw2"
+    )
+}
+
+pub fn is_convertible_video_path(path: &Path) -> bool {
+    matches!(
+        ext_lower(path).as_str(),
+        "mp4"
+            | "mkv"
+            | "mov"
+            | "avi"
+            | "wmv"
+            | "webm"
+            | "m4v"
+            | "flv"
+            | "ts"
+            | "m2ts"
+            | "mpg"
+            | "mpeg"
+            | "3gp"
+    )
+}
+
+/// Computes a clean folder name for "Extract to `<name>\`" (handles `.tar.gz`, `.7z.001`, `.zip`, etc.).
+pub fn archive_extract_stem(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("extracted");
+    let low = name.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".7z.001", ".zip.001"] {
+        if low.ends_with(compound) && name.len() > compound.len() {
+            return name[..name.len() - compound.len()].to_string();
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("extracted")
+        .to_string()
+}
+
+pub fn extract_with_7zip(
+    bin: &SevenZipBin,
+    archive: &Path,
+    dest_dir: &Path,
+    into_subdir: bool,
+) -> Result<PathBuf, String> {
+    let target_dir = if into_subdir {
+        let sub = dest_dir.join(archive_extract_stem(archive));
+        std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        sub
+    } else {
+        dest_dir.to_path_buf()
+    };
+
+    let mut cmd = Command::new(&bin.path);
+    cmd.arg("x")
+        .arg(archive)
+        .arg(format!("-o{}", target_dir.to_string_lossy()));
+    if !bin.is_gui {
+        // Non-interactive CLI mode: auto-rename collisions & hide console flash
+        cmd.arg("-aou").creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("無法啟動 7-Zip: {}", e))?;
+    // 7-Zip exit codes: 0 = OK, 1 = Warning (non-fatal), 255 = User cancelled
+    match status.code() {
+        Some(0) | Some(1) => Ok(target_dir),
+        Some(255) => Err("已取消解壓縮".to_string()),
+        code => Err(format!("7-Zip 解壓縮失敗 (code {:?})", code)),
+    }
+}
+
+pub fn compress_with_7zip(
+    bin: &SevenZipBin,
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    as_7z: bool,
+) -> Result<PathBuf, String> {
+    if sources.is_empty() {
+        return Err("未選取任何檔案".to_string());
+    }
+    let ext = if as_7z { "7z" } else { "zip" };
+    let stem = if sources.len() == 1 {
+        sources[0]
+            .file_stem()
+            .or_else(|| sources[0].file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string()
+    } else {
+        dest_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("archive")
+            .to_string()
+    };
+    let raw_out = dest_dir.join(format!("{}.{}", stem, ext));
+    let out_archive = if raw_out.exists() {
+        generate_unique_path(&raw_out)
+    } else {
+        raw_out
+    };
+
+    let mut cmd = Command::new(&bin.path);
+    cmd.arg("a")
+        .arg(if as_7z { "-t7z" } else { "-tzip" })
+        .arg(&out_archive);
+    for src in sources {
+        cmd.arg(src);
+    }
+    if !bin.is_gui {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("無法啟動 7-Zip: {}", e))?;
+    match status.code() {
+        Some(0) | Some(1) => Ok(out_archive),
+        Some(255) => Err("已取消壓縮".to_string()),
+        code => Err(format!("7-Zip 壓縮失敗 (code {:?})", code)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoTargetFormat {
+    Mp4,
+    Mkv,
+    Mov,
+    Webm,
+    Gif,
+    Mp3,
+}
+
+impl VideoTargetFormat {
+    pub const ALL: [VideoTargetFormat; 6] = [
+        Self::Mp4,
+        Self::Mkv,
+        Self::Mov,
+        Self::Webm,
+        Self::Gif,
+        Self::Mp3,
+    ];
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::Mov => "mov",
+            Self::Webm => "webm",
+            Self::Gif => "gif",
+            Self::Mp3 => "mp3",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "MP4 (H.264)",
+            Self::Mkv => "MKV (H.264)",
+            Self::Mov => "MOV (H.264)",
+            Self::Webm => "WebM (VP9)",
+            Self::Gif => "GIF",
+            Self::Mp3 => "MP3 (Audio)",
+        }
+    }
+
+    pub fn is_audio_only(self) -> bool {
+        matches!(self, Self::Mp3)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoMaxHeight {
+    Original,
+    P1080,
+    P720,
+    P480,
+}
+
+impl VideoMaxHeight {
+    pub fn pixels(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+            Self::P480 => Some(480),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoQuality {
+    High,
+    Balanced,
+    Compact,
+}
+
+impl VideoQuality {
+    pub fn h264_crf(self) -> &'static str {
+        match self {
+            Self::High => "18",
+            Self::Balanced => "23",
+            Self::Compact => "28",
+        }
+    }
+
+    pub fn vp9_crf(self) -> &'static str {
+        match self {
+            Self::High => "24",
+            Self::Balanced => "31",
+            Self::Compact => "36",
+        }
+    }
+}
+
+pub fn build_ffmpeg_video_args(
+    src: &Path,
+    dst: &Path,
+    format: VideoTargetFormat,
+    max_h: VideoMaxHeight,
+    quality: VideoQuality,
+) -> Vec<String> {
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-i".to_string(),
+        src.to_string_lossy().into_owned(),
+    ];
+
+    match format {
+        VideoTargetFormat::Mp4 | VideoTargetFormat::Mov => {
+            if let Some(h) = max_h.pixels() {
+                args.push("-vf".to_string());
+                args.push(format!("scale=-2:'min({},ih)'", h));
+            }
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                "medium".to_string(),
+                "-crf".to_string(),
+                quality.h264_crf().to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                "192k".to_string(),
+            ]);
+            if format == VideoTargetFormat::Mp4 {
+                args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+            }
+        }
+        VideoTargetFormat::Mkv => {
+            if let Some(h) = max_h.pixels() {
+                args.push("-vf".to_string());
+                args.push(format!("scale=-2:'min({},ih)'", h));
+            }
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-preset".to_string(),
+                "medium".to_string(),
+                "-crf".to_string(),
+                quality.h264_crf().to_string(),
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                "192k".to_string(),
+            ]);
+        }
+        VideoTargetFormat::Webm => {
+            if let Some(h) = max_h.pixels() {
+                args.push("-vf".to_string());
+                args.push(format!("scale=-2:'min({},ih)'", h));
+            }
+            args.extend([
+                "-c:v".to_string(),
+                "libvpx-vp9".to_string(),
+                "-crf".to_string(),
+                quality.vp9_crf().to_string(),
+                "-b:v".to_string(),
+                "0".to_string(),
+                "-c:a".to_string(),
+                "libopus".to_string(),
+            ]);
+        }
+        VideoTargetFormat::Gif => {
+            let max_w = match max_h {
+                VideoMaxHeight::P480 => 480,
+                VideoMaxHeight::P720 => 640,
+                VideoMaxHeight::P1080 | VideoMaxHeight::Original => 640,
+            };
+            args.extend([
+                "-vf".to_string(),
+                format!(
+                    "fps=15,scale='min({},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+                    max_w
+                ),
+            ]);
+        }
+        VideoTargetFormat::Mp3 => {
+            args.extend([
+                "-vn".to_string(),
+                "-c:a".to_string(),
+                "libmp3lame".to_string(),
+                "-q:a".to_string(),
+                "2".to_string(),
+            ]);
+        }
+    }
+
+    args.push(dst.to_string_lossy().into_owned());
+    args
+}
+
+pub fn convert_video_with_ffmpeg(
+    ffmpeg: &Path,
+    src: &Path,
+    dest_dir: &Path,
+    format: VideoTargetFormat,
+    max_h: VideoMaxHeight,
+    quality: VideoQuality,
+) -> Result<PathBuf, String> {
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    let raw_dst = dest_dir.join(format!("{}.{}", stem, format.ext()));
+    let dst = if raw_dst.exists() {
+        generate_unique_path(&raw_dst)
+    } else {
+        raw_dst
+    };
+
+    let args = build_ffmpeg_video_args(src, &dst, format, max_h, quality);
+    let output = Command::new(ffmpeg)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("無法執行 ffmpeg: {}", e))?;
+
+    if output.status.success() {
+        Ok(dst)
+    } else {
+        let _ = std::fs::remove_file(&dst);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let brief = stderr.lines().last().unwrap_or("FFmpeg 轉檔失敗").to_string();
+        Err(brief)
+    }
+}
+
+pub fn encode_png_to_webp_with_ffmpeg(
+    ffmpeg: &Path,
+    src_png: &Path,
+    dst_webp: &Path,
+    quality: u8,
+) -> Result<(), String> {
+    let q = quality.clamp(10, 100);
+    let output = Command::new(ffmpeg)
+        .args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+        ])
+        .arg(src_png)
+        .args(["-c:v", "libwebp", "-quality", &q.to_string()])
+        .arg(dst_webp)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("無法執行 ffmpeg: {}", e))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(stderr.lines().last().unwrap_or("WebP 編碼失敗").to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_archive_stem_and_extension_classifiers() {
+        assert_eq!(archive_extract_stem(Path::new("photos.zip")), "photos");
+        assert_eq!(archive_extract_stem(Path::new("backup.tar.gz")), "backup");
+        assert_eq!(archive_extract_stem(Path::new("parts.7z.001")), "parts");
+        assert!(is_extractable_path(Path::new("a.zip"), false));
+        assert!(!is_extractable_path(Path::new("a.rar"), false));
+        assert!(is_extractable_path(Path::new("a.rar"), true));
+        assert!(is_extractable_path(Path::new("a.7z"), true));
+        assert!(is_convertible_image_path(Path::new("IMG_001.HEIC")));
+        assert!(is_convertible_image_path(Path::new("pic.webp")));
+        assert!(is_convertible_video_path(Path::new("clip.MKV")));
+    }
+
+    #[test]
+    fn test_build_ffmpeg_video_args_presets() {
+        let args = build_ffmpeg_video_args(
+            Path::new(r"C:\v\in.mkv"),
+            Path::new(r"C:\v\out.mp4"),
+            VideoTargetFormat::Mp4,
+            VideoMaxHeight::P720,
+            VideoQuality::Balanced,
+        );
+        assert!(args.iter().any(|a| a == "libx264"));
+        assert!(args.iter().any(|a| a == "+faststart"));
+        assert!(args.iter().any(|a| a.contains("min(720,ih)")));
+
+        let mp3_args = build_ffmpeg_video_args(
+            Path::new(r"C:\v\in.mp4"),
+            Path::new(r"C:\v\out.mp3"),
+            VideoTargetFormat::Mp3,
+            VideoMaxHeight::Original,
+            VideoQuality::High,
+        );
+        assert!(mp3_args.iter().any(|a| a == "-vn"));
+        assert!(mp3_args.iter().any(|a| a == "libmp3lame"));
+    }
+}

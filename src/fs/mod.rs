@@ -7,6 +7,7 @@ pub mod dir_size;
 pub mod exif;
 pub mod git_info;
 pub mod hash;
+pub mod media_convert;
 pub mod model3d;
 pub mod ops;
 pub mod scanner;

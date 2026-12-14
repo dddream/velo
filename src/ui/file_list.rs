@@ -132,6 +132,7 @@ pub struct TabState {
     pub inline_rename: Option<InlineRenameState>,
     pub marquee: Option<MarqueeState>,
     pub marquee_scroll_to: Option<f32>,
+    pub right_press_origin: Option<Pos2>,
     pub last_grid_cols: usize,
     pub last_scroll_y: f32,
 }
@@ -166,6 +167,7 @@ impl TabState {
             inline_rename: None,
             marquee: None,
             marquee_scroll_to: None,
+            right_press_origin: None,
             last_grid_cols: 1,
             last_scroll_y: 0.0,
         }
@@ -344,6 +346,7 @@ pub fn show_pane(
     cut_paths: &HashSet<PathBuf>,
     diff_map: Option<&HashMap<String, DiffStatus>>,
     has_clip_files: bool,
+    has_7zip: bool,
     drag: &mut DragState,
     actions: &mut Vec<AppAction>,
 ) {
@@ -503,7 +506,7 @@ pub fn show_pane(
                     let mut double_clicked_row: Option<usize> = None;
                     let mut middle_clicked_row: Option<usize> = None;
                     let mut right_clicked_row: Option<usize> = None;
-                    let mut started_drag_paths: Option<Vec<PathBuf>> = None;
+                    let mut started_drag_paths: Option<(Vec<PathBuf>, bool)> = None;
                     let mut drag_select_row: Option<usize> = None;
                     let mut dropped_into_dir: Option<PathBuf> = None;
                     let mut commit_rename: Option<(PathBuf, String)> = None;
@@ -512,19 +515,38 @@ pub fn show_pane(
                     let mut pressed_on_file_drag_zone = false;
                     let pane_body_rect = ui.available_rect_before_wrap();
 
-                    let (ptr_primary_pressed, ptr_primary_down, ptr_press_origin, ptr_pos, ptr_mods) =
-                        ui.input(|i| {
-                            (
-                                i.pointer.primary_pressed(),
-                                i.pointer.primary_down(),
-                                i.pointer.press_origin(),
-                                i.pointer.interact_pos(),
-                                i.modifiers,
-                            )
-                        });
+                    let (
+                        ptr_primary_pressed,
+                        ptr_primary_down,
+                        ptr_secondary_pressed,
+                        ptr_secondary_down,
+                        ptr_press_origin,
+                        ptr_pos,
+                        ptr_mods,
+                    ) = ui.input(|i| {
+                        (
+                            i.pointer.primary_pressed(),
+                            i.pointer.primary_down(),
+                            i.pointer.secondary_pressed(),
+                            i.pointer.secondary_down(),
+                            i.pointer.press_origin(),
+                            i.pointer.interact_pos(),
+                            i.modifiers,
+                        )
+                    });
+                    if ptr_secondary_pressed {
+                        tab.right_press_origin = ptr_pos;
+                    } else if !ptr_secondary_down {
+                        tab.right_press_origin = None;
+                    }
+                    let right_press_origin = tab.right_press_origin;
                     let moved_enough_for_drag = ptr_primary_down
                         && !ptr_mods.shift
                         && ptr_press_origin
+                            .zip(ptr_pos)
+                            .map_or(false, |(o, p)| (p - o).length() >= 6.0);
+                    let moved_enough_for_right_drag = ptr_secondary_down
+                        && right_press_origin
                             .zip(ptr_pos)
                             .map_or(false, |(o, p)| (p - o).length() >= 6.0);
 
@@ -927,7 +949,20 @@ pub fn show_pane(
                                         drag_select_row = Some(row);
                                         vec![entry.path.clone()]
                                     };
-                                    started_drag_paths = Some(paths);
+                                    started_drag_paths = Some((paths, false));
+                                } else if !drag.active
+                                    && tab.marquee.is_none()
+                                    && started_drag_paths.is_none()
+                                    && moved_enough_for_right_drag
+                                    && right_press_origin.map_or(false, |o| rect.contains(o))
+                                {
+                                    let paths = if is_selected {
+                                        tab.selected_paths_ordered()
+                                    } else {
+                                        drag_select_row = Some(row);
+                                        vec![entry.path.clone()]
+                                    };
+                                    started_drag_paths = Some((paths, true));
                                 }
                                 if resp.double_clicked() {
                                     double_clicked_row = Some(row);
@@ -961,6 +996,7 @@ pub fn show_pane(
                                         Some(&entry_path),
                                         dual_pane,
                                         has_clip_files,
+                                        has_7zip,
                                         view_mode,
                                         actions,
                                     );
@@ -988,6 +1024,7 @@ pub fn show_pane(
                                 None,
                                 dual_pane,
                                 has_clip_files,
+                                has_7zip,
                                 view_mode,
                                 actions,
                             );
@@ -1545,7 +1582,20 @@ pub fn show_pane(
                                                 drag_select_row = Some(row);
                                                 vec![entry.path.clone()]
                                             };
-                                            started_drag_paths = Some(paths);
+                                            started_drag_paths = Some((paths, false));
+                                        } else if !drag.active
+                                            && tab.marquee.is_none()
+                                            && started_drag_paths.is_none()
+                                            && moved_enough_for_right_drag
+                                            && right_press_origin.map_or(false, |o| card_rect.contains(o))
+                                        {
+                                            let paths = if is_selected {
+                                                tab.selected_paths_ordered()
+                                            } else {
+                                                drag_select_row = Some(row);
+                                                vec![entry.path.clone()]
+                                            };
+                                            started_drag_paths = Some((paths, true));
                                         }
                                         if resp.double_clicked() {
                                             double_clicked_row = Some(row);
@@ -1582,6 +1632,7 @@ pub fn show_pane(
                                                 Some(&entry_path),
                                                 dual_pane,
                                                 has_clip_files,
+                                                has_7zip,
                                                 view_mode,
                                                 actions,
                                             );
@@ -1610,6 +1661,7 @@ pub fn show_pane(
                                     None,
                                     dual_pane,
                                     has_clip_files,
+                                    has_7zip,
                                     view_mode,
                                     actions,
                                 );
@@ -1764,25 +1816,27 @@ pub fn show_pane(
                         }
                     }
 
-                    // Dual-pane drop onto the OTHER pane's body
+                    // Dual-pane drop onto the OTHER pane's body, OR right-drag release inside SAME pane
+                    // (so right-dragging a .zip/.7z slightly within the same folder lets you Extract Here / Extract to Folder!)
                     if dropped_into_dir.is_none()
                         && drag.active
-                        && dual_pane
-                        && drag.source_pane != Some(pane_id)
                         && ui.rect_contains_pointer(pane_body_rect)
+                        && ((dual_pane && drag.source_pane != Some(pane_id)) || drag.is_right_drag)
                     {
-                        ui.painter().rect_stroke(
-                            pane_body_rect.shrink(2.0),
-                            CornerRadius::same(6),
-                            Stroke::new(2.0_f32, pal.accent),
-                            StrokeKind::Inside,
-                        );
+                        if !drag.is_right_drag || drag.source_pane != Some(pane_id) {
+                            ui.painter().rect_stroke(
+                                pane_body_rect.shrink(2.0),
+                                CornerRadius::same(6),
+                                Stroke::new(2.0_f32, pal.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
                         if ui.input(|i| i.pointer.any_released()) {
                             dropped_into_dir = Some(tab.current_dir.clone());
                         }
                     }
 
-                    if let Some(paths) = started_drag_paths {
+                    if let Some((paths, is_right)) = started_drag_paths {
                         if let Some(r) = drag_select_row {
                             tab.select_row(r, false, false);
                         }
@@ -1790,15 +1844,25 @@ pub fn show_pane(
                         drag.sources = paths;
                         drag.source_pane = Some(pane_id);
                         drag.active = true;
+                        drag.is_right_drag = is_right;
                     }
                     if let Some(dest_dir) = dropped_into_dir {
                         if drag.active && !drag.sources.is_empty() {
-                            let copy = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                            actions.push(AppAction::DropTransfer {
-                                sources: drag.sources.clone(),
-                                dest_dir,
-                                copy,
-                            });
+                            if drag.is_right_drag {
+                                let pos = ptr_pos.unwrap_or(pane_body_rect.center());
+                                actions.push(AppAction::OpenRightDragMenu {
+                                    sources: drag.sources.clone(),
+                                    dest_dir,
+                                    screen_pos: pos,
+                                });
+                            } else {
+                                let copy = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                                actions.push(AppAction::DropTransfer {
+                                    sources: drag.sources.clone(),
+                                    dest_dir,
+                                    copy,
+                                });
+                            }
                             drag.clear();
                         }
                     }

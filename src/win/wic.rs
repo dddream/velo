@@ -284,6 +284,20 @@ fn fit_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
 /// Supports HEIC/HEIF (iPhone photos), WebP, AVIF, GIF, JXR, RAW, and standard formats
 /// using built-in Windows codecs with zero Shell extension overhead.
 pub fn decode_thumbnail_wic(path: &Path, max_dim: u32) -> Option<(usize, usize, Vec<u8>)> {
+    decode_wic_rgba_inner(path, Some(max_dim), true)
+}
+
+/// Decodes a full-resolution RGBA image via Windows Imaging Component (WIC), skipping
+/// low-res embedded thumbnails so HEIC / WebP / AVIF / RAW files can be converted or resized cleanly.
+pub fn decode_full_rgba_wic(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    decode_wic_rgba_inner(path, None, false)
+}
+
+fn decode_wic_rgba_inner(
+    path: &Path,
+    max_dim: Option<u32>,
+    allow_embedded_thumb: bool,
+) -> Option<(usize, usize, Vec<u8>)> {
     let _com = ComThreadGuard::init();
     let wide = to_long_win_path(path);
 
@@ -324,7 +338,7 @@ pub fn decode_thumbnail_wic(path: &Path, max_dim: u32) -> Option<(usize, usize, 
         let mut embedded_thumb: Option<ComPtr<IWICBitmapSource>> = None;
         if frame_count > 0 {
             let hr = ((*(*decoder.as_ptr()).vtbl).get_frame)(decoder.as_ptr(), 0, &mut frame_raw);
-            if succeeded(hr) && !frame_raw.is_null() {
+            if allow_embedded_thumb && succeeded(hr) && !frame_raw.is_null() {
                 let mut th_raw: *mut IWICBitmapSource = null_mut();
                 let th_hr = ((*(*frame_raw).vtbl).get_thumbnail)(frame_raw, &mut th_raw);
                 if succeeded(th_hr) && !th_raw.is_null() {
@@ -344,7 +358,7 @@ pub fn decode_thumbnail_wic(path: &Path, max_dim: u32) -> Option<(usize, usize, 
         };
 
         // Fallback to decoder-level thumbnail if frame 0 couldn't be retrieved
-        if embedded_thumb.is_none() && frame_guard.is_none() {
+        if allow_embedded_thumb && embedded_thumb.is_none() && frame_guard.is_none() {
             let mut th_raw: *mut IWICBitmapSource = null_mut();
             let th_hr = ((*(*decoder.as_ptr()).vtbl).get_thumbnail)(decoder.as_ptr(), &mut th_raw);
             if succeeded(th_hr) && !th_raw.is_null() {
@@ -361,7 +375,10 @@ pub fn decode_thumbnail_wic(path: &Path, max_dim: u32) -> Option<(usize, usize, 
         };
 
         let (src_w, src_h) = source_size(source_ptr)?;
-        let (dst_w, dst_h) = fit_dimensions(src_w, src_h, max_dim);
+        let (dst_w, dst_h) = match max_dim {
+            Some(limit) => fit_dimensions(src_w, src_h, limit),
+            None => (src_w.max(1), src_h.max(1)),
+        };
 
         // Scale down inside WIC before pixel format conversion to avoid copying huge buffers
         let mut scaler_guard: Option<ComPtr<IWICBitmapScaler>> = None;

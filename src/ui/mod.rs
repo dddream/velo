@@ -7,6 +7,7 @@ pub mod file_list;
 pub mod hotkey_overlay;
 pub mod icons;
 pub mod inspector;
+pub mod media_modal;
 pub mod quick_look;
 pub mod search_panel;
 pub mod settings_modal;
@@ -26,6 +27,7 @@ pub struct DragState {
     pub sources: Vec<PathBuf>,
     pub source_pane: Option<PaneId>,
     pub active: bool,
+    pub is_right_drag: bool,
 }
 
 impl DragState {
@@ -33,6 +35,7 @@ impl DragState {
         self.sources.clear();
         self.source_pane = None;
         self.active = false;
+        self.is_right_drag = false;
     }
 
     pub fn contains_path(&self, p: &std::path::Path) -> bool {
@@ -153,11 +156,31 @@ pub enum AppAction {
         pane: PaneId,
         paths: Vec<PathBuf>,
     },
-    ExtractZip {
-        pane: PaneId,
-        zip_path: PathBuf,
+    ExtractArchives {
+        archives: Vec<PathBuf>,
+        dest_dir: PathBuf,
         into_subdir: bool,
+        use_7zip: bool,
     },
+    CompressWith7Zip {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+        as_7z: bool,
+    },
+    OpenRightDragMenu {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        screen_pos: eframe::egui::Pos2,
+    },
+    OpenImageConvertModal {
+        paths: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    OpenVideoConvertModal {
+        paths: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    RedetectExternalTools,
     OpenDedupModal(PathBuf),
     RecyclePaths(Vec<PathBuf>),
     DropTransfer {

@@ -5,6 +5,7 @@ use crate::fs::diff::{compute_dual_diff, DualDiffResult};
 use crate::fs::dir_cache::DirCache;
 use crate::fs::dir_size::DirSizeCache;
 use crate::fs::git_info::detect_git_branch;
+use crate::fs::media_convert::convert_and_resize_image;
 use crate::fs::ops::{FileOpsEngine, OpKind, OpStatus};
 use crate::fs::scanner::{spawn_dir_scan, ScanEvent};
 use crate::fs::thumbnails::ThumbnailCache;
@@ -24,6 +25,7 @@ use crate::ui::drive_switcher::{show_drive_switcher, DriveSwitcherState};
 use crate::ui::file_list::{show_pane, InlineRenameState, PaneState, TabState};
 use crate::ui::hotkey_overlay::{show_hotkey_overlay, HotkeyOverlayState};
 use crate::ui::inspector::{show_inspector_panel, InspectorState};
+use crate::ui::media_modal::{show_media_modal, MediaConvertRun, MediaModalState};
 use crate::ui::quick_look::{show_quick_look, QuickLookNav, QuickLookState};
 use crate::ui::search_panel::{show_search_panel, SearchPanelState};
 use crate::ui::settings_modal::{show_settings_modal, SettingsModalState};
@@ -41,6 +43,10 @@ use crate::win::default_fm::{
     set_as_default_file_manager, DefaultFmStatus,
 };
 use crate::win::drives::DriveProbeUpdate;
+use crate::win::external_tools::{
+    archive_extract_stem, compress_with_7zip, convert_video_with_ffmpeg, extract_with_7zip,
+    is_extractable_path, ExternalTools,
+};
 use crate::win::hotkey_ipc::{HotkeyIpcHost, LaunchTarget, SystemIpcEvent};
 use crate::win::ole_drop::{DropZone, OleDropHost, OsDropEvent};
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -55,6 +61,13 @@ struct Toast {
     text: String,
     is_error: bool,
     until: Instant,
+}
+
+struct RightDragMenuState {
+    sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+    pos: egui::Pos2,
+    opened_at: Instant,
 }
 
 pub struct VeloApp {
@@ -115,9 +128,12 @@ pub struct VeloApp {
     quick_look: QuickLookState,
     dedup_modal: DedupModalState,
     drag: DragState,
+    right_drag_menu: Option<RightDragMenuState>,
     ole_drop: OleDropHost,
     hotkey_ipc: HotkeyIpcHost,
     default_fm_status: DefaultFmStatus,
+    external_tools: ExternalTools,
+    media_modal: MediaModalState,
     search_panel: SearchPanelState,
     batch_rename: BatchRenameModalState,
     settings_modal: SettingsModalState,
@@ -268,9 +284,12 @@ impl VeloApp {
             quick_look: QuickLookState::default(),
             dedup_modal: DedupModalState::default(),
             drag: DragState::default(),
+            right_drag_menu: None,
             ole_drop: OleDropHost::new(initial_drop_dir),
             hotkey_ipc: HotkeyIpcHost::new(),
             default_fm_status: query_default_file_manager_status(),
+            external_tools: ExternalTools::detect(),
+            media_modal: MediaModalState::default(),
             search_panel: SearchPanelState::default(),
             batch_rename: BatchRenameModalState::default(),
             settings_modal: SettingsModalState::default(),
@@ -2097,31 +2116,91 @@ impl VeloApp {
                         ctx_bg.request_repaint();
                     });
                 }
-                AppAction::ExtractZip {
-                    pane,
-                    zip_path,
+                AppAction::ExtractArchives {
+                    archives,
+                    dest_dir,
                     into_subdir,
+                    use_7zip,
                 } => {
-                    let cur_dir = self.pane(pane).active().current_dir.clone();
-                    let dest_dir = if into_subdir {
-                        let stem = zip_path
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Extracted".to_string());
-                        cur_dir.join(stem)
+                    if archives.is_empty() {
+                        continue;
+                    }
+                    let sz_bin = if use_7zip {
+                        self.external_tools.seven_zip.clone()
                     } else {
-                        cur_dir.clone()
+                        None
                     };
-                    let zip_name = path_display_name(&zip_path);
-                    self.set_toast(format!("Unzip {}…", zip_name), false);
+                    let count = archives.len();
+                    let label = if count == 1 {
+                        path_display_name(&archives[0])
+                    } else {
+                        format!("{} archives", count)
+                    };
+                    let engine_tag = if sz_bin.is_some() { "7-Zip" } else { "Unzip" };
+                    self.set_toast(format!("{} {}…", engine_tag, label), false);
                     let tx = self.bg_note_tx.clone();
                     let ctx_bg = ctx.clone();
                     std::thread::spawn(move || {
-                        let res = extract_zip_to(&zip_path, &dest_dir);
-                        match res {
-                            Ok(n) => {
+                        let mut ok_count = 0usize;
+                        let mut first_err: Option<String> = None;
+                        for archive in &archives {
+                            let res = if let Some(ref bin) = sz_bin {
+                                extract_with_7zip(bin, archive, &dest_dir, into_subdir).map(|_| 1)
+                            } else {
+                                let out_dir = if into_subdir {
+                                    dest_dir.join(archive_extract_stem(archive))
+                                } else {
+                                    dest_dir.clone()
+                                };
+                                extract_zip_to(archive, &out_dir)
+                            };
+                            match res {
+                                Ok(_) => ok_count += 1,
+                                Err(e) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = first_err {
+                            if ok_count > 0 {
                                 let _ = tx.send((
-                                    format!("Unzip OK: {} ({})", zip_name, n),
+                                    format!("{} {}/{} ({})", engine_tag, ok_count, count, err),
+                                    true,
+                                    Some(dest_dir),
+                                ));
+                            } else {
+                                let _ = tx.send((err, true, None));
+                            }
+                        } else {
+                            let _ = tx.send((
+                                format!("{} OK: {}", engine_tag, label),
+                                false,
+                                Some(dest_dir),
+                            ));
+                        }
+                        ctx_bg.request_repaint();
+                    });
+                }
+                AppAction::CompressWith7Zip { pane, paths, as_7z } => {
+                    if paths.is_empty() {
+                        continue;
+                    }
+                    let Some(bin) = self.external_tools.seven_zip.clone() else {
+                        self.set_toast("7-Zip not found", true);
+                        continue;
+                    };
+                    let cur_dir = self.pane(pane).active().current_dir.clone();
+                    let ext = if as_7z { "7z" } else { "zip" };
+                    self.set_toast(format!("7-Zip → .{}…", ext), false);
+                    let tx = self.bg_note_tx.clone();
+                    let ctx_bg = ctx.clone();
+                    std::thread::spawn(move || {
+                        match compress_with_7zip(&bin, &paths, &cur_dir, as_7z) {
+                            Ok(out_path) => {
+                                let _ = tx.send((
+                                    format!("7-Zip OK: {}", path_display_name(&out_path)),
                                     false,
                                     Some(cur_dir),
                                 ));
@@ -2132,6 +2211,44 @@ impl VeloApp {
                         }
                         ctx_bg.request_repaint();
                     });
+                }
+                AppAction::OpenRightDragMenu {
+                    sources,
+                    dest_dir,
+                    screen_pos,
+                } => {
+                    if !sources.is_empty() {
+                        self.right_drag_menu = Some(RightDragMenuState {
+                            sources,
+                            dest_dir,
+                            pos: screen_pos,
+                            opened_at: Instant::now(),
+                        });
+                    }
+                }
+                AppAction::OpenImageConvertModal { paths, dest_dir } => {
+                    if !paths.is_empty() {
+                        self.media_modal.open_images(paths, dest_dir);
+                    }
+                }
+                AppAction::OpenVideoConvertModal { paths, dest_dir } => {
+                    if !paths.is_empty() {
+                        self.media_modal.open_videos(paths, dest_dir);
+                    }
+                }
+                AppAction::RedetectExternalTools => {
+                    self.external_tools = ExternalTools::detect();
+                    let sz = if self.external_tools.has_7zip() {
+                        "7-Zip: OK"
+                    } else {
+                        "7-Zip: —"
+                    };
+                    let ff = if self.external_tools.has_ffmpeg() {
+                        "FFmpeg: OK"
+                    } else {
+                        "FFmpeg: —"
+                    };
+                    self.set_toast(format!("{}  |  {}", sz, ff), false);
                 }
                 AppAction::OpenDedupModal(root) => {
                     self.dedup_modal.open_and_scan(root, ctx);
@@ -2744,6 +2861,7 @@ impl eframe::App for VeloApp {
                                 &self.cut_paths,
                                 left_diff,
                                 self.has_clip_files,
+                                self.external_tools.has_7zip(),
                                 &mut self.drag,
                                 &mut actions,
                             );
@@ -2770,6 +2888,7 @@ impl eframe::App for VeloApp {
                                 &self.cut_paths,
                                 right_diff,
                                 self.has_clip_files,
+                                self.external_tools.has_7zip(),
                                 &mut self.drag,
                                 &mut actions,
                             );
@@ -2796,6 +2915,7 @@ impl eframe::App for VeloApp {
                         &self.cut_paths,
                         None,
                         self.has_clip_files,
+                        self.external_tools.has_7zip(),
                         &mut self.drag,
                         &mut actions,
                     );
@@ -3109,10 +3229,272 @@ impl eframe::App for VeloApp {
             }
         }
 
-        // Floating Drag-and-Drop badge pill + seamless Win32 OLE Drag-Out handoff (to Outlook / Explorer / etc.)
+        if let Some(media_run) = show_media_modal(
+            ctx,
+            &pal,
+            t,
+            &mut self.media_modal,
+            &self.external_tools,
+            &mut actions,
+        ) {
+            let tx = self.bg_note_tx.clone();
+            let ctx_bg = ctx.clone();
+            match media_run {
+                MediaConvertRun::Image {
+                    sources,
+                    dest_dir,
+                    options,
+                } => {
+                    let total = sources.len();
+                    let ff = self.external_tools.ffmpeg.clone();
+                    self.set_toast(
+                        format!(
+                            "{} {} → .{}…",
+                            t.media_start_convert,
+                            total,
+                            options.format.ext()
+                        ),
+                        false,
+                    );
+                    std::thread::spawn(move || {
+                        let mut ok = 0usize;
+                        let mut first_err: Option<String> = None;
+                        for src in &sources {
+                            match convert_and_resize_image(src, &dest_dir, options, ff.as_deref()) {
+                                Ok(_) => ok += 1,
+                                Err(e) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = first_err {
+                            let _ = tx.send((
+                                format!("Image {}/{}: {}", ok, total, err),
+                                true,
+                                (ok > 0).then_some(dest_dir),
+                            ));
+                        } else {
+                            let _ = tx.send((
+                                format!("Image OK: {} → .{}", ok, options.format.ext()),
+                                false,
+                                Some(dest_dir),
+                            ));
+                        }
+                        ctx_bg.request_repaint();
+                    });
+                }
+                MediaConvertRun::Video {
+                    sources,
+                    dest_dir,
+                    format,
+                    max_h,
+                    quality,
+                } => {
+                    if let Some(ff) = self.external_tools.ffmpeg.clone() {
+                        let total = sources.len();
+                        self.set_toast(
+                            format!("FFmpeg {} → .{}…", total, format.ext()),
+                            false,
+                        );
+                        std::thread::spawn(move || {
+                            let mut ok = 0usize;
+                            let mut first_err: Option<String> = None;
+                            for src in &sources {
+                                match convert_video_with_ffmpeg(
+                                    &ff, src, &dest_dir, format, max_h, quality,
+                                ) {
+                                    Ok(_) => ok += 1,
+                                    Err(e) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(e);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(err) = first_err {
+                                let _ = tx.send((
+                                    format!("FFmpeg {}/{}: {}", ok, total, err),
+                                    true,
+                                    (ok > 0).then_some(dest_dir),
+                                ));
+                            } else {
+                                let _ = tx.send((
+                                    format!("FFmpeg OK: {} → .{}", ok, format.ext()),
+                                    false,
+                                    Some(dest_dir),
+                                ));
+                            }
+                            ctx_bg.request_repaint();
+                        });
+                    }
+                }
+            }
+        }
+
+        // Right-Drag Drop Action Popup Menu (Copy / Move / Extract Here / Extract to Folder)
+        if let Some(menu) = self.right_drag_menu.take() {
+            let mut keep_open = true;
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                keep_open = false;
+            }
+            if keep_open {
+                let has_7zip = self.external_tools.has_7zip();
+                let archives: Vec<PathBuf> = menu
+                    .sources
+                    .iter()
+                    .filter(|p| !p.is_dir() && is_extractable_path(p, has_7zip))
+                    .cloned()
+                    .collect();
+                let screen = ctx.screen_rect();
+                let clamped_pos = egui::pos2(
+                    menu.pos.x.clamp(screen.left() + 8.0, (screen.right() - 230.0).max(8.0)),
+                    menu.pos.y.clamp(screen.top() + 8.0, (screen.bottom() - 200.0).max(8.0)),
+                );
+                let area_resp = egui::Area::new(egui::Id::new("velo_right_drag_menu"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(clamped_pos)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(pal.bg_elevated)
+                            .stroke(egui::Stroke::new(1.2_f32, pal.accent))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(8, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width(210.0);
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.label(
+                                    RichText::new(format!(
+                                        "→ {}",
+                                        path_display_name(&menu.dest_dir)
+                                    ))
+                                    .strong()
+                                    .size(11.5)
+                                    .color(pal.accent),
+                                );
+                                ui.separator();
+
+                                if ui
+                                    .add_sized(
+                                        egui::vec2(ui.available_width(), 24.0),
+                                        egui::Button::new(t.rdrag_copy_here).frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(AppAction::DropTransfer {
+                                        sources: menu.sources.clone(),
+                                        dest_dir: menu.dest_dir.clone(),
+                                        copy: true,
+                                    });
+                                    keep_open = false;
+                                }
+                                if ui
+                                    .add_sized(
+                                        egui::vec2(ui.available_width(), 24.0),
+                                        egui::Button::new(t.rdrag_move_here).frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(AppAction::DropTransfer {
+                                        sources: menu.sources.clone(),
+                                        dest_dir: menu.dest_dir.clone(),
+                                        copy: false,
+                                    });
+                                    keep_open = false;
+                                }
+
+                                if !archives.is_empty() {
+                                    ui.separator();
+                                    let here_lbl = if has_7zip {
+                                        t.ctx_extract_7z_here
+                                    } else {
+                                        t.ctx_extract_here
+                                    };
+                                    let folder_lbl = if archives.len() == 1 {
+                                        let stem = archive_extract_stem(&archives[0]);
+                                        if has_7zip {
+                                            format!("{} \"{}\\ \"", t.ctx_extract_7z_folder, stem)
+                                                .replace("\\ \"", "\\\"")
+                                        } else {
+                                            format!("{} \"{}\\ \"", t.ctx_extract_folder, stem)
+                                                .replace("\\ \"", "\\\"")
+                                        }
+                                    } else if has_7zip {
+                                        format!("{} ({})", t.ctx_extract_7z_folder, archives.len())
+                                    } else {
+                                        format!("{} ({})", t.ctx_extract_folder, archives.len())
+                                    };
+
+                                    if ui
+                                        .add_sized(
+                                            egui::vec2(ui.available_width(), 24.0),
+                                            egui::Button::new(
+                                                RichText::new(here_lbl).color(pal.text_primary),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(AppAction::ExtractArchives {
+                                            archives: archives.clone(),
+                                            dest_dir: menu.dest_dir.clone(),
+                                            into_subdir: false,
+                                            use_7zip: has_7zip,
+                                        });
+                                        keep_open = false;
+                                    }
+                                    if ui
+                                        .add_sized(
+                                            egui::vec2(ui.available_width(), 24.0),
+                                            egui::Button::new(
+                                                RichText::new(folder_lbl).color(pal.text_primary),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(AppAction::ExtractArchives {
+                                            archives,
+                                            dest_dir: menu.dest_dir.clone(),
+                                            into_subdir: true,
+                                            use_7zip: has_7zip,
+                                        });
+                                        keep_open = false;
+                                    }
+                                }
+
+                                ui.separator();
+                                if ui
+                                    .add_sized(
+                                        egui::vec2(ui.available_width(), 22.0),
+                                        egui::Button::new(
+                                            RichText::new(t.cancel).color(pal.text_muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    keep_open = false;
+                                }
+                            });
+                    });
+
+                let clicked_outside = menu.opened_at.elapsed() >= Duration::from_millis(90)
+                    && ctx.input(|i| i.pointer.any_pressed())
+                    && ctx
+                        .pointer_interact_pos()
+                        .map_or(true, |p| !area_resp.response.rect.contains(p));
+                if keep_open && !clicked_outside {
+                    self.right_drag_menu = Some(menu);
+                }
+            }
+        }
+
+        // Floating Drag-and-Drop badge pill + seamless Win32 OLE Drag-Out handoff (left-drag to Outlook / Explorer / etc.)
         if self.drag.active {
             let mut handed_off = false;
-            if !self.drag.sources.is_empty() {
+            if !self.drag.is_right_drag && !self.drag.sources.is_empty() {
                 if let Some(hwnd) = self.ole_drop.hwnd() {
                     if win::ole_drag::should_handoff_to_os_drag(hwnd) {
                         let sources = self.drag.sources.clone();
@@ -3135,8 +3517,9 @@ impl eframe::App for VeloApp {
 
             if !handed_off {
                 if let Some(pos) = ctx.pointer_interact_pos() {
-                    let is_copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                    let verb = if is_copy {
+                    let verb = if self.drag.is_right_drag {
+                        t.rdrag_badge_hint
+                    } else if ctx.input(|i| i.modifiers.ctrl || i.modifiers.command) {
                         t.drag_copy_hint
                     } else {
                         t.drag_move_hint
@@ -3166,7 +3549,12 @@ impl eframe::App for VeloApp {
                                 });
                         });
                 }
-                if ctx.input(|i| i.pointer.any_released() || !i.pointer.primary_down()) {
+                let button_up = if self.drag.is_right_drag {
+                    ctx.input(|i| i.pointer.secondary_released() || !i.pointer.secondary_down())
+                } else {
+                    ctx.input(|i| i.pointer.primary_released() || !i.pointer.primary_down())
+                };
+                if button_up {
                     self.drag.clear();
                 }
             }

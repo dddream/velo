@@ -1,6 +1,10 @@
 use crate::i18n::Strings;
 use crate::model::{PaneId, TagColor, ViewMode};
 use crate::ui::AppAction;
+use crate::win::external_tools::{
+    archive_extract_stem, is_convertible_image_path, is_convertible_video_path,
+    is_extractable_path,
+};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +19,7 @@ pub fn show_file_context_menu(
     clicked_item: Option<&Path>,
     dual_pane: bool,
     has_clip_files: bool,
+    has_7zip: bool,
     view_mode: ViewMode,
     actions: &mut Vec<AppAction>,
 ) {
@@ -65,21 +70,93 @@ pub fn show_file_context_menu(
                     ui.close_menu();
                 }
             }
-            if matches!(ext_low.as_str(), "zip" | "cbz") {
-                ui.separator();
-                if ui.button(t.ctx_extract_here).clicked() {
-                    actions.push(AppAction::ExtractZip {
-                        pane,
-                        zip_path: item.to_path_buf(),
-                        into_subdir: false,
+        }
+
+        // Archive extraction (supports multi-select; auto-uses installed 7-Zip for .zip/.7z/.rar/.tar/.iso etc., falls back to built-in Rust ZIP)
+        let extractable: Vec<PathBuf> = selected_paths
+            .iter()
+            .filter(|p| !p.is_dir() && is_extractable_path(p, has_7zip))
+            .cloned()
+            .collect();
+        if !extractable.is_empty() {
+            ui.separator();
+            let here_lbl = if has_7zip {
+                t.ctx_extract_7z_here
+            } else {
+                t.ctx_extract_here
+            };
+            let folder_lbl = if extractable.len() == 1 {
+                let stem = archive_extract_stem(&extractable[0]);
+                if has_7zip {
+                    format!("{} \"{}\\ \"", t.ctx_extract_7z_folder, stem)
+                        .replace("\\ \"", "\\\"")
+                } else {
+                    format!("{} \"{}\\ \"", t.ctx_extract_folder, stem)
+                        .replace("\\ \"", "\\\"")
+                }
+            } else if has_7zip {
+                format!("{} ({})", t.ctx_extract_7z_folder, extractable.len())
+            } else {
+                format!("{} ({})", t.ctx_extract_folder, extractable.len())
+            };
+
+            if ui.button(here_lbl).clicked() {
+                actions.push(AppAction::ExtractArchives {
+                    archives: extractable.clone(),
+                    dest_dir: current_dir.to_path_buf(),
+                    into_subdir: false,
+                    use_7zip: has_7zip,
+                });
+                ui.close_menu();
+            }
+            if ui.button(folder_lbl).clicked() {
+                actions.push(AppAction::ExtractArchives {
+                    archives: extractable,
+                    dest_dir: current_dir.to_path_buf(),
+                    into_subdir: true,
+                    use_7zip: has_7zip,
+                });
+                ui.close_menu();
+            }
+        }
+
+        // Media convert / resize actions (Images: built-in pure Rust + WIC; Videos: auto-detected FFmpeg)
+        let images: Vec<PathBuf> = selected_paths
+            .iter()
+            .filter(|p| !p.is_dir() && is_convertible_image_path(p))
+            .cloned()
+            .collect();
+        let videos: Vec<PathBuf> = selected_paths
+            .iter()
+            .filter(|p| !p.is_dir() && is_convertible_video_path(p))
+            .cloned()
+            .collect();
+        if !images.is_empty() || !videos.is_empty() {
+            ui.separator();
+            if !images.is_empty() {
+                let lbl = if images.len() > 1 {
+                    format!("{} ({})", t.ctx_convert_image, images.len())
+                } else {
+                    t.ctx_convert_image.to_string()
+                };
+                if ui.button(lbl).clicked() {
+                    actions.push(AppAction::OpenImageConvertModal {
+                        paths: images,
+                        dest_dir: current_dir.to_path_buf(),
                     });
                     ui.close_menu();
                 }
-                if ui.button(t.ctx_extract_folder).clicked() {
-                    actions.push(AppAction::ExtractZip {
-                        pane,
-                        zip_path: item.to_path_buf(),
-                        into_subdir: true,
+            }
+            if !videos.is_empty() {
+                let lbl = if videos.len() > 1 {
+                    format!("{} ({})", t.ctx_convert_video, videos.len())
+                } else {
+                    t.ctx_convert_video.to_string()
+                };
+                if ui.button(lbl).clicked() {
+                    actions.push(AppAction::OpenVideoConvertModal {
+                        paths: videos,
+                        dest_dir: current_dir.to_path_buf(),
                     });
                     ui.close_menu();
                 }
@@ -100,7 +177,26 @@ pub fn show_file_context_menu(
             actions.push(AppAction::AddToShelf(selected_paths.to_vec()));
             ui.close_menu();
         }
-        if ui.button(t.ctx_compress_zip).clicked() {
+        if has_7zip {
+            ui.menu_button(t.ctx_7zip_menu, |ui| {
+                if ui.button(t.ctx_7z_compress_7z).clicked() {
+                    actions.push(AppAction::CompressWith7Zip {
+                        pane,
+                        paths: selected_paths.to_vec(),
+                        as_7z: true,
+                    });
+                    ui.close_menu();
+                }
+                if ui.button(t.ctx_7z_compress_zip).clicked() {
+                    actions.push(AppAction::CompressWith7Zip {
+                        pane,
+                        paths: selected_paths.to_vec(),
+                        as_7z: false,
+                    });
+                    ui.close_menu();
+                }
+            });
+        } else if ui.button(t.ctx_compress_zip).clicked() {
             actions.push(AppAction::CompressToZip {
                 pane,
                 paths: selected_paths.to_vec(),

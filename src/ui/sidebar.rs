@@ -117,12 +117,23 @@ pub fn show_sidebar(
                         StrokeKind::Inside,
                     );
                     if ui.input(|i| i.pointer.any_released()) {
-                        let copy = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                        actions.push(AppAction::DropTransfer {
-                            sources: drag.sources.clone(),
-                            dest_dir: fav_path.clone(),
-                            copy,
-                        });
+                        if drag.is_right_drag {
+                            let pos = ui
+                                .input(|i| i.pointer.interact_pos())
+                                .unwrap_or(rect.center());
+                            actions.push(AppAction::OpenRightDragMenu {
+                                sources: drag.sources.clone(),
+                                dest_dir: fav_path.clone(),
+                                screen_pos: pos,
+                            });
+                        } else {
+                            let copy = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                            actions.push(AppAction::DropTransfer {
+                                sources: drag.sources.clone(),
+                                dest_dir: fav_path.clone(),
+                                copy,
+                            });
+                        }
                     }
                 }
 
@@ -221,12 +232,23 @@ pub fn show_sidebar(
 
                 let (bg, border) = if drag.active && ui.rect_contains_pointer(rect) {
                     if ui.input(|i| i.pointer.any_released()) {
-                        let copy = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                        actions.push(AppAction::DropTransfer {
-                            sources: drag.sources.clone(),
-                            dest_dir: drive_path.clone(),
-                            copy,
-                        });
+                        if drag.is_right_drag {
+                            let pos = ui
+                                .input(|i| i.pointer.interact_pos())
+                                .unwrap_or(rect.center());
+                            actions.push(AppAction::OpenRightDragMenu {
+                                sources: drag.sources.clone(),
+                                dest_dir: drive_path.clone(),
+                                screen_pos: pos,
+                            });
+                        } else {
+                            let copy = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                            actions.push(AppAction::DropTransfer {
+                                sources: drag.sources.clone(),
+                                dest_dir: drive_path.clone(),
+                                copy,
+                            });
+                        }
                     }
                     (pal.accent_soft, pal.accent)
                 } else if is_active_drive {
