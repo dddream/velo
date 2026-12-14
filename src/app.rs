@@ -36,6 +36,7 @@ use crate::ui::theme::{apply_theme, Palette};
 use crate::ui::toolbar::{show_toolbar, ToolbarState};
 use crate::ui::{AppAction, DragState};
 use crate::win;
+use crate::win::ole_drop::{DropZone, OleDropHost, OsDropEvent};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, Color32, CornerRadius, RichText};
 use std::collections::{HashMap, HashSet};
@@ -108,6 +109,7 @@ pub struct VeloApp {
     quick_look: QuickLookState,
     dedup_modal: DedupModalState,
     drag: DragState,
+    ole_drop: OleDropHost,
     search_panel: SearchPanelState,
     batch_rename: BatchRenameModalState,
     settings_modal: SettingsModalState,
@@ -165,6 +167,8 @@ impl VeloApp {
         let right_tabs = build_tabs(&config.right_tabs, &mut next_tab_id);
         let left_active = config.left_active_tab.min(left_tabs.len() - 1);
         let right_active = config.right_active_tab.min(right_tabs.len() - 1);
+
+        let initial_drop_dir = left_tabs[left_active].current_dir.clone();
 
         let mut app = Self {
             config,
@@ -226,6 +230,7 @@ impl VeloApp {
             quick_look: QuickLookState::default(),
             dedup_modal: DedupModalState::default(),
             drag: DragState::default(),
+            ole_drop: OleDropHost::new(initial_drop_dir),
             search_panel: SearchPanelState::default(),
             batch_rename: BatchRenameModalState::default(),
             settings_modal: SettingsModalState::default(),
@@ -2334,6 +2339,7 @@ impl eframe::App for VeloApp {
             apply_theme(ctx, self.config.theme);
         }
 
+        self.ole_drop.ensure_registered(ctx);
         self.poll_background_events(ctx);
 
         let pal = Palette::for_mode(self.config.theme);
@@ -2510,6 +2516,9 @@ impl eframe::App for VeloApp {
                 });
         }
 
+        let mut left_drop_zone: Option<DropZone> = None;
+        let mut right_drop_zone: Option<DropZone> = None;
+
         // Main central workspace
         egui::CentralPanel::default()
             .frame(
@@ -2611,6 +2620,14 @@ impl eframe::App for VeloApp {
                         egui::pos2(total.min.x + half_w + gap, total.min.y),
                         egui::vec2(half_w, total.height()),
                     );
+                    left_drop_zone = Some(DropZone {
+                        rect: left_rect,
+                        dir: self.left_pane.active().current_dir.clone(),
+                    });
+                    right_drop_zone = Some(DropZone {
+                        rect: right_rect,
+                        dir: self.right_pane.active().current_dir.clone(),
+                    });
                     ui.allocate_rect(total, egui::Sense::hover());
 
                     let left_diff = if self.diff_mode {
@@ -2676,6 +2693,11 @@ impl eframe::App for VeloApp {
                         },
                     );
                 } else {
+                    let single_rect = ui.available_rect_before_wrap();
+                    left_drop_zone = Some(DropZone {
+                        rect: single_rect,
+                        dir: self.left_pane.active().current_dir.clone(),
+                    });
                     show_pane(
                         ui,
                         &pal,
@@ -2817,20 +2839,147 @@ impl eframe::App for VeloApp {
             }
         }
 
-        // External OS file drop (from Windows Explorer / Desktop / Browser)
-        let os_dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        if !os_dropped.is_empty() {
-            actions.push(AppAction::DropTransfer {
-                sources: os_dropped,
-                dest_dir: cur_dir.clone(),
-                copy: true,
+        self.ole_drop.update_zones(
+            &cur_dir,
+            left_drop_zone,
+            right_drop_zone,
+            ctx.pixels_per_point(),
+        );
+
+        // Drain native Win32 OLE Drag-and-Drop events (Outlook attachments / .msg / Explorer / ZIP / browsers)
+        for ev in self.ole_drop.poll_events() {
+            match ev {
+                OsDropEvent::Paths {
+                    paths,
+                    dest_dir,
+                    copy,
+                } => {
+                    actions.push(AppAction::DropTransfer {
+                        sources: paths,
+                        dest_dir,
+                        copy,
+                    });
+                }
+                OsDropEvent::AsyncStarted { dest_dir } => {
+                    self.set_toast(
+                        format!("{} {}", t.os_drop_receiving, path_display_name(&dest_dir)),
+                        false,
+                    );
+                }
+                OsDropEvent::VirtualFilesSaved {
+                    dest_dir,
+                    saved_paths,
+                    errors,
+                } => {
+                    let last_saved = saved_paths.last().cloned();
+                    let mut refreshed_any = false;
+                    for pane_id in [PaneId::Left, PaneId::Right] {
+                        if pane_id == PaneId::Right && !self.config.dual_pane {
+                            continue;
+                        }
+                        if self
+                            .pane(pane_id)
+                            .active()
+                            .current_dir
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&dest_dir.to_string_lossy())
+                        {
+                            if let Some(ref sel) = last_saved {
+                                self.pane_mut(pane_id).active_mut().pending_select =
+                                    Some(sel.clone());
+                            }
+                            self.trigger_scan_active_tab(pane_id, false, ctx);
+                            refreshed_any = true;
+                        }
+                    }
+                    if !refreshed_any && !saved_paths.is_empty() {
+                        self.trigger_scan_active_tab(active_pane, false, ctx);
+                    }
+
+                    if !saved_paths.is_empty() && errors.is_empty() {
+                        self.set_toast(
+                            format!("{} {} {}", t.os_drop_saved, saved_paths.len(), t.items_unit),
+                            false,
+                        );
+                    } else if !saved_paths.is_empty() {
+                        self.set_toast(
+                            format!(
+                                "{} {} {} ({} err: {})",
+                                t.os_drop_saved,
+                                saved_paths.len(),
+                                t.items_unit,
+                                errors.len(),
+                                errors[0]
+                            ),
+                            true,
+                        );
+                    } else if !errors.is_empty() {
+                        self.set_toast(format!("{}: {}", t.os_drop_failed, errors[0]), true);
+                    }
+                }
+            }
+        }
+
+        // Visual drop highlight when dragging from Outlook / Explorer over Velo
+        if let Some(hover) = self.ole_drop.hover_info() {
+            if let Some(rect) = hover.target_rect {
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("velo_os_drop_highlight"),
+                ));
+                let fill = Color32::from_rgba_unmultiplied(
+                    pal.accent.r(),
+                    pal.accent.g(),
+                    pal.accent.b(),
+                    18,
+                );
+                painter.rect(
+                    rect.shrink(1.5),
+                    CornerRadius::same(8),
+                    fill,
+                    egui::Stroke::new(2.0_f32, pal.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let badge_pos = hover.pos + egui::vec2(16.0, 16.0);
+            let folder_label = path_display_name(&hover.target_dir);
+            egui::Area::new(egui::Id::new("velo_os_drop_badge"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(badge_pos)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(pal.bg_elevated)
+                        .stroke(egui::Stroke::new(1.4_f32, pal.accent))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{} {}", t.os_drop_save_hint, folder_label))
+                                    .strong()
+                                    .size(12.0)
+                                    .color(pal.text_primary),
+                            );
+                        });
+                });
+        }
+
+        // Fallback external OS file drop if custom OLE drop target was not registered
+        if !self.ole_drop.is_registered() {
+            let os_dropped: Vec<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone())
+                    .collect()
             });
+            if !os_dropped.is_empty() {
+                actions.push(AppAction::DropTransfer {
+                    sources: os_dropped,
+                    dest_dir: cur_dir.clone(),
+                    copy: true,
+                });
+            }
         }
 
         // Floating Drag-and-Drop badge pill following mouse cursor
@@ -2934,6 +3083,7 @@ impl eframe::App for VeloApp {
             .collect();
         self.config.right_active_tab = self.right_pane.active_tab;
         let _ = self.config.save_to(&self.config_path);
+        self.ole_drop.revoke();
         self.dir_sizes.cancel_ongoing();
     }
 }

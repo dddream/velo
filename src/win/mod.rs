@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod drives;
 pub mod fonts;
+pub mod ole_drop;
 pub mod recycle;
 pub mod shell;
 pub mod shell_thumb;
