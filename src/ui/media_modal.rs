@@ -1,9 +1,11 @@
-use crate::fs::media_convert::{ImageConvertOptions, ImageResizeMode, ImageTargetFormat};
+use crate::fs::media_convert::{
+    ImageConvertOptions, ImageResizeMode, ImageTargetFormat, ImageTransform,
+};
 use crate::i18n::Strings;
 use crate::ui::theme::Palette;
 use crate::ui::AppAction;
 use crate::win::external_tools::{
-    ExternalTools, VideoMaxHeight, VideoQuality, VideoTargetFormat,
+    ExternalTools, VideoConvertOptions, VideoFps, VideoMaxHeight, VideoQuality, VideoTargetFormat,
 };
 use eframe::egui::{self, CornerRadius, RichText, Stroke};
 use std::path::PathBuf;
@@ -20,6 +22,8 @@ pub enum ImageResizePreset {
     Pct75,
     Pct50,
     Pct25,
+    Edge3840,
+    Edge2560,
     Edge1920,
     Edge1280,
     Edge800,
@@ -38,12 +42,16 @@ pub struct MediaModalState {
     pub img_custom_w: String,
     pub img_custom_h: String,
     pub img_keep_aspect: bool,
+    pub img_transform: ImageTransform,
+    pub img_grayscale: bool,
+    pub img_black_bg: bool,
     pub img_quality: u8,
+    pub img_into_subfolder: bool,
+    pub img_recycle_orig: bool,
 
     // Video options
-    pub vid_format: VideoTargetFormat,
-    pub vid_max_h: VideoMaxHeight,
-    pub vid_quality: VideoQuality,
+    pub vid_opts: VideoConvertOptions,
+    pub vid_recycle_orig: bool,
 }
 
 impl Default for MediaModalState {
@@ -58,17 +66,20 @@ impl Default for MediaModalState {
             img_custom_w: "1920".to_string(),
             img_custom_h: "1080".to_string(),
             img_keep_aspect: true,
+            img_transform: ImageTransform::None,
+            img_grayscale: false,
+            img_black_bg: false,
             img_quality: 90,
-            vid_format: VideoTargetFormat::Mp4,
-            vid_max_h: VideoMaxHeight::Original,
-            vid_quality: VideoQuality::Balanced,
+            img_into_subfolder: false,
+            img_recycle_orig: false,
+            vid_opts: VideoConvertOptions::default(),
+            vid_recycle_orig: false,
         }
     }
 }
 
 impl MediaModalState {
     pub fn open_images(&mut self, sources: Vec<PathBuf>, dest_dir: PathBuf) {
-        // Smart default: if source is JPG -> default to PNG; if PNG/HEIC/WebP -> default to JPG
         let first_ext = sources
             .first()
             .and_then(|p| p.extension())
@@ -81,6 +92,9 @@ impl MediaModalState {
             ImageTargetFormat::Jpg
         };
         self.img_resize_preset = ImageResizePreset::Original;
+        self.img_transform = ImageTransform::None;
+        self.img_grayscale = false;
+        self.img_recycle_orig = false;
         self.kind = MediaModalKind::Image;
         self.sources = sources;
         self.dest_dir = dest_dir;
@@ -94,13 +108,15 @@ impl MediaModalState {
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        self.vid_format = if first_ext == "mp4" {
-            VideoTargetFormat::Mkv
-        } else {
-            VideoTargetFormat::Mp4
+        self.vid_opts = VideoConvertOptions {
+            format: if first_ext == "mp4" {
+                VideoTargetFormat::Mkv
+            } else {
+                VideoTargetFormat::Mp4
+            },
+            ..Default::default()
         };
-        self.vid_max_h = VideoMaxHeight::Original;
-        self.vid_quality = VideoQuality::Balanced;
+        self.vid_recycle_orig = false;
         self.kind = MediaModalKind::Video;
         self.sources = sources;
         self.dest_dir = dest_dir;
@@ -113,6 +129,8 @@ impl MediaModalState {
             ImageResizePreset::Pct75 => ImageResizeMode::Percent(75),
             ImageResizePreset::Pct50 => ImageResizeMode::Percent(50),
             ImageResizePreset::Pct25 => ImageResizeMode::Percent(25),
+            ImageResizePreset::Edge3840 => ImageResizeMode::MaxEdge(3840),
+            ImageResizePreset::Edge2560 => ImageResizeMode::MaxEdge(2560),
             ImageResizePreset::Edge1920 => ImageResizeMode::MaxEdge(1920),
             ImageResizePreset::Edge1280 => ImageResizeMode::MaxEdge(1280),
             ImageResizePreset::Edge800 => ImageResizeMode::MaxEdge(800),
@@ -129,7 +147,12 @@ impl MediaModalState {
         ImageConvertOptions {
             format: self.img_format,
             resize,
+            transform: self.img_transform,
+            grayscale: self.img_grayscale,
+            black_bg: self.img_black_bg,
             quality: self.img_quality,
+            into_subfolder: self.img_into_subfolder,
+            recycle_originals: self.img_recycle_orig,
         }
     }
 }
@@ -143,10 +166,42 @@ pub enum MediaConvertRun {
     Video {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
-        format: VideoTargetFormat,
-        max_h: VideoMaxHeight,
-        quality: VideoQuality,
+        options: VideoConvertOptions,
+        recycle_originals: bool,
     },
+}
+
+fn pill_button(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    min_w: f32,
+) -> bool {
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .size(11.5)
+            .color(if !enabled {
+                pal.text_muted
+            } else if selected {
+                pal.accent
+            } else {
+                pal.text_primary
+            }),
+    )
+    .fill(if selected {
+        pal.accent_soft
+    } else {
+        pal.bg_sidebar
+    })
+    .stroke(Stroke::new(
+        if selected { 1.3_f32 } else { 1.0_f32 },
+        if selected { pal.accent } else { pal.border },
+    ))
+    .corner_radius(CornerRadius::same(6))
+    .min_size(egui::vec2(min_w, 26.0));
+    ui.add_enabled(enabled, btn).clicked()
 }
 
 pub fn show_media_modal(
@@ -180,9 +235,9 @@ pub fn show_media_modal(
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .default_width(470.0)
-        .min_width(470.0)
-        .max_width(470.0)
+        .default_width(510.0)
+        .min_width(510.0)
+        .max_width(510.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
 
@@ -203,287 +258,364 @@ pub fn show_media_modal(
 
             ui.separator();
 
-            match state.kind {
-                MediaModalKind::Image => {
-                    ui.label(
-                        RichText::new(t.media_output_format)
-                            .strong()
-                            .size(12.5)
-                            .color(pal.text_primary),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for fmt in ImageTargetFormat::ALL {
-                            let disabled = fmt.requires_ffmpeg() && !tools.has_ffmpeg();
-                            let selected = state.img_format == fmt;
-                            let lbl = if fmt.requires_ffmpeg() && !tools.has_ffmpeg() {
-                                format!("{} (FFmpeg)", fmt.label())
-                            } else {
-                                fmt.label().to_string()
-                            };
-                            let btn = egui::Button::new(
-                                RichText::new(lbl)
-                                    .size(12.0)
-                                    .color(if disabled {
-                                        pal.text_muted
-                                    } else if selected {
-                                        pal.accent
-                                    } else {
-                                        pal.text_primary
-                                    }),
-                            )
-                            .fill(if selected {
-                                pal.accent_soft
-                            } else {
-                                pal.bg_sidebar
-                            })
-                            .stroke(Stroke::new(
-                                if selected { 1.3_f32 } else { 1.0_f32 },
-                                if selected { pal.accent } else { pal.border },
-                            ))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(egui::vec2(64.0, 28.0));
-                            if ui.add_enabled(!disabled, btn).clicked() {
-                                state.img_format = fmt;
-                            }
-                        }
-                    });
-
-                    if matches!(
-                        state.img_format,
-                        ImageTargetFormat::Jpg | ImageTargetFormat::Webp
-                    ) {
-                        ui.horizontal(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("velo_media_modal_scroll")
+                .max_height(460.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    match state.kind {
+                        MediaModalKind::Image => {
                             ui.label(
-                                RichText::new(t.media_quality)
-                                    .size(12.0)
-                                    .color(pal.text_secondary),
+                                RichText::new(t.media_output_format)
+                                    .strong()
+                                    .size(12.5)
+                                    .color(pal.text_primary),
                             );
-                            ui.add(
-                                egui::Slider::new(&mut state.img_quality, 50..=100).suffix("%"),
-                            );
-                        });
-                    }
-
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(t.media_resize_label)
-                            .strong()
-                            .size(12.5)
-                            .color(pal.text_primary),
-                    );
-                    let presets = [
-                        (ImageResizePreset::Original, t.media_size_original),
-                        (ImageResizePreset::Pct75, "75%"),
-                        (ImageResizePreset::Pct50, "50%"),
-                        (ImageResizePreset::Pct25, "25%"),
-                        (ImageResizePreset::Edge1920, "≤ 1920px"),
-                        (ImageResizePreset::Edge1280, "≤ 1280px"),
-                        (ImageResizePreset::Edge800, "≤ 800px"),
-                        (ImageResizePreset::Custom, t.media_size_custom),
-                    ];
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        for (preset, lbl) in presets {
-                            let selected = state.img_resize_preset == preset;
-                            let btn = egui::Button::new(
-                                RichText::new(lbl)
-                                    .size(11.5)
-                                    .color(if selected {
-                                        pal.accent
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                for fmt in ImageTargetFormat::ALL {
+                                    let enabled = !fmt.requires_ffmpeg() || tools.has_ffmpeg();
+                                    let lbl = if fmt.requires_ffmpeg() && !tools.has_ffmpeg() {
+                                        format!("{} (FFmpeg)", fmt.label())
                                     } else {
-                                        pal.text_primary
-                                    }),
-                            )
-                            .fill(if selected {
-                                pal.accent_soft
-                            } else {
-                                pal.bg_sidebar
-                            })
-                            .stroke(Stroke::new(
-                                if selected { 1.3_f32 } else { 1.0_f32 },
-                                if selected { pal.accent } else { pal.border },
-                            ))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(egui::vec2(78.0, 26.0));
-                            if ui.add(btn).clicked() {
-                                state.img_resize_preset = preset;
-                            }
-                        }
-                    });
-
-                    if state.img_resize_preset == ImageResizePreset::Custom {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("W:").size(12.0).color(pal.text_secondary));
-                            ui.add_sized(
-                                egui::vec2(72.0, 24.0),
-                                egui::TextEdit::singleline(&mut state.img_custom_w),
-                            );
-                            ui.label(RichText::new("×  H:").size(12.0).color(pal.text_secondary));
-                            ui.add_sized(
-                                egui::vec2(72.0, 24.0),
-                                egui::TextEdit::singleline(&mut state.img_custom_h),
-                            );
-                            ui.checkbox(&mut state.img_keep_aspect, t.media_keep_aspect);
-                        });
-                    }
-
-                    ui.label(
-                        RichText::new(t.media_img_builtin_note)
-                            .size(11.0)
-                            .color(pal.text_muted),
-                    );
-                }
-
-                MediaModalKind::Video => {
-                    if let Some(ref ff) = tools.ffmpeg {
-                        ui.label(
-                            RichText::new(format!("✓ FFmpeg: {}", ff.display()))
-                                .size(11.0)
-                                .monospace()
-                                .color(pal.success),
-                        );
-                    } else {
-                        egui::Frame::new()
-                            .fill(pal.bg_input)
-                            .stroke(Stroke::new(1.0_f32, pal.warning))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(t.media_ffmpeg_missing)
-                                        .size(11.5)
-                                        .color(pal.warning),
-                                );
-                                ui.add_space(4.0);
-                                if ui.small_button(t.media_redetect_tools).clicked() {
-                                    actions.push(AppAction::RedetectExternalTools);
+                                        fmt.label().to_string()
+                                    };
+                                    if pill_button(
+                                        ui,
+                                        pal,
+                                        &lbl,
+                                        state.img_format == fmt,
+                                        enabled,
+                                        58.0,
+                                    ) {
+                                        state.img_format = fmt;
+                                    }
                                 }
                             });
-                    }
 
-                    ui.label(
-                        RichText::new(t.media_output_format)
-                            .strong()
-                            .size(12.5)
-                            .color(pal.text_primary),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        for fmt in VideoTargetFormat::ALL {
-                            let selected = state.vid_format == fmt;
-                            let btn = egui::Button::new(
-                                RichText::new(fmt.label())
-                                    .size(11.5)
-                                    .color(if selected {
-                                        pal.accent
-                                    } else {
-                                        pal.text_primary
-                                    }),
-                            )
-                            .fill(if selected {
-                                pal.accent_soft
-                            } else {
-                                pal.bg_sidebar
-                            })
-                            .stroke(Stroke::new(
-                                if selected { 1.3_f32 } else { 1.0_f32 },
-                                if selected { pal.accent } else { pal.border },
-                            ))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(egui::vec2(100.0, 28.0));
-                            if ui.add(btn).clicked() {
-                                state.vid_format = fmt;
+                            if state.img_format.supports_quality() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(t.media_quality)
+                                            .size(12.0)
+                                            .color(pal.text_secondary),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut state.img_quality, 40..=100)
+                                            .suffix("%"),
+                                    );
+                                });
                             }
-                        }
-                    });
 
-                    if !state.vid_format.is_audio_only() {
-                        ui.label(
-                            RichText::new(t.media_vid_resolution)
-                                .strong()
-                                .size(12.0)
-                                .color(pal.text_primary),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let res_opts = [
-                                (VideoMaxHeight::Original, t.media_size_original),
-                                (VideoMaxHeight::P1080, "1080p"),
-                                (VideoMaxHeight::P720, "720p"),
-                                (VideoMaxHeight::P480, "480p"),
-                            ];
-                            for (mh, lbl) in res_opts {
-                                let selected = state.vid_max_h == mh;
-                                let btn = egui::Button::new(
-                                    RichText::new(lbl).size(11.5).color(if selected {
-                                        pal.accent
-                                    } else {
-                                        pal.text_primary
-                                    }),
-                                )
-                                .fill(if selected {
-                                    pal.accent_soft
-                                } else {
-                                    pal.bg_sidebar
-                                })
-                                .stroke(Stroke::new(
-                                    if selected { 1.3_f32 } else { 1.0_f32 },
-                                    if selected { pal.accent } else { pal.border },
-                                ))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(egui::vec2(76.0, 26.0));
-                                if ui.add(btn).clicked() {
-                                    state.vid_max_h = mh;
-                                }
+                            if state.img_format.flattens_alpha() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(t.media_alpha_bg)
+                                            .size(12.0)
+                                            .color(pal.text_secondary),
+                                    );
+                                    if pill_button(
+                                        ui,
+                                        pal,
+                                        t.media_bg_white,
+                                        !state.img_black_bg,
+                                        true,
+                                        64.0,
+                                    ) {
+                                        state.img_black_bg = false;
+                                    }
+                                    if pill_button(
+                                        ui,
+                                        pal,
+                                        t.media_bg_black,
+                                        state.img_black_bg,
+                                        true,
+                                        64.0,
+                                    ) {
+                                        state.img_black_bg = true;
+                                    }
+                                });
                             }
-                        });
 
-                        if state.vid_format != VideoTargetFormat::Gif {
+                            ui.add_space(2.0);
                             ui.label(
-                                RichText::new(t.media_quality)
+                                RichText::new(t.media_resize_label)
+                                    .strong()
+                                    .size(12.5)
+                                    .color(pal.text_primary),
+                            );
+                            let presets = [
+                                (ImageResizePreset::Original, t.media_size_original),
+                                (ImageResizePreset::Pct75, "75%"),
+                                (ImageResizePreset::Pct50, "50%"),
+                                (ImageResizePreset::Pct25, "25%"),
+                                (ImageResizePreset::Edge3840, "≤ 4K"),
+                                (ImageResizePreset::Edge2560, "≤ 2K"),
+                                (ImageResizePreset::Edge1920, "≤ 1920px"),
+                                (ImageResizePreset::Edge1280, "≤ 1280px"),
+                                (ImageResizePreset::Edge800, "≤ 800px"),
+                                (ImageResizePreset::Custom, t.media_size_custom),
+                            ];
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                for (preset, lbl) in presets {
+                                    if pill_button(
+                                        ui,
+                                        pal,
+                                        lbl,
+                                        state.img_resize_preset == preset,
+                                        true,
+                                        72.0,
+                                    ) {
+                                        state.img_resize_preset = preset;
+                                    }
+                                }
+                            });
+
+                            if state.img_resize_preset == ImageResizePreset::Custom {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("W:").size(12.0).color(pal.text_secondary),
+                                    );
+                                    ui.add_sized(
+                                        egui::vec2(72.0, 24.0),
+                                        egui::TextEdit::singleline(&mut state.img_custom_w),
+                                    );
+                                    ui.label(
+                                        RichText::new("×  H:").size(12.0).color(pal.text_secondary),
+                                    );
+                                    ui.add_sized(
+                                        egui::vec2(72.0, 24.0),
+                                        egui::TextEdit::singleline(&mut state.img_custom_h),
+                                    );
+                                    ui.checkbox(&mut state.img_keep_aspect, t.media_keep_aspect);
+                                });
+                            }
+
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(t.media_transform_label)
                                     .strong()
                                     .size(12.0)
                                     .color(pal.text_primary),
                             );
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let q_opts = [
-                                    (VideoQuality::High, t.media_q_high),
-                                    (VideoQuality::Balanced, t.media_q_balanced),
-                                    (VideoQuality::Compact, t.media_q_compact),
-                                ];
-                                for (q, lbl) in q_opts {
-                                    let selected = state.vid_quality == q;
-                                    let btn = egui::Button::new(
-                                        RichText::new(lbl).size(11.5).color(if selected {
-                                            pal.accent
-                                        } else {
-                                            pal.text_primary
-                                        }),
-                                    )
-                                    .fill(if selected {
-                                        pal.accent_soft
-                                    } else {
-                                        pal.bg_sidebar
-                                    })
-                                    .stroke(Stroke::new(
-                                        if selected { 1.3_f32 } else { 1.0_f32 },
-                                        if selected { pal.accent } else { pal.border },
-                                    ))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .min_size(egui::vec2(96.0, 26.0));
-                                    if ui.add(btn).clicked() {
-                                        state.vid_quality = q;
+                            let transforms = [
+                                (ImageTransform::None, t.media_tr_none),
+                                (ImageTransform::Rotate90, "90° ↻"),
+                                (ImageTransform::Rotate180, "180°"),
+                                (ImageTransform::Rotate270, "90° ↺"),
+                                (ImageTransform::FlipH, t.media_tr_fliph),
+                                (ImageTransform::FlipV, t.media_tr_flipv),
+                            ];
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                for (tr, lbl) in transforms {
+                                    if pill_button(
+                                        ui,
+                                        pal,
+                                        lbl,
+                                        state.img_transform == tr,
+                                        true,
+                                        66.0,
+                                    ) {
+                                        state.img_transform = tr;
                                     }
                                 }
                             });
+
+                            ui.checkbox(&mut state.img_grayscale, t.media_grayscale);
+                            ui.checkbox(&mut state.img_into_subfolder, t.media_into_subfolder);
+                            ui.checkbox(&mut state.img_recycle_orig, t.media_recycle_orig);
+
+                            ui.label(
+                                RichText::new(t.media_img_builtin_note)
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                            );
+                        }
+
+                        MediaModalKind::Video => {
+                            if let Some(ref ff) = tools.ffmpeg {
+                                ui.label(
+                                    RichText::new(format!("✓ FFmpeg: {}", ff.display()))
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(pal.success),
+                                );
+                            } else {
+                                egui::Frame::new()
+                                    .fill(pal.bg_input)
+                                    .stroke(Stroke::new(1.0_f32, pal.warning))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(t.media_ffmpeg_missing)
+                                                .size(11.5)
+                                                .color(pal.warning),
+                                        );
+                                        ui.add_space(4.0);
+                                        if ui.small_button(t.media_redetect_tools).clicked() {
+                                            actions.push(AppAction::RedetectExternalTools);
+                                        }
+                                    });
+                            }
+
+                            ui.label(
+                                RichText::new(t.media_output_format)
+                                    .strong()
+                                    .size(12.5)
+                                    .color(pal.text_primary),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                for fmt in VideoTargetFormat::ALL {
+                                    if pill_button(
+                                        ui,
+                                        pal,
+                                        fmt.label(),
+                                        state.vid_opts.format == fmt,
+                                        true,
+                                        90.0,
+                                    ) {
+                                        state.vid_opts.format = fmt;
+                                        if !fmt.supports_fast_remux() {
+                                            state.vid_opts.fast_remux = false;
+                                        }
+                                    }
+                                }
+                            });
+
+                            if state.vid_opts.format.supports_fast_remux() {
+                                ui.checkbox(&mut state.vid_opts.fast_remux, t.media_vid_remux);
+                            }
+
+                            let remuxing = state.vid_opts.fast_remux
+                                && state.vid_opts.format.supports_fast_remux();
+
+                            if !state.vid_opts.format.is_audio_only() && !remuxing {
+                                ui.label(
+                                    RichText::new(t.media_vid_resolution)
+                                        .strong()
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                    let res_opts = [
+                                        (VideoMaxHeight::Original, t.media_size_original),
+                                        (VideoMaxHeight::P2160, "4K"),
+                                        (VideoMaxHeight::P1080, "1080p"),
+                                        (VideoMaxHeight::P720, "720p"),
+                                        (VideoMaxHeight::P480, "480p"),
+                                        (VideoMaxHeight::P360, "360p"),
+                                    ];
+                                    for (mh, lbl) in res_opts {
+                                        if pill_button(
+                                            ui,
+                                            pal,
+                                            lbl,
+                                            state.vid_opts.max_h == mh,
+                                            true,
+                                            68.0,
+                                        ) {
+                                            state.vid_opts.max_h = mh;
+                                        }
+                                    }
+                                });
+
+                                ui.label(
+                                    RichText::new(t.media_vid_fps)
+                                        .strong()
+                                        .size(12.0)
+                                        .color(pal.text_primary),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                    let fps_opts = [
+                                        (VideoFps::Original, t.media_size_original),
+                                        (VideoFps::Fps60, "60 fps"),
+                                        (VideoFps::Fps30, "30 fps"),
+                                        (VideoFps::Fps24, "24 fps"),
+                                        (VideoFps::Fps15, "15 fps"),
+                                    ];
+                                    for (f, lbl) in fps_opts {
+                                        if pill_button(
+                                            ui,
+                                            pal,
+                                            lbl,
+                                            state.vid_opts.fps == f,
+                                            true,
+                                            70.0,
+                                        ) {
+                                            state.vid_opts.fps = f;
+                                        }
+                                    }
+                                });
+
+                                if state.vid_opts.format != VideoTargetFormat::Gif {
+                                    ui.label(
+                                        RichText::new(t.media_quality)
+                                            .strong()
+                                            .size(12.0)
+                                            .color(pal.text_primary),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                                        let q_opts = [
+                                            (VideoQuality::Ultra, t.media_q_ultra),
+                                            (VideoQuality::High, t.media_q_high),
+                                            (VideoQuality::Balanced, t.media_q_balanced),
+                                            (VideoQuality::Compact, t.media_q_compact),
+                                            (VideoQuality::Tiny, t.media_q_tiny),
+                                        ];
+                                        for (q, lbl) in q_opts {
+                                            if pill_button(
+                                                ui,
+                                                pal,
+                                                lbl,
+                                                state.vid_opts.quality == q,
+                                                true,
+                                                80.0,
+                                            ) {
+                                                state.vid_opts.quality = q;
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+
+                            if !state.vid_opts.format.is_audio_only()
+                                && state.vid_opts.format != VideoTargetFormat::Gif
+                            {
+                                ui.checkbox(&mut state.vid_opts.mute_audio, t.media_vid_mute);
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(t.media_vid_trim)
+                                        .size(11.5)
+                                        .color(pal.text_secondary),
+                                );
+                                ui.add_sized(
+                                    egui::vec2(72.0, 22.0),
+                                    egui::TextEdit::singleline(&mut state.vid_opts.trim_start)
+                                        .hint_text("00:00"),
+                                );
+                                ui.label(RichText::new("→").color(pal.text_muted));
+                                ui.add_sized(
+                                    egui::vec2(72.0, 22.0),
+                                    egui::TextEdit::singleline(&mut state.vid_opts.trim_end)
+                                        .hint_text("00:30"),
+                                );
+                            });
+
+                            ui.checkbox(&mut state.vid_opts.into_subfolder, t.media_into_subfolder);
+                            ui.checkbox(&mut state.vid_recycle_orig, t.media_recycle_orig);
                         }
                     }
-                }
-            }
+                });
 
             ui.separator();
             ui.horizontal(|ui| {
@@ -518,9 +650,8 @@ pub fn show_media_modal(
                             MediaModalKind::Video => MediaConvertRun::Video {
                                 sources: state.sources.clone(),
                                 dest_dir: state.dest_dir.clone(),
-                                format: state.vid_format,
-                                max_h: state.vid_max_h,
-                                quality: state.vid_quality,
+                                options: state.vid_opts.clone(),
+                                recycle_originals: state.vid_recycle_orig,
                             },
                         });
                         close_now = true;

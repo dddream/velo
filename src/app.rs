@@ -3247,6 +3247,7 @@ impl eframe::App for VeloApp {
                 } => {
                     let total = sources.len();
                     let ff = self.external_tools.ffmpeg.clone();
+                    let ops_recycle = Arc::clone(&self.ops);
                     self.set_toast(
                         format!(
                             "{} {} → .{}…",
@@ -3257,17 +3258,21 @@ impl eframe::App for VeloApp {
                         false,
                     );
                     std::thread::spawn(move || {
-                        let mut ok = 0usize;
+                        let mut ok_sources = Vec::new();
                         let mut first_err: Option<String> = None;
                         for src in &sources {
                             match convert_and_resize_image(src, &dest_dir, options, ff.as_deref()) {
-                                Ok(_) => ok += 1,
+                                Ok(_) => ok_sources.push(src.clone()),
                                 Err(e) => {
                                     if first_err.is_none() {
                                         first_err = Some(e);
                                     }
                                 }
                             }
+                        }
+                        let ok = ok_sources.len();
+                        if options.recycle_originals && !ok_sources.is_empty() {
+                            ops_recycle.enqueue(OpKind::RecycleBin { paths: ok_sources });
                         }
                         if let Some(err) = first_err {
                             let _ = tx.send((
@@ -3288,30 +3293,32 @@ impl eframe::App for VeloApp {
                 MediaConvertRun::Video {
                     sources,
                     dest_dir,
-                    format,
-                    max_h,
-                    quality,
+                    options,
+                    recycle_originals,
                 } => {
                     if let Some(ff) = self.external_tools.ffmpeg.clone() {
                         let total = sources.len();
+                        let ops_recycle = Arc::clone(&self.ops);
                         self.set_toast(
-                            format!("FFmpeg {} → .{}…", total, format.ext()),
+                            format!("FFmpeg {} → .{}…", total, options.format.ext()),
                             false,
                         );
                         std::thread::spawn(move || {
-                            let mut ok = 0usize;
+                            let mut ok_sources = Vec::new();
                             let mut first_err: Option<String> = None;
                             for src in &sources {
-                                match convert_video_with_ffmpeg(
-                                    &ff, src, &dest_dir, format, max_h, quality,
-                                ) {
-                                    Ok(_) => ok += 1,
+                                match convert_video_with_ffmpeg(&ff, src, &dest_dir, &options) {
+                                    Ok(_) => ok_sources.push(src.clone()),
                                     Err(e) => {
                                         if first_err.is_none() {
                                             first_err = Some(e);
                                         }
                                     }
                                 }
+                            }
+                            let ok = ok_sources.len();
+                            if recycle_originals && !ok_sources.is_empty() {
+                                ops_recycle.enqueue(OpKind::RecycleBin { paths: ok_sources });
                             }
                             if let Some(err) = first_err {
                                 let _ = tx.send((
@@ -3321,7 +3328,7 @@ impl eframe::App for VeloApp {
                                 ));
                             } else {
                                 let _ = tx.send((
-                                    format!("FFmpeg OK: {} → .{}", ok, format.ext()),
+                                    format!("FFmpeg OK: {} → .{}", ok, options.format.ext()),
                                     false,
                                     Some(dest_dir),
                                 ));
@@ -3500,7 +3507,7 @@ impl eframe::App for VeloApp {
                         let sources = self.drag.sources.clone();
                         self.drag.clear();
                         let outcome = win::ole_drag::start_ole_file_drag(hwnd, &sources);
-                        if outcome.moved {
+                        if outcome.dropped || outcome.moved {
                             self.trigger_scan_active_tab(PaneId::Left, false, ctx);
                             if self.config.dual_pane {
                                 self.trigger_scan_active_tab(PaneId::Right, false, ctx);

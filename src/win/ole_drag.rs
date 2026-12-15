@@ -58,6 +58,14 @@ const IID_IENUMFORMATETC: GUID = GUID {
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
 
+// {B8C0BD9F-ED24-455c-83E6-D5390C4FE8C4}
+const BHID_DATA_OBJECT: GUID = GUID {
+    data1: 0xB8C0_BD9F,
+    data2: 0xED24,
+    data3: 0x455C,
+    data4: [0x83, 0xE6, 0xD5, 0x39, 0x0C, 0x4F, 0xE8, 0xC4],
+};
+
 #[link(name = "ole32")]
 extern "system" {
     fn OleInitialize(pv_reserved: *mut c_void) -> HRESULT;
@@ -72,15 +80,18 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
-    fn ILFindLastID(pidl: *const c_void) -> *const c_void;
     fn ILFree(pidl: *mut c_void);
-    fn SHCreateDataObject(
-        pidl_folder: *const c_void,
+    fn SHCreateShellItemArrayFromIDLists(
         cidl: u32,
-        apidl: *const *const c_void,
-        pdt_inner: *mut c_void,
-        riid: *const GUID,
-        ppv: *mut *mut c_void,
+        rgpidl: *const *const c_void,
+        ppsi_item_array: *mut *mut IShellItemArray,
+    ) -> HRESULT;
+    fn SHDoDragDrop(
+        hwnd: HWND,
+        pdata: *mut c_void,
+        pdsrc: *mut c_void,
+        dw_effect: u32,
+        pdw_effect: *mut u32,
     ) -> HRESULT;
 }
 
@@ -96,14 +107,47 @@ extern "system" {
     fn PostMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> BOOL;
 }
 
+#[repr(C)]
+struct IUnknownVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+#[repr(C)]
+struct ComUnknown {
+    vtbl: *const IUnknownVtbl,
+}
+
+#[repr(C)]
+struct IShellItemArray {
+    vtbl: *const IShellItemArrayVtbl,
+}
+
+#[repr(C)]
+struct IShellItemArrayVtbl {
+    base: IUnknownVtbl,
+    // Slot 3
+    bind_to_handler: unsafe extern "system" fn(
+        this: *mut IShellItemArray,
+        pbc: *mut c_void,
+        bhid: *const GUID,
+        riid: *const GUID,
+        ppv_out: *mut *mut c_void,
+    ) -> HRESULT,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DragOutOutcome {
+    pub dropped: bool,
     pub moved: bool,
 }
 
-/// Returns `true` if the physical OS cursor is currently outside `hwnd`'s client area
-/// (or within 2px of its outer edge so even maximized windows hand off cleanly when dragging
-/// toward the taskbar or a second monitor) while the left mouse button is still held down.
+/// Returns `true` if the physical OS cursor moved over another application window
+/// (e.g. Windows Explorer, Desktop, Outlook compose popup, second monitor) OR reached
+/// Velo's outer edge (e.g. maximized window dragging down to the taskbar) while left
+/// mouse button is still physically held down.
 pub fn should_handoff_to_os_drag(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
@@ -116,8 +160,6 @@ pub fn should_handoff_to_os_drag(hwnd: HWND) -> bool {
         if GetCursorPos(&mut screen_pt) == 0 {
             return false;
         }
-        // 1. If the cursor moved over ANOTHER application window (e.g. an Outlook compose popup
-        //    floating in front of Velo, or side-by-side / second monitor), hand off immediately!
         let under = WindowFromPoint(screen_pt);
         if !under.is_null() {
             let root = GetAncestor(under, GA_ROOT);
@@ -125,7 +167,6 @@ pub fn should_handoff_to_os_drag(hwnd: HWND) -> bool {
                 return true;
             }
         }
-        // 2. Also hand off when reaching Velo's outer edge (e.g. maximized window dragging to taskbar).
         let mut pt = screen_pt;
         if ScreenToClient(hwnd, &mut pt) == 0 {
             return false;
@@ -147,51 +188,123 @@ pub fn should_handoff_to_os_drag(hwnd: HWND) -> bool {
     }
 }
 
-/// Runs a native Windows OLE `DoDragDrop` session for `paths` so users can drag files out of Velo
-/// directly into Microsoft Outlook (attachments), Windows Explorer, Desktop, Chrome/Edge, Teams,
-/// Discord, etc.
+/// Runs a native Windows Shell drag-and-drop session (`IShellItemArray::BindToHandler(BHID_DataObject)`
+/// + `SHDoDragDrop`) — identical to Windows 11 File Explorer itself!
 ///
-/// Uses Windows Shell's official `SHCreateDataObject` whenever all paths share a parent folder
-/// (identical to Windows Explorer's own drag payload), with an automatic multi-folder `CF_HDROP`
-/// COM `IDataObject` fallback.
+/// Works seamlessly with **Windows File Explorer**, **Desktop**, **Classic & New Outlook**,
+/// **Chrome/Edge**, **Teams/Discord/Slack**, and **VS Code**, with native translucent file-stack
+/// drag thumbnails and item-count badges.
 pub fn start_ole_file_drag(hwnd: HWND, paths: &[PathBuf]) -> DragOutOutcome {
     let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
     if existing.is_empty() {
-        return DragOutOutcome { moved: false };
+        return DragOutOutcome {
+            dropped: false,
+            moved: false,
+        };
     }
 
     unsafe {
         let _ = OleInitialize(null_mut());
-        let data_obj = create_drag_data_object(&existing);
-        if data_obj.is_null() {
-            return DragOutOutcome { moved: false };
-        }
-
-        let drop_source = Box::into_raw(Box::new(VeloDropSource {
-            vtbl: &VELO_DROP_SOURCE_VTBL,
-            ref_count: AtomicU32::new(1),
-        }));
-
-        // Release winit's mouse capture so OLE's DoDragDrop modal loop owns capture cleanly.
         let _ = ReleaseCapture();
 
-        let mut effect = 0u32;
         let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-        let hr = DoDragDrop(data_obj, drop_source as *mut c_void, allowed, &mut effect);
+        let mut effect = 0u32;
 
-        // Release both COM references.
-        ((*(*(drop_source as *mut ComUnknown)).vtbl).release)(drop_source as *mut c_void);
-        ((*(*(data_obj as *mut ComUnknown)).vtbl).release)(data_obj);
+        // Primary path: Genuine Windows Shell IDataObject + SHDoDragDrop (native Explorer parity!)
+        let (hr, used_shell) = if let Some(shell_data_obj) =
+            try_create_shell_item_array_data_object(&existing)
+        {
+            // Passing null_mut() for hwnd & pdsrc tells SHDoDragDrop to use Microsoft's own
+            // Shell IDropSource + IDragSourceHelper translucent file preview without fighting winit!
+            let hr = SHDoDragDrop(null_mut(), shell_data_obj, null_mut(), allowed, &mut effect);
+            ((*(*(shell_data_obj as *mut ComUnknown)).vtbl).release)(shell_data_obj);
+            (hr, true)
+        } else {
+            (E_NOTIMPL, false)
+        };
 
-        // DoDragDrop consumes WM_LBUTTONUP inside its modal loop; notify winit/egui so
-        // `pointer.primary_down()` never stays stuck after returning to Velo!
+        // Fallback path: Direct CF_HDROP COM IDataObject + DoDragDrop if Shell array creation failed
+        let final_hr = if used_shell {
+            hr
+        } else {
+            let data_obj = create_hdrop_data_object(&existing);
+            if data_obj.is_null() {
+                return DragOutOutcome {
+                    dropped: false,
+                    moved: false,
+                };
+            }
+            let drop_source = Box::into_raw(Box::new(VeloDropSource {
+                vtbl: &VELO_DROP_SOURCE_VTBL,
+                ref_count: AtomicU32::new(1),
+            }));
+            let hr_fb = DoDragDrop(data_obj, drop_source as *mut c_void, allowed, &mut effect);
+            ((*(*(drop_source as *mut ComUnknown)).vtbl).release)(drop_source as *mut c_void);
+            ((*(*(data_obj as *mut ComUnknown)).vtbl).release)(data_obj);
+            hr_fb
+        };
+
+        // SHDoDragDrop / DoDragDrop consumes WM_LBUTTONUP inside its modal loop; notify winit/egui
+        // so `pointer.primary_down()` never stays stuck after returning to Velo.
         if !hwnd.is_null() {
             let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, 0);
         }
 
+        let dropped = final_hr == DRAGDROP_S_DROP || final_hr == S_OK;
         DragOutOutcome {
-            moved: hr == DRAGDROP_S_DROP && (effect & DROPEFFECT_MOVE) != 0,
+            dropped,
+            moved: dropped && (effect & DROPEFFECT_MOVE) != 0,
         }
+    }
+}
+
+/// Builds a genuine Windows Explorer `IDataObject` via `SHCreateShellItemArrayFromIDLists` +
+/// `IShellItemArray::BindToHandler(BHID_DataObject)`. Works for BOTH same-folder AND cross-folder
+/// file selections and populates all formats required by Windows Explorer (`CF_HDROP`,
+/// `CFSTR_SHELLIDLIST`, `DropDescription`, `DragImageBits`, `IDataObjectAsyncCapability`, etc.).
+unsafe fn try_create_shell_item_array_data_object(paths: &[PathBuf]) -> Option<*mut c_void> {
+    let mut full_pidls: Vec<*mut c_void> = Vec::with_capacity(paths.len());
+    for p in paths {
+        let w = to_wide_null(p);
+        let pidl = ILCreateFromPathW(w.as_ptr());
+        if !pidl.is_null() {
+            full_pidls.push(pidl);
+        }
+    }
+    if full_pidls.is_empty() {
+        return None;
+    }
+
+    let const_ptrs: Vec<*const c_void> = full_pidls.iter().map(|&p| p as *const c_void).collect();
+    let mut item_array: *mut IShellItemArray = null_mut();
+    let hr_arr = SHCreateShellItemArrayFromIDLists(
+        const_ptrs.len() as u32,
+        const_ptrs.as_ptr(),
+        &mut item_array,
+    );
+
+    for pidl in full_pidls {
+        ILFree(pidl);
+    }
+
+    if hr_arr != S_OK || item_array.is_null() {
+        return None;
+    }
+
+    let mut data_obj: *mut c_void = null_mut();
+    let hr_bind = ((*(*item_array).vtbl).bind_to_handler)(
+        item_array,
+        null_mut(),
+        &BHID_DATA_OBJECT,
+        &IID_IDATAOBJECT,
+        &mut data_obj,
+    );
+    ((*(*item_array).vtbl).base.release)(item_array as *mut c_void);
+
+    if hr_bind == S_OK && !data_obj.is_null() {
+        Some(data_obj)
+    } else {
+        None
     }
 }
 
@@ -199,18 +312,9 @@ fn guid_eq(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
-#[repr(C)]
-struct IUnknownVtbl {
-    query_interface:
-        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-}
-
-#[repr(C)]
-struct ComUnknown {
-    vtbl: *const IUnknownVtbl,
-}
+// ---------------------------------------------------------------------------
+// Fallback IDropSource + CF_HDROP COM IDataObject
+// ---------------------------------------------------------------------------
 
 #[repr(C)]
 struct IDropSourceVtbl {
@@ -288,81 +392,6 @@ unsafe extern "system" fn ds_query_continue_drag(
 unsafe extern "system" fn ds_give_feedback(_this: *mut VeloDropSource, _dw_effect: u32) -> HRESULT {
     DRAGDROP_S_USEDEFAULTCURSORS
 }
-
-/// Builds a native Shell `IDataObject` via `SHCreateDataObject` when all paths share the same
-/// parent directory, falling back to an in-process `CF_HDROP` `IDataObject` for multi-folder sets.
-unsafe fn create_drag_data_object(paths: &[PathBuf]) -> *mut c_void {
-    if let Some(shell_obj) = try_create_shell_data_object(paths) {
-        return shell_obj;
-    }
-    create_hdrop_data_object(paths)
-}
-
-unsafe fn try_create_shell_data_object(paths: &[PathBuf]) -> Option<*mut c_void> {
-    let first_parent = paths.first()?.parent()?;
-    if first_parent.as_os_str().is_empty() {
-        return None;
-    }
-    let parent_low = first_parent.to_string_lossy().to_ascii_lowercase();
-    if !paths.iter().all(|p| {
-        p.parent()
-            .map_or(false, |par| par.to_string_lossy().to_ascii_lowercase() == parent_low)
-    }) {
-        return None;
-    }
-
-    let parent_w = to_wide_null(first_parent);
-    let parent_pidl = ILCreateFromPathW(parent_w.as_ptr());
-    if parent_pidl.is_null() {
-        return None;
-    }
-
-    let mut full_pidls: Vec<*mut c_void> = Vec::with_capacity(paths.len());
-    let mut child_pidls: Vec<*const c_void> = Vec::with_capacity(paths.len());
-    for p in paths {
-        let w = to_wide_null(p);
-        let pidl = ILCreateFromPathW(w.as_ptr());
-        if pidl.is_null() {
-            continue;
-        }
-        let child = ILFindLastID(pidl);
-        if !child.is_null() {
-            full_pidls.push(pidl);
-            child_pidls.push(child);
-        } else {
-            ILFree(pidl);
-        }
-    }
-
-    let mut out_obj: *mut c_void = null_mut();
-    let hr = if !child_pidls.is_empty() {
-        SHCreateDataObject(
-            parent_pidl,
-            child_pidls.len() as u32,
-            child_pidls.as_ptr(),
-            null_mut(),
-            &IID_IDATAOBJECT,
-            &mut out_obj,
-        )
-    } else {
-        -1
-    };
-
-    for pidl in full_pidls {
-        ILFree(pidl);
-    }
-    ILFree(parent_pidl);
-
-    if hr == S_OK && !out_obj.is_null() {
-        Some(out_obj)
-    } else {
-        None
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Fallback COM IDataObject + IEnumFORMATETC serving CF_HDROP (multi-folder drags)
-// ---------------------------------------------------------------------------
 
 #[repr(C)]
 struct HdropDataObjectVtbl {
@@ -448,7 +477,7 @@ unsafe fn build_hdrop_hglobal(paths: &[PathBuf]) -> *mut c_void {
     for p in paths {
         wide_chars.extend(to_wide_null(p.as_os_str()));
     }
-    wide_chars.push(0); // double null terminator
+    wide_chars.push(0);
 
     let df_size = size_of::<DROPFILES>();
     let total = df_size + wide_chars.len() * size_of::<u16>();
@@ -751,6 +780,7 @@ unsafe extern "system" fn en_clone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows_sys::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
     #[link(name = "ole32")]
@@ -811,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn test_shell_and_hdrop_drag_data_objects_for_outlook_export() {
+    fn test_shell_item_array_data_object_supports_explorer_and_outlook() {
         let dir_a = std::env::temp_dir().join("velo_test_drag_out_a");
         let dir_b = std::env::temp_dir().join("velo_test_drag_out_b");
         let _ = std::fs::remove_dir_all(&dir_a);
@@ -828,17 +858,34 @@ mod tests {
 
         unsafe {
             let ole_hr = OleInitialize(null_mut());
+            let cf_hida = RegisterClipboardFormatW(to_wide_null("Shell IDList Array").as_ptr()) as u16;
 
-            // 1. Same-folder selection -> real Windows Shell SHCreateDataObject (identical to Explorer)
+            // 1. Same-folder selection -> genuine Windows Explorer IShellItemArray BHID_DataObject
             let same_folder = vec![f1.clone(), f2.clone()];
-            let shell_obj = try_create_shell_data_object(&same_folder)
-                .expect("SHCreateDataObject should succeed for same-folder files");
+            let shell_obj = try_create_shell_item_array_data_object(&same_folder)
+                .expect("IShellItemArray BHID_DataObject should succeed");
             verify_hdrop_payload(shell_obj, &same_folder);
+            // Also verify Windows Explorer's native Shell IDList Array (HIDA) format is present!
+            let dobj = shell_obj as *mut TestDataObj;
+            let fe_hida = FORMATETC {
+                cfFormat: cf_hida,
+                ptd: null_mut(),
+                dwAspect: DVASPECT_CONTENT as u32,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL as u32,
+            };
+            assert_eq!(((*(*dobj).vtbl).query_get_data)(shell_obj, &fe_hida), S_OK);
             ((*(*(shell_obj as *mut ComUnknown)).vtbl).release)(shell_obj);
 
-            // 2. Cross-folder selection (e.g. File Shelf) -> fallback CF_HDROP COM IDataObject
+            // 2. Cross-folder selection -> ALSO supported natively by IShellItemArray!
             let cross_folder = vec![f1.clone(), f3.clone()];
-            let fallback_obj = create_drag_data_object(&cross_folder);
+            let cross_obj = try_create_shell_item_array_data_object(&cross_folder)
+                .expect("IShellItemArray should also support cross-folder selections");
+            verify_hdrop_payload(cross_obj, &cross_folder);
+            ((*(*(cross_obj as *mut ComUnknown)).vtbl).release)(cross_obj);
+
+            // 3. Direct CF_HDROP fallback
+            let fallback_obj = create_hdrop_data_object(&cross_folder);
             assert!(!fallback_obj.is_null());
             verify_hdrop_payload(fallback_obj, &cross_folder);
             ((*(*(fallback_obj as *mut ComUnknown)).vtbl).release)(fallback_obj);

@@ -423,179 +423,353 @@ pub fn compress_with_7zip(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoTargetFormat {
     Mp4,
+    Mp4Hevc,
     Mkv,
     Mov,
     Webm,
+    Avi,
     Gif,
     Mp3,
+    Wav,
+    M4a,
 }
 
 impl VideoTargetFormat {
-    pub const ALL: [VideoTargetFormat; 6] = [
+    pub const ALL: [VideoTargetFormat; 10] = [
         Self::Mp4,
+        Self::Mp4Hevc,
         Self::Mkv,
         Self::Mov,
         Self::Webm,
+        Self::Avi,
         Self::Gif,
         Self::Mp3,
+        Self::Wav,
+        Self::M4a,
     ];
 
     pub fn ext(self) -> &'static str {
         match self {
-            Self::Mp4 => "mp4",
+            Self::Mp4 | Self::Mp4Hevc => "mp4",
             Self::Mkv => "mkv",
             Self::Mov => "mov",
             Self::Webm => "webm",
+            Self::Avi => "avi",
             Self::Gif => "gif",
             Self::Mp3 => "mp3",
+            Self::Wav => "wav",
+            Self::M4a => "m4a",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Mp4 => "MP4 (H.264)",
-            Self::Mkv => "MKV (H.264)",
-            Self::Mov => "MOV (H.264)",
+            Self::Mp4Hevc => "MP4 (H.265)",
+            Self::Mkv => "MKV",
+            Self::Mov => "MOV",
             Self::Webm => "WebM (VP9)",
+            Self::Avi => "AVI",
             Self::Gif => "GIF",
             Self::Mp3 => "MP3 (Audio)",
+            Self::Wav => "WAV (Lossless)",
+            Self::M4a => "M4A (AAC)",
         }
     }
 
     pub fn is_audio_only(self) -> bool {
-        matches!(self, Self::Mp3)
+        matches!(self, Self::Mp3 | Self::Wav | Self::M4a)
+    }
+
+    pub fn supports_fast_remux(self) -> bool {
+        matches!(self, Self::Mp4 | Self::Mkv | Self::Mov)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoMaxHeight {
     Original,
+    P2160,
     P1080,
     P720,
     P480,
+    P360,
 }
 
 impl VideoMaxHeight {
     pub fn pixels(self) -> Option<u32> {
         match self {
             Self::Original => None,
+            Self::P2160 => Some(2160),
             Self::P1080 => Some(1080),
             Self::P720 => Some(720),
             Self::P480 => Some(480),
+            Self::P360 => Some(360),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoFps {
+    Original,
+    Fps60,
+    Fps30,
+    Fps24,
+    Fps15,
+}
+
+impl VideoFps {
+    pub fn value(self) -> Option<u32> {
+        match self {
+            Self::Original => None,
+            Self::Fps60 => Some(60),
+            Self::Fps30 => Some(30),
+            Self::Fps24 => Some(24),
+            Self::Fps15 => Some(15),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoQuality {
+    Ultra,
     High,
     Balanced,
     Compact,
+    Tiny,
 }
 
 impl VideoQuality {
     pub fn h264_crf(self) -> &'static str {
         match self {
+            Self::Ultra => "15",
             Self::High => "18",
             Self::Balanced => "23",
             Self::Compact => "28",
+            Self::Tiny => "33",
+        }
+    }
+
+    pub fn hevc_crf(self) -> &'static str {
+        match self {
+            Self::Ultra => "19",
+            Self::High => "22",
+            Self::Balanced => "27",
+            Self::Compact => "32",
+            Self::Tiny => "36",
         }
     }
 
     pub fn vp9_crf(self) -> &'static str {
         match self {
+            Self::Ultra => "20",
             Self::High => "24",
             Self::Balanced => "31",
             Self::Compact => "36",
+            Self::Tiny => "42",
+        }
+    }
+
+    pub fn avi_qscale(self) -> &'static str {
+        match self {
+            Self::Ultra => "2",
+            Self::High => "3",
+            Self::Balanced => "5",
+            Self::Compact => "8",
+            Self::Tiny => "12",
         }
     }
 }
 
-pub fn build_ffmpeg_video_args(
-    src: &Path,
-    dst: &Path,
-    format: VideoTargetFormat,
-    max_h: VideoMaxHeight,
-    quality: VideoQuality,
-) -> Vec<String> {
+#[derive(Debug, Clone)]
+pub struct VideoConvertOptions {
+    pub format: VideoTargetFormat,
+    pub max_h: VideoMaxHeight,
+    pub fps: VideoFps,
+    pub quality: VideoQuality,
+    pub mute_audio: bool,
+    pub fast_remux: bool,
+    pub trim_start: String,
+    pub trim_end: String,
+    pub into_subfolder: bool,
+}
+
+impl Default for VideoConvertOptions {
+    fn default() -> Self {
+        Self {
+            format: VideoTargetFormat::Mp4,
+            max_h: VideoMaxHeight::Original,
+            fps: VideoFps::Original,
+            quality: VideoQuality::Balanced,
+            mute_audio: false,
+            fast_remux: false,
+            trim_start: String::new(),
+            trim_end: String::new(),
+            into_subfolder: false,
+        }
+    }
+}
+
+pub fn build_ffmpeg_video_args(src: &Path, dst: &Path, opts: &VideoConvertOptions) -> Vec<String> {
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
-        "-i".to_string(),
-        src.to_string_lossy().into_owned(),
     ];
 
-    match format {
+    let start = opts.trim_start.trim();
+    if !start.is_empty() {
+        args.push("-ss".to_string());
+        args.push(start.to_string());
+    }
+    let end = opts.trim_end.trim();
+    if !end.is_empty() {
+        args.push("-to".to_string());
+        args.push(end.to_string());
+    }
+
+    args.push("-i".to_string());
+    args.push(src.to_string_lossy().into_owned());
+
+    // Instant lossless container remux (no video/audio re-encode!) when requested & compatible
+    let can_remux = opts.fast_remux
+        && opts.format.supports_fast_remux()
+        && opts.max_h == VideoMaxHeight::Original
+        && opts.fps == VideoFps::Original;
+    if can_remux {
+        args.extend(["-c:v".to_string(), "copy".to_string()]);
+        if opts.mute_audio {
+            args.push("-an".to_string());
+        } else {
+            args.extend(["-c:a".to_string(), "copy".to_string()]);
+        }
+        if opts.format == VideoTargetFormat::Mp4 {
+            args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+        }
+        args.push(dst.to_string_lossy().into_owned());
+        return args;
+    }
+
+    let push_scale_and_fps = |args: &mut Vec<String>| {
+        if let Some(h) = opts.max_h.pixels() {
+            args.push("-vf".to_string());
+            args.push(format!("scale=-2:'min({},ih)'", h));
+        }
+        if let Some(fps) = opts.fps.value() {
+            args.push("-r".to_string());
+            args.push(fps.to_string());
+        }
+    };
+
+    let push_audio_aac = |args: &mut Vec<String>| {
+        if opts.mute_audio {
+            args.push("-an".to_string());
+        } else {
+            args.extend([
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                "192k".to_string(),
+            ]);
+        }
+    };
+
+    match opts.format {
         VideoTargetFormat::Mp4 | VideoTargetFormat::Mov => {
-            if let Some(h) = max_h.pixels() {
-                args.push("-vf".to_string());
-                args.push(format!("scale=-2:'min({},ih)'", h));
-            }
+            push_scale_and_fps(&mut args);
             args.extend([
                 "-c:v".to_string(),
                 "libx264".to_string(),
                 "-preset".to_string(),
                 "medium".to_string(),
                 "-crf".to_string(),
-                quality.h264_crf().to_string(),
+                opts.quality.h264_crf().to_string(),
                 "-pix_fmt".to_string(),
                 "yuv420p".to_string(),
-                "-c:a".to_string(),
-                "aac".to_string(),
-                "-b:a".to_string(),
-                "192k".to_string(),
             ]);
-            if format == VideoTargetFormat::Mp4 {
+            push_audio_aac(&mut args);
+            if opts.format == VideoTargetFormat::Mp4 {
                 args.extend(["-movflags".to_string(), "+faststart".to_string()]);
             }
         }
+        VideoTargetFormat::Mp4Hevc => {
+            push_scale_and_fps(&mut args);
+            args.extend([
+                "-c:v".to_string(),
+                "libx265".to_string(),
+                "-tag:v".to_string(),
+                "hvc1".to_string(),
+                "-preset".to_string(),
+                "medium".to_string(),
+                "-crf".to_string(),
+                opts.quality.hevc_crf().to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+            push_audio_aac(&mut args);
+            args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+        }
         VideoTargetFormat::Mkv => {
-            if let Some(h) = max_h.pixels() {
-                args.push("-vf".to_string());
-                args.push(format!("scale=-2:'min({},ih)'", h));
-            }
+            push_scale_and_fps(&mut args);
             args.extend([
                 "-c:v".to_string(),
                 "libx264".to_string(),
                 "-preset".to_string(),
                 "medium".to_string(),
                 "-crf".to_string(),
-                quality.h264_crf().to_string(),
-                "-c:a".to_string(),
-                "aac".to_string(),
-                "-b:a".to_string(),
-                "192k".to_string(),
+                opts.quality.h264_crf().to_string(),
             ]);
+            push_audio_aac(&mut args);
         }
         VideoTargetFormat::Webm => {
-            if let Some(h) = max_h.pixels() {
-                args.push("-vf".to_string());
-                args.push(format!("scale=-2:'min({},ih)'", h));
-            }
+            push_scale_and_fps(&mut args);
             args.extend([
                 "-c:v".to_string(),
                 "libvpx-vp9".to_string(),
                 "-crf".to_string(),
-                quality.vp9_crf().to_string(),
+                opts.quality.vp9_crf().to_string(),
                 "-b:v".to_string(),
                 "0".to_string(),
-                "-c:a".to_string(),
-                "libopus".to_string(),
             ]);
+            if opts.mute_audio {
+                args.push("-an".to_string());
+            } else {
+                args.extend(["-c:a".to_string(), "libopus".to_string()]);
+            }
+        }
+        VideoTargetFormat::Avi => {
+            push_scale_and_fps(&mut args);
+            args.extend([
+                "-c:v".to_string(),
+                "mpeg4".to_string(),
+                "-q:v".to_string(),
+                opts.quality.avi_qscale().to_string(),
+            ]);
+            if opts.mute_audio {
+                args.push("-an".to_string());
+            } else {
+                args.extend([
+                    "-c:a".to_string(),
+                    "libmp3lame".to_string(),
+                    "-q:a".to_string(),
+                    "3".to_string(),
+                ]);
+            }
         }
         VideoTargetFormat::Gif => {
-            let max_w = match max_h {
+            let max_w = match opts.max_h {
+                VideoMaxHeight::P360 => 360,
                 VideoMaxHeight::P480 => 480,
                 VideoMaxHeight::P720 => 640,
-                VideoMaxHeight::P1080 | VideoMaxHeight::Original => 640,
+                VideoMaxHeight::P1080 | VideoMaxHeight::P2160 | VideoMaxHeight::Original => 720,
             };
+            let gif_fps = opts.fps.value().unwrap_or(15).clamp(5, 30);
             args.extend([
                 "-vf".to_string(),
                 format!(
-                    "fps=15,scale='min({},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
-                    max_w
+                    "fps={},scale='min({},iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
+                    gif_fps, max_w
                 ),
             ]);
         }
@@ -608,6 +782,22 @@ pub fn build_ffmpeg_video_args(
                 "2".to_string(),
             ]);
         }
+        VideoTargetFormat::Wav => {
+            args.extend([
+                "-vn".to_string(),
+                "-c:a".to_string(),
+                "pcm_s16le".to_string(),
+            ]);
+        }
+        VideoTargetFormat::M4a => {
+            args.extend([
+                "-vn".to_string(),
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                "256k".to_string(),
+            ]);
+        }
     }
 
     args.push(dst.to_string_lossy().into_owned());
@@ -618,22 +808,33 @@ pub fn convert_video_with_ffmpeg(
     ffmpeg: &Path,
     src: &Path,
     dest_dir: &Path,
-    format: VideoTargetFormat,
-    max_h: VideoMaxHeight,
-    quality: VideoQuality,
+    opts: &VideoConvertOptions,
 ) -> Result<PathBuf, String> {
+    let out_dir = if opts.into_subfolder {
+        let sub = dest_dir.join("converted");
+        std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        sub
+    } else {
+        dest_dir.to_path_buf()
+    };
+
     let stem = src
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("video");
-    let raw_dst = dest_dir.join(format!("{}.{}", stem, format.ext()));
+    let tag = if opts.format == VideoTargetFormat::Mp4Hevc {
+        "_hevc"
+    } else {
+        ""
+    };
+    let raw_dst = out_dir.join(format!("{}{}.{}", stem, tag, opts.format.ext()));
     let dst = if raw_dst.exists() {
         generate_unique_path(&raw_dst)
     } else {
         raw_dst
     };
 
-    let args = build_ffmpeg_video_args(src, &dst, format, max_h, quality);
+    let args = build_ffmpeg_video_args(src, &dst, opts);
     let output = Command::new(ffmpeg)
         .args(&args)
         .creation_flags(CREATE_NO_WINDOW)
@@ -658,13 +859,7 @@ pub fn encode_png_to_webp_with_ffmpeg(
 ) -> Result<(), String> {
     let q = quality.clamp(10, 100);
     let output = Command::new(ffmpeg)
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-        ])
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(src_png)
         .args(["-c:v", "libwebp", "-quality", &q.to_string()])
         .arg(dst_webp)
@@ -677,6 +872,43 @@ pub fn encode_png_to_webp_with_ffmpeg(
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(stderr.lines().last().unwrap_or("WebP 編碼失敗").to_string())
+    }
+}
+
+pub fn encode_png_to_avif_with_ffmpeg(
+    ffmpeg: &Path,
+    src_png: &Path,
+    dst_avif: &Path,
+    quality: u8,
+) -> Result<(), String> {
+    // Map quality 40..100 -> AV1 CRF 42..12
+    let q = quality.clamp(40, 100) as i32;
+    let crf = (42 - ((q - 40) * 30 / 60)).clamp(10, 48);
+    let output = Command::new(ffmpeg)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(src_png)
+        .args([
+            "-c:v",
+            "libaom-av1",
+            "-still-picture",
+            "1",
+            "-crf",
+            &crf.to_string(),
+            "-b:v",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ])
+        .arg(dst_avif)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("無法執行 ffmpeg: {}", e))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(stderr.lines().last().unwrap_or("AVIF 編碼失敗").to_string())
     }
 }
 
@@ -703,20 +935,52 @@ mod tests {
         let args = build_ffmpeg_video_args(
             Path::new(r"C:\v\in.mkv"),
             Path::new(r"C:\v\out.mp4"),
-            VideoTargetFormat::Mp4,
-            VideoMaxHeight::P720,
-            VideoQuality::Balanced,
+            &VideoConvertOptions {
+                format: VideoTargetFormat::Mp4,
+                max_h: VideoMaxHeight::P720,
+                fps: VideoFps::Fps30,
+                quality: VideoQuality::Balanced,
+                mute_audio: true,
+                fast_remux: false,
+                trim_start: "00:05".to_string(),
+                trim_end: "00:30".to_string(),
+                into_subfolder: false,
+            },
         );
         assert!(args.iter().any(|a| a == "libx264"));
         assert!(args.iter().any(|a| a == "+faststart"));
         assert!(args.iter().any(|a| a.contains("min(720,ih)")));
+        assert!(args.iter().any(|a| a == "-an"));
+        assert!(args.iter().any(|a| a == "00:05"));
+
+        let remux = build_ffmpeg_video_args(
+            Path::new(r"C:\v\in.mkv"),
+            Path::new(r"C:\v\out.mp4"),
+            &VideoConvertOptions {
+                format: VideoTargetFormat::Mp4,
+                fast_remux: true,
+                ..Default::default()
+            },
+        );
+        assert!(remux.iter().any(|a| a == "copy"));
+
+        let hevc = build_ffmpeg_video_args(
+            Path::new(r"C:\v\in.mov"),
+            Path::new(r"C:\v\out_hevc.mp4"),
+            &VideoConvertOptions {
+                format: VideoTargetFormat::Mp4Hevc,
+                ..Default::default()
+            },
+        );
+        assert!(hevc.iter().any(|a| a == "libx265"));
 
         let mp3_args = build_ffmpeg_video_args(
             Path::new(r"C:\v\in.mp4"),
             Path::new(r"C:\v\out.mp3"),
-            VideoTargetFormat::Mp3,
-            VideoMaxHeight::Original,
-            VideoQuality::High,
+            &VideoConvertOptions {
+                format: VideoTargetFormat::Mp3,
+                ..Default::default()
+            },
         );
         assert!(mp3_args.iter().any(|a| a == "-vn"));
         assert!(mp3_args.iter().any(|a| a == "libmp3lame"));

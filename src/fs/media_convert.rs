@@ -1,6 +1,6 @@
 use crate::fs::exif::{apply_exif_orientation, read_jpeg_orientation};
 use crate::fs::ops::generate_unique_path;
-use crate::win::external_tools::encode_png_to_webp_with_ffmpeg;
+use crate::win::external_tools::{encode_png_to_avif_with_ffmpeg, encode_png_to_webp_with_ffmpeg};
 use crate::win::wic::decode_full_rgba_wic;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
@@ -14,19 +14,23 @@ pub enum ImageTargetFormat {
     Jpg,
     Png,
     Webp,
+    Avif,
     Bmp,
     Ico,
     Tiff,
+    Tga,
 }
 
 impl ImageTargetFormat {
-    pub const ALL: [ImageTargetFormat; 6] = [
+    pub const ALL: [ImageTargetFormat; 8] = [
         Self::Jpg,
         Self::Png,
         Self::Webp,
+        Self::Avif,
         Self::Bmp,
         Self::Ico,
         Self::Tiff,
+        Self::Tga,
     ];
 
     pub fn ext(self) -> &'static str {
@@ -34,9 +38,11 @@ impl ImageTargetFormat {
             Self::Jpg => "jpg",
             Self::Png => "png",
             Self::Webp => "webp",
+            Self::Avif => "avif",
             Self::Bmp => "bmp",
             Self::Ico => "ico",
             Self::Tiff => "tiff",
+            Self::Tga => "tga",
         }
     }
 
@@ -45,14 +51,24 @@ impl ImageTargetFormat {
             Self::Jpg => "JPG",
             Self::Png => "PNG",
             Self::Webp => "WebP",
+            Self::Avif => "AVIF",
             Self::Bmp => "BMP",
             Self::Ico => "ICO",
             Self::Tiff => "TIFF",
+            Self::Tga => "TGA",
         }
     }
 
     pub fn requires_ffmpeg(self) -> bool {
-        matches!(self, Self::Webp)
+        matches!(self, Self::Webp | Self::Avif)
+    }
+
+    pub fn supports_quality(self) -> bool {
+        matches!(self, Self::Jpg | Self::Webp | Self::Avif)
+    }
+
+    pub fn flattens_alpha(self) -> bool {
+        matches!(self, Self::Jpg | Self::Bmp)
     }
 }
 
@@ -68,11 +84,26 @@ pub enum ImageResizeMode {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageTransform {
+    None,
+    Rotate90,
+    Rotate180,
+    Rotate270,
+    FlipH,
+    FlipV,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ImageConvertOptions {
     pub format: ImageTargetFormat,
     pub resize: ImageResizeMode,
+    pub transform: ImageTransform,
+    pub grayscale: bool,
+    pub black_bg: bool,
     pub quality: u8,
+    pub into_subfolder: bool,
+    pub recycle_originals: bool,
 }
 
 impl Default for ImageConvertOptions {
@@ -80,7 +111,12 @@ impl Default for ImageConvertOptions {
         Self {
             format: ImageTargetFormat::Png,
             resize: ImageResizeMode::Original,
+            transform: ImageTransform::None,
+            grayscale: false,
+            black_bg: false,
             quality: 90,
+            into_subfolder: false,
+            recycle_originals: false,
         }
     }
 }
@@ -92,7 +128,6 @@ fn load_full_image(src: &Path) -> Result<DynamicImage, String> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
-    // Pure-Rust fast path for natively decoded formats (preserves JPEG EXIF upright orientation)
     if matches!(
         ext.as_str(),
         "jpg" | "jpeg" | "png" | "bmp" | "ico" | "tif" | "tiff" | "tga"
@@ -108,7 +143,6 @@ fn load_full_image(src: &Path) -> Result<DynamicImage, String> {
         }
     }
 
-    // Native Windows WIC full-resolution fallback (iPhone HEIC/HEIF, WebP, AVIF, GIF, Camera RAW)
     if let Some((w, h, rgba)) = decode_full_rgba_wic(src) {
         if let Some(buf) = RgbaImage::from_raw(w as u32, h as u32, rgba) {
             return Ok(DynamicImage::ImageRgba8(buf));
@@ -167,24 +201,21 @@ pub fn compute_resized_dims(src_w: u32, src_h: u32, mode: ImageResizeMode) -> (u
     }
 }
 
-/// Flattens RGBA onto a clean white background so transparent PNG -> JPG never becomes black.
-fn flatten_to_rgb_white(img: &DynamicImage) -> image::RgbImage {
+fn flatten_to_rgb(img: &DynamicImage, bg_val: u32) -> image::RgbImage {
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut rgb = image::RgbImage::new(w, h);
     for (x, y, px) in rgba.enumerate_pixels() {
         let a = px[3] as u32;
         let inv = 255 - a;
-        let r = ((px[0] as u32 * a + 255 * inv + 127) / 255) as u8;
-        let g = ((px[1] as u32 * a + 255 * inv + 127) / 255) as u8;
-        let b = ((px[2] as u32 * a + 255 * inv + 127) / 255) as u8;
+        let r = ((px[0] as u32 * a + bg_val * inv + 127) / 255) as u8;
+        let g = ((px[1] as u32 * a + bg_val * inv + 127) / 255) as u8;
+        let b = ((px[2] as u32 * a + bg_val * inv + 127) / 255) as u8;
         rgb.put_pixel(x, y, image::Rgb([r, g, b]));
     }
     rgb
 }
 
-/// Converts and/or resizes an image completely offline using pure-Rust SIMD + Windows WIC
-/// (no FFmpeg required for JPG/PNG/BMP/ICO/TIFF; optionally uses auto-detected FFmpeg for WebP).
 pub fn convert_and_resize_image(
     src: &Path,
     dest_dir: &Path,
@@ -192,20 +223,45 @@ pub fn convert_and_resize_image(
     ffmpeg: Option<&Path>,
 ) -> Result<PathBuf, String> {
     if opts.format.requires_ffmpeg() && ffmpeg.is_none() {
-        return Err("輸出 WebP 需要安裝 ffmpeg.exe（JPG / PNG / BMP / ICO / TIFF 皆已內建免安裝）".to_string());
+        return Err(format!(
+            "輸出 {} 需要 ffmpeg.exe（JPG / PNG / BMP / ICO / TIFF / TGA 皆已內建免安裝）",
+            opts.format.label()
+        ));
     }
 
+    let out_dir = if opts.into_subfolder {
+        let sub = dest_dir.join("converted");
+        std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        sub
+    } else {
+        dest_dir.to_path_buf()
+    };
+
     let mut img = load_full_image(src)?;
+
+    // 1. Rotate / Flip
+    img = match opts.transform {
+        ImageTransform::None => img,
+        ImageTransform::Rotate90 => img.rotate90(),
+        ImageTransform::Rotate180 => img.rotate180(),
+        ImageTransform::Rotate270 => img.rotate270(),
+        ImageTransform::FlipH => img.fliph(),
+        ImageTransform::FlipV => img.flipv(),
+    };
+
+    // 2. Optional Grayscale
+    if opts.grayscale {
+        img = DynamicImage::ImageLuma8(img.to_luma8());
+    }
+
+    // 3. Resize
     let (sw, sh) = img.dimensions();
     let (mut dw, mut dh) = compute_resized_dims(sw, sh, opts.resize);
-
-    // Windows ICO format caps icon size at 256x256
     if opts.format == ImageTargetFormat::Ico && (dw > 256 || dh > 256) {
         let fitted = compute_resized_dims(dw, dh, ImageResizeMode::MaxEdge(256));
         dw = fitted.0;
         dh = fitted.1;
     }
-
     if dw != sw || dh != sh {
         img = img.resize_exact(dw, dh, FilterType::Lanczos3);
     }
@@ -220,16 +276,18 @@ pub fn convert_and_resize_image(
         ImageResizeMode::MaxEdge(e) => format!("_{}px", e),
         ImageResizeMode::Custom { .. } => format!("_{}x{}", dw, dh),
     };
-    let raw_dst = dest_dir.join(format!("{}{}.{}", stem, suffix, opts.format.ext()));
+    let raw_dst = out_dir.join(format!("{}{}.{}", stem, suffix, opts.format.ext()));
     let dst = if raw_dst.exists() {
         generate_unique_path(&raw_dst)
     } else {
         raw_dst
     };
 
+    let bg_val = if opts.black_bg { 0u32 } else { 255u32 };
+
     match opts.format {
         ImageTargetFormat::Jpg => {
-            let rgb = flatten_to_rgb_white(&img);
+            let rgb = flatten_to_rgb(&img, bg_val);
             let file = File::create(&dst).map_err(|e| e.to_string())?;
             let mut writer = BufWriter::new(file);
             let mut enc = JpegEncoder::new_with_quality(&mut writer, opts.quality.clamp(40, 100));
@@ -240,7 +298,7 @@ pub fn convert_and_resize_image(
                 .map_err(|e| e.to_string())?;
         }
         ImageTargetFormat::Bmp => {
-            let rgb = flatten_to_rgb_white(&img);
+            let rgb = flatten_to_rgb(&img, bg_val);
             rgb.save_with_format(&dst, ImageFormat::Bmp)
                 .map_err(|e| e.to_string())?;
         }
@@ -253,10 +311,15 @@ pub fn convert_and_resize_image(
             img.save_with_format(&dst, ImageFormat::Tiff)
                 .map_err(|e| e.to_string())?;
         }
-        ImageTargetFormat::Webp => {
+        ImageTargetFormat::Tga => {
+            img.to_rgba8()
+                .save_with_format(&dst, ImageFormat::Tga)
+                .map_err(|e| e.to_string())?;
+        }
+        ImageTargetFormat::Webp | ImageTargetFormat::Avif => {
             let ff = ffmpeg.ok_or_else(|| "找不到 ffmpeg.exe".to_string())?;
             let tmp_png = std::env::temp_dir().join(format!(
-                "velo_webp_tmp_{}_{}.png",
+                "velo_img_tmp_{}_{}.png",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -265,7 +328,11 @@ pub fn convert_and_resize_image(
             ));
             img.save_with_format(&tmp_png, ImageFormat::Png)
                 .map_err(|e| e.to_string())?;
-            let res = encode_png_to_webp_with_ffmpeg(ff, &tmp_png, &dst, opts.quality);
+            let res = if opts.format == ImageTargetFormat::Webp {
+                encode_png_to_webp_with_ffmpeg(ff, &tmp_png, &dst, opts.quality)
+            } else {
+                encode_png_to_avif_with_ffmpeg(ff, &tmp_png, &dst, opts.quality)
+            };
             let _ = std::fs::remove_file(&tmp_png);
             res?;
         }
@@ -319,57 +386,76 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_png_to_jpg_and_resize_and_ico_builtin() {
-        let dir = std::env::temp_dir().join("velo_test_media_convert");
+    fn test_convert_png_to_jpg_rotate_grayscale_subfolder_and_ico_builtin() {
+        let dir = std::env::temp_dir().join("velo_test_media_convert_v2");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        // Create a 320x160 semi-transparent PNG
         let src_png = dir.join("sample.png");
         let mut rgba = RgbaImage::new(320, 160);
         for (x, _, px) in rgba.enumerate_pixels_mut() {
             if x < 160 {
-                *px = image::Rgba([0, 0, 0, 0]); // fully transparent -> should flatten to white!
+                *px = image::Rgba([0, 0, 0, 0]);
             } else {
                 *px = image::Rgba([40, 120, 220, 255]);
             }
         }
         rgba.save_with_format(&src_png, ImageFormat::Png).unwrap();
 
-        // 1. Convert PNG -> JPG + 50% resize
+        // 1. Rotate 90° + 50% resize + black alpha bg + subfolder
         let out_jpg = convert_and_resize_image(
             &src_png,
             &dir,
             ImageConvertOptions {
                 format: ImageTargetFormat::Jpg,
                 resize: ImageResizeMode::Percent(50),
+                transform: ImageTransform::Rotate90,
+                grayscale: false,
+                black_bg: true,
                 quality: 92,
+                into_subfolder: true,
+                recycle_originals: false,
             },
             None,
         )
         .unwrap();
-        assert_eq!(out_jpg, dir.join("sample_50pct.jpg"));
+        assert_eq!(out_jpg, dir.join("converted").join("sample_50pct.jpg"));
         let dec = image::open(&out_jpg).unwrap();
-        assert_eq!(dec.dimensions(), (160, 80));
-        // Transparent region flattened to white (R,G,B near 255)
-        let corner = dec.to_rgb8().get_pixel(4, 4).0;
-        assert!(corner[0] > 240 && corner[1] > 240 && corner[2] > 240);
+        // 320x160 rotated 90° -> 160x320 -> 50% -> 80x160
+        assert_eq!(dec.dimensions(), (80, 160));
+        // Transparent top half flattened to black
+        let top = dec.to_rgb8().get_pixel(4, 4).0;
+        assert!(top[0] < 15 && top[1] < 15 && top[2] < 15);
 
-        // 2. Convert 320x160 PNG -> ICO (auto-capped to <= 256px)
+        // 2. Grayscale + TGA
+        let out_tga = convert_and_resize_image(
+            &src_png,
+            &dir,
+            ImageConvertOptions {
+                format: ImageTargetFormat::Tga,
+                grayscale: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(out_tga.exists());
+        let tga_px = image::open(&out_tga).unwrap().to_rgb8().get_pixel(240, 80).0;
+        assert_eq!(tga_px[0], tga_px[1]);
+        assert_eq!(tga_px[1], tga_px[2]);
+
+        // 3. ICO auto-capped to <= 256px
         let out_ico = convert_and_resize_image(
             &src_png,
             &dir,
             ImageConvertOptions {
                 format: ImageTargetFormat::Ico,
-                resize: ImageResizeMode::Original,
-                quality: 90,
+                ..Default::default()
             },
             None,
         )
         .unwrap();
-        assert!(out_ico.exists());
-        let ico_dec = image::open(&out_ico).unwrap();
-        assert_eq!(ico_dec.dimensions(), (256, 128));
+        assert_eq!(image::open(&out_ico).unwrap().dimensions(), (256, 128));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
