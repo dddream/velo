@@ -857,12 +857,18 @@ mod tests {
             let mut buf = vec![0u16; (len + 1) as usize];
             let copied = DragQueryFileW(hdrop, i as u32, buf.as_mut_ptr(), buf.len() as u32);
             let got = PathBuf::from(String::from_utf16_lossy(&buf[..copied as usize]));
+            // Windows Shell resolves 8.3 short paths (e.g. RUNNER~1) to canonical long paths.
+            let got_canon = std::fs::canonicalize(&got).unwrap_or_else(|_| got.clone());
+            let exp_canon = std::fs::canonicalize(exp).unwrap_or_else(|_| exp.clone());
             assert!(
-                got.to_string_lossy()
-                    .eq_ignore_ascii_case(&exp.to_string_lossy()),
-                "expected {:?}, got {:?}",
+                got_canon
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&exp_canon.to_string_lossy()),
+                "expected {:?} (canon {:?}), got {:?} (canon {:?})",
                 exp,
-                got
+                exp_canon,
+                got,
+                got_canon
             );
         }
 
