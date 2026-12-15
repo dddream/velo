@@ -105,25 +105,6 @@ fn autocomplete_path_dirs(raw: &str) -> Vec<String> {
     matches
 }
 
-#[cfg(test)]
-mod completion_tests {
-    use super::*;
-    #[test]
-    fn stale_directory_completion_does_not_change_new_input() {
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        let mut toolbar = ToolbarState {
-            completion: Some(rx),
-            ..Default::default()
-        };
-        tx.send((vec!["old".into()], false)).unwrap();
-        toolbar.path_input = "new".into();
-        toolbar.reset_completion();
-        assert!(!toolbar.poll_completion());
-        assert!(toolbar.ac_matches.is_empty());
-        assert_eq!(toolbar.path_input, "new");
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn show_toolbar(
     ui: &mut egui::Ui,
@@ -498,4 +479,23 @@ fn build_breadcrumbs(dir: &Path) -> Vec<(String, PathBuf)> {
         out.push((dir.to_string_lossy().into_owned(), dir.to_path_buf()));
     }
     out
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    #[test]
+    fn stale_directory_completion_does_not_change_new_input() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let mut toolbar = ToolbarState {
+            completion: Some(rx),
+            ..Default::default()
+        };
+        tx.send((vec!["old".into()], false)).unwrap();
+        toolbar.path_input = "new".into();
+        toolbar.reset_completion();
+        assert!(!toolbar.poll_completion());
+        assert!(toolbar.ac_matches.is_empty());
+        assert_eq!(toolbar.path_input, "new");
+    }
 }
