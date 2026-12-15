@@ -129,9 +129,8 @@ impl Drop for StaThreadGuard {
 pub fn extract_shell_thumbnail(path: &Path, max_dim: u32) -> Option<(usize, usize, Vec<u8>)> {
     let _sta = StaThreadGuard::init();
     // SHCreateItemFromParsingName requires standard Win32 paths (without \\?\ prefix).
-    let path_str = path.to_string_lossy();
-    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
-    let wide = to_wide_null(clean_path);
+    let clean_path = crate::win::strip_win_long_prefix(path);
+    let wide = to_wide_null(&clean_path);
 
     unsafe {
         let mut raw_factory: *mut c_void = null_mut();
@@ -210,14 +209,14 @@ pub fn extract_shell_thumbnail(path: &Path, max_dim: u32) -> Option<(usize, usiz
 
         // Convert BGRA -> RGBA and detect opaque RGBX bitmaps (common for Windows video frames)
         let mut any_nonzero_alpha = false;
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
             if px[3] != 0 {
                 any_nonzero_alpha = true;
             }
         }
         if !any_nonzero_alpha {
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
         }
@@ -269,7 +268,7 @@ mod tests {
             assert!(h > 0 && h <= 256);
             assert_eq!(rgba.len(), w * h * 4);
             // Must not be invisible (alpha fixed if RGBX)
-            assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+            assert!(rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         }
 
         // Unknown extension must return None (SIIGBF_THUMBNAILONLY rejects generic icons)

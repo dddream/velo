@@ -8,6 +8,10 @@ use image::{DynamicImage, GenericImageView, ImageFormat, RgbaImage};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_PNG_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_OUTPUT_EDGE: u32 = 16384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageTargetFormat {
@@ -164,12 +168,12 @@ pub fn compute_resized_dims(src_w: u32, src_h: u32, mode: ImageResizeMode) -> (u
         ImageResizeMode::Original => (sw, sh),
         ImageResizeMode::Percent(pct) => {
             let p = pct.clamp(5, 400);
-            let nw = ((sw as u64 * p as u64 + 50) / 100).max(1) as u32;
-            let nh = ((sh as u64 * p as u64 + 50) / 100).max(1) as u32;
+            let nw = (((sw as u64 * p as u64 + 50) / 100).clamp(1, MAX_OUTPUT_EDGE as u64)) as u32;
+            let nh = (((sh as u64 * p as u64 + 50) / 100).clamp(1, MAX_OUTPUT_EDGE as u64)) as u32;
             (nw, nh)
         }
         ImageResizeMode::MaxEdge(limit) => {
-            let lim = limit.max(16);
+            let lim = limit.clamp(16, MAX_OUTPUT_EDGE);
             if sw <= lim && sh <= lim {
                 return (sw, sh);
             }
@@ -186,32 +190,47 @@ pub fn compute_resized_dims(src_w: u32, src_h: u32, mode: ImageResizeMode) -> (u
             height,
             keep_aspect,
         } => {
-            let tw = width.max(1).min(16384);
-            let th = height.max(1).min(16384);
+            let tw = width.clamp(1, MAX_OUTPUT_EDGE);
+            let th = height.clamp(1, MAX_OUTPUT_EDGE);
             if !keep_aspect {
                 return (tw, th);
             }
             let scale_w = tw as f64 / sw as f64;
             let scale_h = th as f64 / sh as f64;
             let scale = scale_w.min(scale_h);
-            let nw = ((sw as f64 * scale).round() as u32).max(1);
-            let nh = ((sh as f64 * scale).round() as u32).max(1);
+            let nw = ((sw as f64 * scale).round() as u32).clamp(1, MAX_OUTPUT_EDGE);
+            let nh = ((sh as f64 * scale).round() as u32).clamp(1, MAX_OUTPUT_EDGE);
             (nw, nh)
         }
     }
 }
 
 fn flatten_to_rgb(img: &DynamicImage, bg_val: u32) -> image::RgbImage {
+    // Fast-path already-opaque formats without allocating an RGBA8 intermediate
+    match img {
+        DynamicImage::ImageRgb8(rgb) => return rgb.clone(),
+        DynamicImage::ImageLuma8(_) | DynamicImage::ImageRgb16(_) | DynamicImage::ImageLuma16(_) => {
+            return img.to_rgb8();
+        }
+        _ => {}
+    }
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut rgb = image::RgbImage::new(w, h);
     for (x, y, px) in rgba.enumerate_pixels() {
         let a = px[3] as u32;
-        let inv = 255 - a;
-        let r = ((px[0] as u32 * a + bg_val * inv + 127) / 255) as u8;
-        let g = ((px[1] as u32 * a + bg_val * inv + 127) / 255) as u8;
-        let b = ((px[2] as u32 * a + bg_val * inv + 127) / 255) as u8;
-        rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+        if a == 255 {
+            rgb.put_pixel(x, y, image::Rgb([px[0], px[1], px[2]]));
+        } else if a == 0 {
+            let b = bg_val as u8;
+            rgb.put_pixel(x, y, image::Rgb([b, b, b]));
+        } else {
+            let inv = 255 - a;
+            let r = ((px[0] as u32 * a + bg_val * inv + 127) / 255) as u8;
+            let g = ((px[1] as u32 * a + bg_val * inv + 127) / 255) as u8;
+            let b = ((px[2] as u32 * a + bg_val * inv + 127) / 255) as u8;
+            rgb.put_pixel(x, y, image::Rgb([r, g, b]));
+        }
     }
     rgb
 }
@@ -285,57 +304,59 @@ pub fn convert_and_resize_image(
 
     let bg_val = if opts.black_bg { 0u32 } else { 255u32 };
 
-    match opts.format {
+    let encode_res: Result<(), String> = match opts.format {
         ImageTargetFormat::Jpg => {
             let rgb = flatten_to_rgb(&img, bg_val);
             let file = File::create(&dst).map_err(|e| e.to_string())?;
             let mut writer = BufWriter::new(file);
             let mut enc = JpegEncoder::new_with_quality(&mut writer, opts.quality.clamp(40, 100));
-            enc.encode_image(&rgb).map_err(|e| e.to_string())?;
+            enc.encode_image(&rgb).map_err(|e| e.to_string())
         }
-        ImageTargetFormat::Png => {
-            img.save_with_format(&dst, ImageFormat::Png)
-                .map_err(|e| e.to_string())?;
-        }
+        ImageTargetFormat::Png => img
+            .save_with_format(&dst, ImageFormat::Png)
+            .map_err(|e| e.to_string()),
         ImageTargetFormat::Bmp => {
             let rgb = flatten_to_rgb(&img, bg_val);
             rgb.save_with_format(&dst, ImageFormat::Bmp)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())
         }
-        ImageTargetFormat::Ico => {
-            img.to_rgba8()
-                .save_with_format(&dst, ImageFormat::Ico)
-                .map_err(|e| e.to_string())?;
-        }
-        ImageTargetFormat::Tiff => {
-            img.save_with_format(&dst, ImageFormat::Tiff)
-                .map_err(|e| e.to_string())?;
-        }
-        ImageTargetFormat::Tga => {
-            img.to_rgba8()
-                .save_with_format(&dst, ImageFormat::Tga)
-                .map_err(|e| e.to_string())?;
-        }
+        ImageTargetFormat::Ico => img
+            .to_rgba8()
+            .save_with_format(&dst, ImageFormat::Ico)
+            .map_err(|e| e.to_string()),
+        ImageTargetFormat::Tiff => img
+            .save_with_format(&dst, ImageFormat::Tiff)
+            .map_err(|e| e.to_string()),
+        ImageTargetFormat::Tga => img
+            .to_rgba8()
+            .save_with_format(&dst, ImageFormat::Tga)
+            .map_err(|e| e.to_string()),
         ImageTargetFormat::Webp | ImageTargetFormat::Avif => {
             let ff = ffmpeg.ok_or_else(|| "找不到 ffmpeg.exe".to_string())?;
+            let seq = TMP_PNG_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_png = std::env::temp_dir().join(format!(
                 "velo_img_tmp_{}_{}.png",
                 std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
+                seq
             ));
-            img.save_with_format(&tmp_png, ImageFormat::Png)
-                .map_err(|e| e.to_string())?;
-            let res = if opts.format == ImageTargetFormat::Webp {
-                encode_png_to_webp_with_ffmpeg(ff, &tmp_png, &dst, opts.quality)
-            } else {
-                encode_png_to_avif_with_ffmpeg(ff, &tmp_png, &dst, opts.quality)
+            let res = match img.save_with_format(&tmp_png, ImageFormat::Png) {
+                Ok(()) => {
+                    if opts.format == ImageTargetFormat::Webp {
+                        encode_png_to_webp_with_ffmpeg(ff, &tmp_png, &dst, opts.quality)
+                    } else {
+                        encode_png_to_avif_with_ffmpeg(ff, &tmp_png, &dst, opts.quality)
+                    }
+                }
+                Err(e) => Err(e.to_string()),
             };
             let _ = std::fs::remove_file(&tmp_png);
-            res?;
+            res
         }
+    };
+
+    if let Err(err) = encode_res {
+        let _ = std::fs::remove_file(&dst);
+        return Err(err);
     }
 
     Ok(dst)

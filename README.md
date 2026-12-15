@@ -19,9 +19,9 @@
 
 Windows File Explorer is notoriously sluggish on large directories, prone to third-party Shell extension freezes, and lacks modern keyboard-driven power workflows. **Velo** solves this from first principles:
 
-- **Single Portable Executable (~7.4 MB)** — Zero installers, zero third-party DLLs, zero registry bloat. Settings persist to a portable `velo.toml` right next to `velo.exe`.
-- **Native Win32 I/O Speed** — Batched async directory scanning via `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), overlapped `ReadDirectoryChangesW` live file watching, off-thread sorting/filtering, Yazi-style LRU `DirCache` with 120 ms lookahead preloading, and O(1) NTFS `$Recycle.Bin` + multi-threaded Fast Delete.
-- **Zero Explorer Shell Extension Freezes** — Custom GPU-rendered vector icons and strictly isolated background thumbnail workers keep the UI responsive at all times.
+- **Single Portable Executable (~7.5 MB)** — Zero installers, zero third-party DLLs, zero mandatory registry changes. Settings persist atomically to a portable `velo.toml` right next to `velo.exe`.
+- **Native Win32 I/O Speed** — Batched async directory scanning via `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), 2-stage instant drive enumeration (offline NAS/VPN never blocks local drives), overlapped `ReadDirectoryChangesW` live file watching, off-thread sorting/filtering, Yazi-style LRU `DirCache` with 120 ms lookahead preloading, and O(1) NTFS `$Recycle.Bin` + multi-threaded Fast Delete.
+- **Zero Explorer Shell Extension Freezes** — Custom GPU-rendered vector icons, strictly isolated background thumbnail workers, and a fixed-height top progress strip (zero layout shift) keep the UI responsive at all times.
 
 ### Key Features
 
@@ -37,14 +37,20 @@ Windows File Explorer is notoriously sluggish on large directories, prone to thi
 - **Quick Drive Switcher (`Alt+D` / `Alt+F1`)**: Press a drive letter (`C`, `D`, `Z`) to jump immediately (`Shift+Letter` opens in a new tab).
 
 #### Power Tools & Productivity
+- **Bidirectional Drag & Drop (Outlook, Explorer & More)**: Drag files/emails/attachments **into** Velo from Classic Outlook (`CFSTR_FILEDESCRIPTORW` / `FILECONTENTS` / `IStream` / `IStorage`), Windows Explorer, and browsers — and drag files **out of** Velo directly into Outlook, Windows Explorer (`SHDoDragDrop` + `IShellItemArray`), and other apps.
+- **Right-Drag Action Menu & Rubber-Band Marquee Multi-Select**: Drag with the **right mouse button** onto any folder or pane for an Explorer-style menu (`Copy Here`, `Move Here`, `Extract Here`, `Extract to Folder`); click-drag on empty space (with edge auto-scroll) to marquee-select multiple items in Details, List, and Thumbnail views.
+- **7-Zip Auto-Detection + Built-In Pure-Rust ZIP**: Built-in UTF-8 ZIP compressor/extractor (with strict ZIP-Slip, ADS, reserved-name, and decompression-bomb guards), plus automatic detection of system/portable `7z.exe` for `.7z`, `.rar`, `.tar`, `.gz`, `.xz`, `.iso`, `.cab`, and `.zst` archives.
+- **Built-In Image Converter/Resizer & FFmpeg Video Converter**:
+  - **Images (Zero External Tools Required)**: Convert & batch-resize to `JPG`, `PNG`, `BMP`, `ICO`, `TIFF` (plus `WebP`/`AVIF` when `ffmpeg.exe` is present) from `HEIC`/`WebP`/`RAW`/standard photos — with aspect-ratio resize presets, 90°/180°/270° rotation, H/V flip, grayscale, transparent alpha-fill background, `converted\` subfolder output, and optional recycle-originals.
+  - **Video (Auto-Detected `ffmpeg.exe`)**: Convert to `MP4 (H.264)`, `MP4 (H.265/HEVC)`, `MKV`, `WebM (VP9)`, `MOV`, `GIF`, or extract `MP3` / `M4A` / `WAV` audio — with quality tiers, max resolution, FPS cap, mute, lossless fast remux (`-c copy`), and time trimming.
+- **Global Summon Hotkey & Default File Manager Mode**: Configure a system-wide hotkey (`Alt+E`, `Ctrl+Alt+E`, `Win+Shift+E`, etc.) to summon Velo from any app with single-instance IPC, plus an optional per-user (no Admin required) 1-click toggle in Settings (`Ctrl+,`) to set Velo as Windows' default folder handler — with 1-click restore to Explorer anytime.
 - **Dual-Pane (`F3`) & Live Folder Diff (`Ctrl+D`)**: Side-by-side folder comparison (Only Here / Newer / Older / Size Diff) with 1-click L→R and R→L sync.
-- **Whale Space Analyzer (`Ctrl+Shift+W`)**: Parallel folder size calculation sorted largest-first with proportional heat bars.
+- **Whale Space Analyzer (`Ctrl+Shift+W`)**: Persistent parallel folder size calculation sorted largest-first with proportional heat bars (stays active across folder navigation until toggled off).
 - **3-Stage Duplicate File Finder (`Ctrl+Shift+F`)**: Size grouping → parallel 4 KB head+tail hash → full SHA-256, with auto-selection of redundant copies and safe Recycle Bin cleanup.
 - **File Shelf (`Alt+S`)**: Cross-folder staging tray ("shopping cart") to collect files across multiple folders and copy, move, or recycle them in one batch.
-- **File Inspector (`Alt+I`)**: Collapsible right panel with metadata, Color Tags, text preview, and on-demand pure-Rust SHA-256 checksum.
-- **Batch Rename**: Regex / find-replace / numbering with live collision preview and safe 2-phase cycle-swap execution.
-- **Built-In Pure-Rust ZIP (`Compress to ZIP` / `Extract Here`)**: UTF-8 filenames, SIMD Deflate, and strict ZIP-Slip traversal protection.
-- **Windows Essentials**: Drag & Drop (folders, dual-pane, sidebar, shelf, and external OS drop), `Alt+Enter` native Properties, Run as Administrator, PowerShell (`Ctrl+\``) & CMD (`Ctrl+Shift+\``) launchers, Undo/Redo stack (`Ctrl+Z` / `Ctrl+Y`), and `.git/HEAD` branch badge.
+- **File Inspector (`Alt+I`)**: Collapsible right panel with metadata, Color Tags, async text preview, and on-demand pure-Rust SHA-256 checksum.
+- **Batch Rename**: Regex / find-replace / numbering with cached live collision preview and lossless 2-phase cycle-swap execution.
+- **Windows Essentials**: `Open With…` picker, USB **Safely Eject** & Drive Properties in sidebar, `Alt+Enter` native Properties, Run as Administrator, PowerShell (`Ctrl+\``) & CMD (`Ctrl+Shift+\``) launchers, Undo/Redo stack (`Ctrl+Z` / `Ctrl+Y`), and `.git/HEAD` branch badge.
 
 #### Appearance & Localization
 - **6 Curated Themes**: Velo Dark, Catppuccin Mocha, Tokyo Night, Nord, One Dark, and Clean Light (synced with native Windows dark/light title bar).
@@ -123,24 +129,30 @@ src/
 │   ├── thumbnails.rs# Dual-pool LRU thumbnail cache (fast image/3D + isolated media)
 │   ├── model3d.rs   # Pure-Rust STL/OBJ/PLY/GLB parser & Z-buffer studio renderer
 │   ├── exif.rs      # Pure-Rust JPEG EXIF orientation reader
-│   ├── archive.rs   # Pure-Rust UTF-8 ZIP compressor & ZIP-Slip-safe extractor
+│   ├── archive.rs   # Pure-Rust UTF-8 ZIP compressor & hardened extractor
+│   ├── media_convert.rs # Built-in image converter/resizer (Rust + WIC + optional FFmpeg)
 │   ├── dedup.rs     # 3-stage parallel duplicate file finder (Size -> 4KB -> SHA-256)
 │   ├── diff.rs      # Dual-pane folder diff & sync classifier
 │   ├── dir_cache.rs # Yazi-inspired LRU directory cache & lookahead preload
 │   ├── dir_size.rs  # Parallel recursive folder size cache (Whale Mode)
 │   ├── batch_rename.rs # Regex/numbering batch rename with 2-phase safe swap
 │   ├── search.rs    # Multi-threaded fuzzy recursive search
-│   ├── undo.rs      # Undo/Redo history stack
+│   ├── undo.rs      # Undo/Redo history stack & lossless 2-phase rename
 │   ├── hash.rs      # Pure-Rust FIPS 180-4 SHA-256
 │   ├── git_info.rs  # Zero-overhead .git/HEAD branch reader
 │   └── view_worker.rs # Off-thread sorting & filtering worker
 ├── win/             # Thin Win32 FFI layer (zero third-party DLLs)
 │   ├── wic.rs       # Direct COM Windows Imaging Component (HEIC, WebP, AVIF, GIF, RAW)
 │   ├── shell_thumb.rs # Isolated STA IShellItemImageFactory video/3D/PDF extractor
+│   ├── ole_drop.rs  # Native COM IDropTarget (Outlook attachments, Explorer, async virtual files)
+│   ├── ole_drag.rs  # Native SHDoDragDrop + IShellItemArray drag-out to Explorer & Outlook
+│   ├── hotkey_ipc.rs# Global summon hotkey & single-instance WM_COPYDATA IPC
+│   ├── default_fm.rs# Per-user Windows default file manager registration & 1-click restore
+│   ├── external_tools.rs # Auto-detection & safe CLI integration for 7-Zip and FFmpeg
 │   ├── recycle.rs   # Direct O(1) NTFS $Recycle.Bin ($R/$I v2) implementation
-│   ├── shell.rs     # ShellExecuteW, Properties, Run as Admin, PowerShell/CMD launchers
+│   ├── shell.rs     # ShellExecuteW, Open With, USB Eject, Properties, Run as Admin, Terminals
 │   ├── clipboard.rs # Win32 CF_HDROP & Preferred DropEffect clipboard interop
-│   ├── drives.rs    # Native Win32 drive & free-space enumeration
+│   ├── drives.rs    # 2-stage instant Win32 drive & isolated async free-space enumeration
 │   └── fonts.rs     # Automatic Windows CJK/UI font fallback loader
 └── ui/              # Custom GPU-rendered egui interface & overlays
 ```
@@ -159,9 +171,9 @@ MIT License — see [LICENSE](LICENSE).
 
 Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三方右鍵外掛拖慢，也缺少高效率的鍵盤與雙窗格工作流。**Velo** 用 Rust + `egui` 從底層重新打造：
 
-- **真正單檔免安裝（約 7.4 MB）**：單一 `velo.exe` 直接執行，零外部 DLL、不寫入系統登錄檔；設定以可攜式 `velo.toml` 儲存在執行檔同層。
-- **Win32 原生極速引擎**：直接呼叫 `FindFirstFileExW`（`FIND_FIRST_EX_LARGE_FETCH`）批次非同步掃描、`ReadDirectoryChangesW` 即時監控、Yazi 風格 LRU 目錄快取與 120 ms 預載、O(1) NTFS 資源回收筒與多執行緒極速永久刪除。
-- **零 Shell 擴充卡頓**：全向量 GPU 自繪圖示，影片與系統縮圖隔離於獨立背景執行緒，介面隨時保持流暢。
+- **真正單檔免安裝（約 7.5 MB）**：單一 `velo.exe` 直接執行，零外部 DLL、免強制寫入系統登錄檔；設定以原子寫入保存於同層的 `velo.toml`。
+- **Win32 原生極速引擎**：直接呼叫 `FindFirstFileExW`（`FIND_FIRST_EX_LARGE_FETCH`）批次非同步掃描、兩階段秒出磁碟機列舉（斷線 NAS/VPN 絕不拖慢本機硬碟）、`ReadDirectoryChangesW` 即時監控、Yazi 風格 LRU 目錄快取與 120 ms 預載、O(1) NTFS 資源回收筒與多執行緒極速永久刪除。
+- **零 Shell 擴充卡頓、零版面抖動**：全向量 GPU 自繪圖示、獨立背景縮圖執行緒池，搭配固定保留高度的頂部纖細進度條，隨時保持極致流暢。
 
 ### 核心特色
 
@@ -180,14 +192,20 @@ Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三
 - **秒切磁碟機（`Alt+D` / `Alt+F1`）**：開啟後直接按磁碟機代號（`C`、`D`、`Z`）單鍵跳轉（`Shift+字母` 開在新分頁）。
 
 #### 效率與旗艦工具
+- **雙向原生拖放（Outlook、檔案總管與各程式）**：支援從經典 Outlook 郵件附件（`CFSTR_FILEDESCRIPTORW` / `FILECONTENTS` / `IStream` / `IStorage`）、Windows 檔案總管直接拖入 Velo，也支援從 Velo 直接拖出至 Outlook 或 Windows 檔案總管（原生 `SHDoDragDrop` + `IShellItemArray`）。
+- **右鍵拖放選單與空白處拉框多選**：按住**滑鼠右鍵拖曳**檔案至任意資料夾或窗格，放開即彈出「複製至此 / 移動至此 / 解壓縮至此 / 解壓縮至同名資料夾」；於詳細資料、清單與縮圖模式空白處按住左鍵即可**拉框選取多檔**並支援邊緣自動捲動。
+- **7-Zip 自動偵測＋內建純 Rust ZIP**：內建純 Rust UTF-8 ZIP 壓縮／解壓（防範 ZIP-Slip、NTFS ADS、保留裝置名與壓縮炸彈），並自動偵測本機或同資料夾的 `7z.exe`，免打包即可支援 `.7z`、`.rar`、`.tar`、`.gz`、`.xz`、`.iso`、`.cab`、`.zst`。
+- **內建圖片轉檔縮放與 FFmpeg 影片轉檔**：
+  - **圖片（免裝外部程式）**：純 Rust + Windows WIC 引擎，支援從 `HEIC`/`WebP`/`RAW` 與常見圖片批次轉為 `JPG`、`PNG`、`BMP`、`ICO`、`TIFF`（偵測到 `ffmpeg.exe` 時再解鎖 `WebP`/`AVIF`），提供比例縮放、90°/180°/270° 旋轉、水平／垂直翻轉、黑白灰階、透明底色填滿、`converted\` 子資料夾輸出與轉檔後回收原檔。
+  - **影片（自動偵測 `ffmpeg.exe`）**：一鍵轉為 `MP4 (H.264)`、`MP4 (H.265/HEVC)`、`MKV`、`WebM (VP9)`、`MOV`、`GIF`，或抽取 `MP3` / `M4A` / `WAV` 音軌，支援畫質預設、解析度與 FPS 上限、靜音、`-c copy` 免重編極速轉封裝與時間片段裁切。
+- **全域喚出快捷鍵與預設檔案管理員模式**：可於設定（`Ctrl+,`）指定全域快捷鍵（如 `Alt+E`、`Ctrl+Alt+E`）從任意視窗秒喚 Velo 至前景（支援單一實例 IPC），並提供免管理員權限、僅影響目前使用者的「設為 Windows 預設檔案管理員」一鍵開關與隨時還原總管按鈕。
 - **雙窗格（`F3`）與左右資料夾比對（`Ctrl+D`）**：即時標記獨有／較新／較舊／大小不同，一鍵左右同步。
-- **Whale 空間分析模式（`Ctrl+Shift+W`）**：平行計算資料夾容量，依大小排序並顯示佔比熱力條。
+- **Whale 空間分析模式（`Ctrl+Shift+W`）**：平行計算資料夾容量，依大小排序並顯示佔比熱力條，切換下層資料夾時持續維持啟用直到再次關閉。
 - **三階段重複檔案掃描器（`Ctrl+Shift+F`）**：檔案大小 → 頭尾 4KB 雜湊 → 完整 SHA-256，自動勾選重複副本（保留最舊原檔）並一鍵送進資源回收筒。
 - **檔案暫存架 File Shelf（`Alt+S`）**：像跨資料夾購物車，沿路收集各地檔案後一次複製、移動或回收。
-- **屬性檢視器（`Alt+I`）**：右側面板顯示詳細中繼資料、彩色標籤、文字快覽與按需 SHA-256 雜湊計算。
-- **批次重新命名**：支援正規表達式、尋找取代與流水號，含衝突偵測與兩階段安全交換。
-- **內建純 Rust ZIP 壓縮／解壓**：右鍵一鍵壓縮或解壓，完整支援 UTF-8 中文檔名並防範 ZIP-Slip 路徑穿越。
-- **完整 Windows 操作**：滑鼠拖曳（資料夾／雙窗格／側邊欄／暫存架／跨程式拖入）、`Alt+Enter` 原生內容視窗、以系統管理員身分執行、目前資料夾秒開 PowerShell（`Ctrl+\``）與 CMD（`Ctrl+Shift+\``）、復原／重做（`Ctrl+Z`/`Y`）與 Git 分支顯示。
+- **屬性檢視器（`Alt+I`）**：右側面板顯示詳細中繼資料、彩色標籤、背景非同步文字快覽與按需 SHA-256 雜湊計算。
+- **批次重新命名**：支援正規表達式、尋找取代與流水號，含快取即時預覽、衝突偵測與兩階段無損安全交換。
+- **完整 Windows 操作**：右鍵「開啟檔案方式…」、側邊欄 USB **安全退出裝置（Eject）**與磁碟內容、`Alt+Enter` 原生內容視窗、以系統管理員身分執行、目前資料夾秒開 PowerShell（`Ctrl+\``）與 CMD（`Ctrl+Shift+\``）、復原／重做（`Ctrl+Z`/`Y`）與 Git 分支顯示。
 
 #### 外觀、多語系與內建快捷鍵圖解
 - **6 套精選主題**：Velo Dark、Catppuccin Mocha、Tokyo Night、Nord、One Dark、Clean Light（同步 Windows 原生深／淺色標題列）。

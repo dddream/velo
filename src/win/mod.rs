@@ -32,16 +32,41 @@ pub fn to_wide_null<S: AsRef<OsStr>>(s: S) -> Vec<u16> {
 }
 
 pub fn to_long_win_path(path: &Path) -> Vec<u16> {
-    let s = path.as_os_str().to_string_lossy();
-    if s.starts_with(r"\\?\") || s.len() < 240 {
-        return to_wide_null(path.as_os_str());
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let already_prefixed = wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
+        || wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16]);
+    if already_prefixed || wide.len() < 240 || !path.is_absolute() {
+        wide.push(0);
+        return wide;
     }
-    if let Some(unc) = s.strip_prefix(r"\\") {
-        let prefixed = format!(r"\\?\UNC\{}", unc);
-        return to_wide_null(&prefixed);
+    // Win32 disables `/` -> `\` normalization once `\\?\` is prepended
+    for ch in &mut wide {
+        if *ch == b'/' as u16 {
+            *ch = b'\\' as u16;
+        }
     }
-    let prefixed = format!(r"\\?\{}", s);
-    to_wide_null(&prefixed)
+    let mut out = Vec::with_capacity(wide.len() + 9);
+    if wide.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+        out.extend(r"\\?\UNC\".encode_utf16());
+        out.extend_from_slice(&wide[2..]);
+    } else {
+        out.extend(r"\\?\".encode_utf16());
+        out.extend_from_slice(&wide);
+    }
+    out.push(0);
+    out
+}
+
+/// Strips `\\?\UNC\` (restoring `\\`) or `\\?\` from a Windows path string for legacy Shell APIs.
+pub fn strip_win_long_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", unc)
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    }
 }
 
 pub fn from_wide_null(slice: &[u16]) -> String {
@@ -86,4 +111,19 @@ pub fn filetime_to_local_string(ft: FILETIME) -> (u64, String) {
         }
     }
     (raw, String::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_win_long_prefix_drive_and_unc() {
+        assert_eq!(strip_win_long_prefix(Path::new(r"\\?\C:\Temp\a.txt")), r"C:\Temp\a.txt");
+        assert_eq!(
+            strip_win_long_prefix(Path::new(r"\\?\UNC\server\share\doc.pdf")),
+            r"\\server\share\doc.pdf"
+        );
+        assert_eq!(strip_win_long_prefix(Path::new(r"D:\Work")), r"D:\Work");
+    }
 }

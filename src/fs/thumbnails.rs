@@ -36,6 +36,7 @@ struct ThumbRequest {
 enum ThumbResult {
     Ready {
         key: ThumbKey,
+        generation: u64,
         width: usize,
         height: usize,
         rgba: Vec<u8>,
@@ -142,12 +143,18 @@ fn is_wic_primary_ext(ext_lower: &str) -> bool {
 
 fn decode_with_image_crate_max(path: &Path, max_dim: u32) -> Option<(usize, usize, Vec<u8>)> {
     let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    let mut img = reader.decode().ok()?;
+    let img = reader.decode().ok()?;
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
         return None;
     }
-    // Auto-orient smartphone/camera portrait JPEGs using EXIF Orientation tag
+    // Downscale into the square `max_dim x max_dim` bounding box BEFORE applying EXIF
+    // rotation/flip so 48 MP portrait JPEGs rotate a tiny thumbnail instead of a 192 MB buffer.
+    let mut resized = if w > max_dim || h > max_dim {
+        img.resize(max_dim, max_dim, FilterType::Triangle)
+    } else {
+        img
+    };
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -156,15 +163,9 @@ fn decode_with_image_crate_max(path: &Path, max_dim: u32) -> Option<(usize, usiz
     if matches!(ext.as_str(), "jpg" | "jpeg") {
         let orient = read_jpeg_orientation(path);
         if orient != 1 {
-            img = apply_exif_orientation(img, orient);
+            resized = apply_exif_orientation(resized, orient);
         }
     }
-    let (cw, ch) = (img.width(), img.height());
-    let resized = if cw > max_dim || ch > max_dim {
-        img.resize(max_dim, max_dim, FilterType::Triangle)
-    } else {
-        img
-    };
     let rgba = resized.to_rgba8();
     let (rw, rh) = (rgba.width() as usize, rgba.height() as usize);
     Some((rw, rh, rgba.into_raw()))
@@ -178,10 +179,18 @@ pub fn decode_highres_preview(path: &Path, max_dim: u32) -> Option<(usize, usize
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
+    if is_video_thumb_ext(&ext) || is_shell_3d_or_doc_ext(&ext) {
+        return extract_shell_thumbnail(path, max_dim.min(512));
+    }
+
+    // Guard against decoding multi-hundred-MB raw/uncompressed image blobs into RAM
+    let file_size = std::fs::metadata(path).ok()?.len();
+    if file_size == 0 || file_size > MAX_IMAGE_BYTES {
+        return None;
+    }
+
     if is_wic_primary_ext(&ext) {
         decode_thumbnail_wic(path, max_dim).or_else(|| decode_with_image_crate_max(path, max_dim))
-    } else if is_video_thumb_ext(&ext) || is_shell_3d_or_doc_ext(&ext) {
-        extract_shell_thumbnail(path, max_dim.min(512))
     } else {
         decode_with_image_crate_max(path, max_dim).or_else(|| decode_thumbnail_wic(path, max_dim))
     }
@@ -241,6 +250,7 @@ impl ThumbnailCache {
                         let out = match decode_thumbnail_rgba(&req.key.path) {
                             Some((width, height, rgba)) => ThumbResult::Ready {
                                 key: req.key,
+                                generation: req.generation,
                                 width,
                                 height,
                                 rgba,
@@ -271,6 +281,7 @@ impl ThumbnailCache {
                         let out = match extract_shell_thumbnail(&req.key.path, THUMB_MAX_DIM) {
                             Some((width, height, rgba)) => ThumbResult::Ready {
                                 key: req.key,
+                                generation: req.generation,
                                 width,
                                 height,
                                 rgba,
@@ -306,6 +317,7 @@ impl ThumbnailCache {
 
     /// Uploads a bounded number of decoded thumbnails into GPU textures each frame.
     pub fn poll_ready(&mut self, ctx: &egui::Context) {
+        let cur_gen = self.generation.load(Ordering::Relaxed);
         let mut uploads = 0usize;
         while uploads < MAX_UPLOADS_PER_FRAME {
             let Ok(msg) = self.res_rx.try_recv() else {
@@ -314,12 +326,23 @@ impl ThumbnailCache {
             match msg {
                 ThumbResult::Ready {
                     key,
+                    generation,
                     width,
                     height,
                     rgba,
                 } => {
+                    if generation != cur_gen {
+                        continue;
+                    }
                     self.pending.remove(&key);
                     self.failed.remove(&key);
+                    if width == 0
+                        || height == 0
+                        || rgba.len() != width.saturating_mul(height).saturating_mul(4)
+                    {
+                        self.failed.insert(key);
+                        continue;
+                    }
                     self.use_clock = self.use_clock.wrapping_add(1);
                     let tex_name = format!(
                         "velo_thumb_{}_{}",
@@ -339,7 +362,7 @@ impl ThumbnailCache {
                     uploads += 1;
                 }
                 ThumbResult::Failed { key, generation } => {
-                    if generation == self.generation.load(Ordering::Relaxed) {
+                    if generation == cur_gen {
                         self.pending.remove(&key);
                         if self.failed.len() >= MAX_FAILED_KEYS {
                             self.failed.clear();

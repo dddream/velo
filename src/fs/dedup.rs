@@ -1,10 +1,9 @@
-use crate::fs::hash::{sha256_file, Sha256};
+use crate::fs::hash::{open_for_read_long, sha256_file_cancellable, Sha256};
 use crate::fs::scanner::scan_directory_all;
 use crossbeam_channel::{unbounded, Receiver};
 use eframe::egui;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,16 +35,14 @@ pub enum DedupEvent {
 }
 
 fn partial_hash_4k(path: &Path, size: u64) -> Option<String> {
-    let mut f = File::open(path).ok()?;
+    let mut f = open_for_read_long(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 4096];
     let n1 = f.read(&mut buf).ok()?;
     hasher.update(&buf[..n1]);
-    if size > 8192 {
-        if f.seek(SeekFrom::End(-4096)).is_ok() {
-            if let Ok(n2) = f.read(&mut buf) {
-                hasher.update(&buf[..n2]);
-            }
+    if size > 8192 && f.seek(SeekFrom::End(-4096)).is_ok() {
+        if let Ok(n2) = f.read(&mut buf) {
+            hasher.update(&buf[..n2]);
         }
     }
     Some(hasher.finalize_hex())
@@ -82,7 +79,7 @@ pub fn find_duplicates_sync(
                     .entry(e.size)
                     .or_default()
                     .push((e.path, e.modified_ft));
-                if scanned % 500 == 0 {
+                if scanned.is_multiple_of(500) {
                     on_progress(scanned, 1);
                 }
             }
@@ -137,7 +134,7 @@ pub fn find_duplicates_sync(
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            let h = sha256_file(&path).ok()?;
+            let h = sha256_file_cancellable(&path, Some(cancel)).ok()?;
             Some((sz, h, path, mtime))
         })
         .collect();
@@ -165,7 +162,7 @@ pub fn find_duplicates_sync(
         })
         .collect();
 
-    groups.sort_by(|a, b| b.reclaimable_bytes().cmp(&a.reclaimable_bytes()));
+    groups.sort_by_key(|a| std::cmp::Reverse(a.reclaimable_bytes()));
     (scanned, groups)
 }
 

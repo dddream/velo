@@ -13,6 +13,7 @@ pub struct CommandPaletteState {
     pub query: String,
     pub selected_idx: usize,
     pub request_focus: bool,
+    matcher: Matcher,
 }
 
 impl Default for CommandPaletteState {
@@ -22,6 +23,7 @@ impl Default for CommandPaletteState {
             query: String::new(),
             selected_idx: 0,
             request_focus: false,
+            matcher: Matcher::new(Config::DEFAULT.match_paths()),
         }
     }
 }
@@ -324,7 +326,6 @@ pub fn show_command_palette(
         });
     }
 
-    let mut matcher = Matcher::new(Config::DEFAULT.match_paths());
     let mut filtered: Vec<(usize, u32)> = entries
         .iter()
         .enumerate()
@@ -333,25 +334,30 @@ pub fn show_command_palette(
                 Some((idx, 0))
             } else {
                 let haystack = format!("{} {} {}", e.category, e.title, e.subtitle);
-                fuzzy_match_score(&mut matcher, state.query.trim(), &haystack).map(|s| (idx, s))
+                fuzzy_match_score(&mut state.matcher, state.query.trim(), &haystack)
+                    .map(|s| (idx, s))
             }
         })
         .collect();
 
     if !state.query.trim().is_empty() {
-        filtered.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        filtered.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
     }
+    // Truncate BEFORE keyboard navigation so ArrowUp/ArrowDown never jump into hidden items >= 45
+    filtered.truncate(45);
 
     if state.selected_idx >= filtered.len() {
         state.selected_idx = 0;
     }
 
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         state.open = false;
         return;
     }
+    let mut nav_changed = false;
     if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !filtered.is_empty() {
         state.selected_idx = (state.selected_idx + 1) % filtered.len();
+        nav_changed = true;
     }
     if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !filtered.is_empty() {
         state.selected_idx = if state.selected_idx == 0 {
@@ -359,6 +365,7 @@ pub fn show_command_palette(
         } else {
             state.selected_idx - 1
         };
+        nav_changed = true;
     }
 
     let mut triggered_action: Option<AppAction> = None;
@@ -421,7 +428,7 @@ pub fn show_command_palette(
                         });
                     }
 
-                    for (pos, &(entry_idx, _)) in filtered.iter().take(45).enumerate() {
+                    for (pos, &(entry_idx, _)) in filtered.iter().enumerate() {
                         let e = &entries[entry_idx];
                         let is_sel = pos == state.selected_idx;
 
@@ -429,6 +436,9 @@ pub fn show_command_palette(
                             egui::vec2(ui.available_width(), 36.0),
                             egui::Sense::click(),
                         );
+                        if is_sel && nav_changed {
+                            resp.scroll_to_me(None);
+                        }
 
                         if is_sel {
                             ui.painter()

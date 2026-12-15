@@ -10,50 +10,86 @@ use eframe::egui::{self, Color32, CornerRadius, Rect, RichText, Sense, Stroke, V
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+type FileCacheKey = (PathBuf, u64, u64);
 
 pub struct InspectorState {
-    hash_cache: HashMap<PathBuf, Result<String, String>>,
-    hashing_path: Option<PathBuf>,
-    hash_tx: Sender<(PathBuf, Result<String, String>)>,
-    hash_rx: Receiver<(PathBuf, Result<String, String>)>,
+    hash_cache: HashMap<FileCacheKey, Result<String, String>>,
+    hashing_key: Option<FileCacheKey>,
+    hash_tx: Sender<(FileCacheKey, Result<String, String>)>,
+    hash_rx: Receiver<(FileCacheKey, Result<String, String>)>,
 
-    peek_path: Option<PathBuf>,
+    peek_key: Option<FileCacheKey>,
     peek_text: Option<String>,
+    peek_tx: Sender<(FileCacheKey, Option<String>)>,
+    peek_rx: Receiver<(FileCacheKey, Option<String>)>,
 }
 
 impl Default for InspectorState {
     fn default() -> Self {
         let (hash_tx, hash_rx) = unbounded();
+        let (peek_tx, peek_rx) = unbounded();
         Self {
             hash_cache: HashMap::new(),
-            hashing_path: None,
+            hashing_key: None,
             hash_tx,
             hash_rx,
-            peek_path: None,
+            peek_key: None,
             peek_text: None,
+            peek_tx,
+            peek_rx,
         }
+    }
+}
+
+fn decode_utf8_prefix(buf: &[u8]) -> Option<String> {
+    if buf.contains(&0) {
+        return None;
+    }
+    let valid_slice = match std::str::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => {
+            // Trim trailing incomplete multi-byte UTF-8 sequence (e.g. CJK char cut at 3072 bytes)
+            let valid_len = e.valid_up_to();
+            if valid_len == 0 || e.error_len().is_some() {
+                return None;
+            }
+            std::str::from_utf8(&buf[..valid_len]).ok()?
+        }
+    };
+    let snippet: String = valid_slice.lines().take(28).collect::<Vec<_>>().join("\n");
+    if snippet.is_empty() {
+        None
+    } else {
+        Some(snippet)
     }
 }
 
 impl InspectorState {
     pub fn poll_hash(&mut self) {
-        while let Ok((p, res)) = self.hash_rx.try_recv() {
-            if self.hashing_path.as_ref() == Some(&p) {
-                self.hashing_path = None;
+        while let Ok((k, res)) = self.hash_rx.try_recv() {
+            if self.hashing_key.as_ref() == Some(&k) {
+                self.hashing_key = None;
             }
             if self.hash_cache.len() > 64 {
                 self.hash_cache.clear();
             }
-            self.hash_cache.insert(p, res);
+            self.hash_cache.insert(k, res);
+        }
+        while let Ok((k, snippet)) = self.peek_rx.try_recv() {
+            if self.peek_key.as_ref() == Some(&k) {
+                self.peek_text = snippet;
+            }
         }
     }
 
-    fn ensure_text_peek(&mut self, entry: &FileEntry) {
-        if self.peek_path.as_ref() == Some(&entry.path) {
+    fn ensure_text_peek(&mut self, entry: &FileEntry, ctx: &egui::Context) {
+        let key = (entry.path.clone(), entry.modified_ft, entry.size);
+        if self.peek_key.as_ref() == Some(&key) {
             return;
         }
-        self.peek_path = Some(entry.path.clone());
+        self.peek_key = Some(key.clone());
         self.peek_text = None;
 
         if entry.is_dir || entry.size == 0 || entry.size > 2 * 1024 * 1024 {
@@ -67,30 +103,29 @@ impl InspectorState {
             return;
         }
 
-        if let Ok(mut f) = File::open(&entry.path) {
-            let mut buf = vec![0u8; 3072];
-            if let Ok(n) = f.read(&mut buf) {
-                buf.truncate(n);
-                // Reject binary files containing NUL bytes
-                if !buf.contains(&0) {
-                    if let Ok(s) = String::from_utf8(buf) {
-                        let snippet: String = s.lines().take(28).collect::<Vec<_>>().join("\n");
-                        if !snippet.is_empty() {
-                            self.peek_text = Some(snippet);
-                        }
-                    }
+        // Offload text peek to background thread so arrowing over network/SMB files never stalls UI
+        let tx = self.peek_tx.clone();
+        let ctx_bg = ctx.clone();
+        rayon::spawn(move || {
+            let mut snippet = None;
+            if let Ok(mut f) = File::open(&key.0) {
+                let mut buf = [0u8; 3072];
+                if let Ok(n) = f.read(&mut buf) {
+                    snippet = decode_utf8_prefix(&buf[..n]);
                 }
             }
-        }
+            let _ = tx.send((key, snippet));
+            ctx_bg.request_repaint();
+        });
     }
 
-    fn start_hash(&mut self, path: PathBuf, ctx: &egui::Context) {
-        self.hashing_path = Some(path.clone());
+    fn start_hash(&mut self, key: FileCacheKey, ctx: &egui::Context) {
+        self.hashing_key = Some(key.clone());
         let tx = self.hash_tx.clone();
         let ctx_clone = ctx.clone();
         rayon::spawn(move || {
-            let res = sha256_file(&path);
-            let _ = tx.send((path, res));
+            let res = sha256_file(&key.0);
+            let _ = tx.send((key, res));
             ctx_clone.request_repaint();
         });
     }
@@ -138,7 +173,7 @@ pub fn show_inspector_panel(
         return;
     };
 
-    state.ensure_text_peek(item);
+    state.ensure_text_peek(item, ctx);
 
     egui::ScrollArea::vertical()
         .id_salt("inspector_scroll")
@@ -184,8 +219,13 @@ pub fn show_inspector_panel(
 
                     meta_row(ui, pal, t.inspector_type, &type_str);
 
+                    let cached_dir_size = if item.is_dir {
+                        dir_sizes.get(&item.path)
+                    } else {
+                        None
+                    };
                     let size_text = if item.is_dir {
-                        match dir_sizes.get(&item.path) {
+                        match cached_dir_size.as_ref() {
                             Some(info) if info.computing => t.computing.to_string(),
                             Some(info) => format!(
                                 "{} ({} / {})",
@@ -200,10 +240,11 @@ pub fn show_inspector_panel(
                     };
                     meta_row(ui, pal, t.inspector_size, &size_text);
 
-                    if item.is_dir && dir_sizes.get(&item.path).is_none() {
-                        if ui.small_button(t.calc_dir_sizes).clicked() {
-                            actions.push(AppAction::CalculateDirSizes(vec![item.path.clone()]));
-                        }
+                    if item.is_dir
+                        && cached_dir_size.is_none()
+                        && ui.small_button(t.calc_dir_sizes).clicked()
+                    {
+                        actions.push(AppAction::CalculateDirSizes(vec![item.path.clone()]));
                     }
 
                     meta_row(ui, pal, t.inspector_modified, &item.modified_str);
@@ -301,10 +342,11 @@ pub fn show_inspector_panel(
                                 .color(pal.text_secondary),
                         );
 
-                        let is_hashing = state.hashing_path.as_ref() == Some(&item.path);
+                        let cache_key = (item.path.clone(), item.modified_ft, item.size);
+                        let is_hashing = state.hashing_key.as_ref() == Some(&cache_key);
                         if is_hashing {
                             ui.label(RichText::new(t.inspector_hashing).color(pal.accent).size(11.5));
-                        } else if let Some(res) = state.hash_cache.get(&item.path) {
+                        } else if let Some(res) = state.hash_cache.get(&cache_key) {
                             match res {
                                 Ok(hex) => {
                                     ui.label(
@@ -322,7 +364,7 @@ pub fn show_inspector_panel(
                                 }
                             }
                         } else if ui.button(t.inspector_calc_hash).clicked() {
-                            state.start_hash(item.path.clone(), ctx);
+                            state.start_hash(cache_key, ctx);
                         }
                     });
             }
@@ -367,6 +409,3 @@ fn meta_row(ui: &mut egui::Ui, pal: &Palette, label: &str, value: &str) {
         });
     });
 }
-
-#[allow(dead_code)]
-fn _path_unused(_p: &Path) {}

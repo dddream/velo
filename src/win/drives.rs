@@ -22,7 +22,7 @@ const DRIVE_RAMDISK: u32 = 6;
 const SEM_FAILCRITICALERRORS: u32 = 0x0001;
 const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
-const BUS_TYPE_USB: u8 = 7;
+const BUS_TYPE_USB: u32 = 7;
 
 #[repr(C)]
 struct StoragePropertyQuery {
@@ -63,7 +63,8 @@ fn is_usb_storage_bus(root: &str) -> bool {
             query_type: 0,  // PropertyStandardQuery
             additional_parameters: [0],
         };
-        let mut out_buf = [0u8; 256];
+        // 4-byte aligned buffer for STORAGE_DEVICE_DESCRIPTOR (BusType is a 4-byte enum at offset 28 -> u32[7])
+        let mut out_buf = [0u32; 64];
         let mut returned = 0u32;
         let ok = DeviceIoControl(
             handle,
@@ -71,13 +72,12 @@ fn is_usb_storage_bus(root: &str) -> bool {
             &query as *const StoragePropertyQuery as *const c_void,
             std::mem::size_of::<StoragePropertyQuery>() as u32,
             out_buf.as_mut_ptr() as *mut c_void,
-            out_buf.len() as u32,
+            std::mem::size_of_val(&out_buf) as u32,
             &mut returned,
             null_mut(),
         );
         CloseHandle(handle);
-        // STORAGE_DEVICE_DESCRIPTOR.BusType is at byte offset 28
-        ok != 0 && returned >= 29 && out_buf[28] == BUS_TYPE_USB
+        ok != 0 && returned >= 32 && out_buf[7] == BUS_TYPE_USB
     }
 }
 
@@ -129,7 +129,7 @@ pub fn list_drives_fast(previous: &[DriveInfo]) -> Vec<(DriveInfo, u32)> {
         let is_rem = !is_system_drive(&root)
             && (dtype == DRIVE_REMOVABLE
                 || dtype == DRIVE_CDROM
-                || prev.map_or(false, |d| d.is_removable));
+                || prev.is_some_and(|d| d.is_removable));
         let info = DriveInfo {
             root,
             label: prev.map(|d| d.label.clone()).unwrap_or_default(),
@@ -224,7 +224,7 @@ pub fn spawn_enrich_drives(
     let mut slow_isolated = Vec::new();
 
     {
-        let mut guard = in_flight_roots.lock().unwrap();
+        let mut guard = in_flight_roots.lock().unwrap_or_else(|e| e.into_inner());
         for (root, dtype) in targets {
             if dtype == DRIVE_CDROM {
                 continue;
@@ -245,7 +245,11 @@ pub fn spawn_enrich_drives(
         let in_flight = Arc::clone(&in_flight_roots);
         let tx_local = tx.clone();
         let ctx_local = ctx.clone();
-        let _ = std::thread::Builder::new()
+        let fallback_keys: Vec<String> = fast_local
+            .iter()
+            .map(|(r, _)| r.to_ascii_uppercase())
+            .collect();
+        if std::thread::Builder::new()
             .name("velo-drives-local".to_string())
             .spawn(move || {
                 for (root, dtype) in fast_local {
@@ -253,28 +257,45 @@ pub fn spawn_enrich_drives(
                     let info = query_drive_metadata(&root, dtype);
                     let _ = tx_local.send(DriveProbeUpdate { info });
                     ctx_local.request_repaint();
-                    if let Ok(mut guard) = in_flight.lock() {
-                        guard.remove(&key);
-                    }
+                    in_flight
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
                 }
-            });
+            })
+            .is_err()
+        {
+            let mut guard = in_flight_roots.lock().unwrap_or_else(|e| e.into_inner());
+            for k in fallback_keys {
+                guard.remove(&k);
+            }
+        }
     }
 
     for (root, dtype) in slow_isolated {
         let in_flight = Arc::clone(&in_flight_roots);
         let tx_one = tx.clone();
         let ctx_one = ctx.clone();
-        let _ = std::thread::Builder::new()
+        let key_fallback = root.to_ascii_uppercase();
+        if std::thread::Builder::new()
             .name(format!("velo-drive-{}", root.chars().next().unwrap_or('x')))
             .spawn(move || {
                 let key = root.to_ascii_uppercase();
                 let info = query_drive_metadata(&root, dtype);
                 let _ = tx_one.send(DriveProbeUpdate { info });
                 ctx_one.request_repaint();
-                if let Ok(mut guard) = in_flight.lock() {
-                    guard.remove(&key);
-                }
-            });
+                in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&key);
+            })
+            .is_err()
+        {
+            in_flight_roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key_fallback);
+        }
     }
 }
 

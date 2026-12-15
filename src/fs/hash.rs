@@ -1,6 +1,8 @@
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -85,7 +87,7 @@ impl Sha256 {
 
         let mut out = String::with_capacity(64);
         for word in self.state {
-            out.push_str(&format!("{:08x}", word));
+            let _ = write!(&mut out, "{:08x}", word);
         }
         out
     }
@@ -138,11 +140,40 @@ impl Sha256 {
     }
 }
 
+pub fn open_for_read_long(path: &Path) -> std::io::Result<File> {
+    match File::open(path) {
+        Ok(f) => Ok(f),
+        Err(e) => {
+            let s = path.to_string_lossy();
+            if s.len() >= 240 && !s.starts_with(r"\\?\") {
+                let long = if let Some(rest) = s.strip_prefix(r"\\") {
+                    PathBuf::from(format!(r"\\?\UNC\{}", rest))
+                } else {
+                    PathBuf::from(format!(r"\\?\{}", s))
+                };
+                File::open(long)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    sha256_file_cancellable(path, None)
+}
+
+pub fn sha256_file_cancellable(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    let mut f = open_for_read_long(path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Cancelled".to_string());
+        }
         let n = f.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;

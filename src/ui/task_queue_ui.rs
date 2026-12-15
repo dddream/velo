@@ -1,15 +1,17 @@
-use crate::fs::ops::{ConflictAction, FileOpsEngine, OpStatus};
+use crate::fs::ops::{ConflictAction, FileOpsEngine, OpSnapshot, OpStatus};
 use crate::i18n::Strings;
-use crate::model::{format_size, PaneId};
+use crate::model::{format_size, path_display_name, PaneId};
 use crate::ui::theme::Palette;
 use eframe::egui::{self, CornerRadius, RichText};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[derive(Default)]
 pub struct TaskQueueUiState {
     pub drawer_open: bool,
     pub banner_visible: bool,
     pub banner_hide_at: Option<Instant>,
+    pub dismissed_task_id: Option<u64>,
     pub apply_conflict_to_all: bool,
     pub confirm_fast_delete: Option<(PaneId, Vec<PathBuf>)>,
     pub new_item_modal: Option<NewItemModalState>,
@@ -24,31 +26,30 @@ pub struct NewItemModalState {
     pub error: Option<String>,
 }
 
-impl Default for TaskQueueUiState {
-    fn default() -> Self {
-        Self {
-            drawer_open: false,
-            banner_visible: false,
-            banner_hide_at: None,
-            apply_conflict_to_all: false,
-            confirm_fast_delete: None,
-            new_item_modal: None,
-        }
-    }
-}
-
 impl TaskQueueUiState {
     /// Activates the unobtrusive slim top activity strip instead of popping up the full modal drawer.
     pub fn notify_activity(&mut self) {
         self.banner_visible = true;
         self.banner_hide_at = None;
+        self.dismissed_task_id = None;
+    }
+}
+
+fn task_progress(task: &OpSnapshot) -> f32 {
+    if task.bytes_total > 0 {
+        (task.bytes_done as f32 / task.bytes_total as f32).clamp(0.0, 1.0)
+    } else if task.files_total > 0 {
+        (task.files_done as f32 / task.files_total as f32).clamp(0.0, 1.0)
+    } else if task.status == OpStatus::Done {
+        1.0
+    } else {
+        0.0
     }
 }
 
 /// Renders a permanent fixed-height (26px) top activity strip right below the toolbar so
 /// starting or finishing file operations NEVER shifts the file list or sidebar layout.
-/// When idle, the strip stays clean and quiet; when active, it shows live progress & controls
-/// and quietly clears after completion (1.5s on success, 4.5s on error).
+/// Zero allocations per frame when idle.
 pub fn show_top_op_bar(
     ctx: &egui::Context,
     pal: &Palette,
@@ -56,28 +57,51 @@ pub fn show_top_op_bar(
     ops: &FileOpsEngine,
     ui_state: &mut TaskQueueUiState,
 ) {
-    let tasks = {
-        let st = ops.shared.lock().unwrap();
-        st.tasks.clone()
-    };
-
-    let active_tasks: Vec<_> = tasks
-        .iter()
-        .filter(|task| {
-            matches!(
+    // Inspect tasks in-place under lock; only clone the single display task if actually shown.
+    let (active_count, active_first_id, last_failed, display_task) = {
+        let st = ops.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active_count = 0usize;
+        let mut first_active_idx: Option<usize> = None;
+        for (idx, task) in st.tasks.iter().enumerate() {
+            if matches!(
                 task.status,
                 OpStatus::Queued | OpStatus::Running | OpStatus::Paused | OpStatus::WaitingConflict
-            )
-        })
-        .collect();
-
-    if !active_tasks.is_empty() {
-        ui_state.banner_visible = true;
-        ui_state.banner_hide_at = None;
-    } else if ui_state.banner_visible {
-        let last_failed = tasks
+            ) {
+                if first_active_idx.is_none() {
+                    first_active_idx = Some(idx);
+                }
+                active_count += 1;
+            }
+        }
+        let active_first_id = first_active_idx.map(|i| st.tasks[i].id);
+        let last_failed = st
+            .tasks
             .last()
-            .map_or(false, |task| task.status == OpStatus::Failed);
+            .is_some_and(|task| task.status == OpStatus::Failed);
+
+        let want_show = if active_count > 0 {
+            ui_state.dismissed_task_id != active_first_id
+        } else {
+            ui_state.banner_visible
+        };
+
+        let display_task = if want_show && !ui_state.drawer_open {
+            first_active_idx
+                .map(|i| st.tasks[i].clone())
+                .or_else(|| st.tasks.last().cloned())
+        } else {
+            None
+        };
+        (active_count, active_first_id, last_failed, display_task)
+    };
+
+    if active_count > 0 {
+        if ui_state.dismissed_task_id != active_first_id {
+            ui_state.banner_visible = true;
+            ui_state.banner_hide_at = None;
+        }
+    } else if ui_state.banner_visible {
+        ui_state.dismissed_task_id = None;
         let hold = if last_failed {
             Duration::from_millis(4500)
         } else {
@@ -95,12 +119,12 @@ pub fn show_top_op_bar(
     }
 
     let display_task = if ui_state.banner_visible && !ui_state.drawer_open {
-        active_tasks.first().copied().or_else(|| tasks.last())
+        display_task
     } else {
         None
     };
 
-    let (bg_fill, bottom_line_color, bottom_line_w) = match display_task {
+    let (bg_fill, bottom_line_color, bottom_line_w) = match display_task.as_ref() {
         Some(task) => {
             let accent = match task.status {
                 OpStatus::Running | OpStatus::Queued => pal.accent,
@@ -157,9 +181,9 @@ pub fn show_top_op_bar(
                         .color(pal.text_primary),
                 );
 
-                if active_tasks.len() > 1 {
+                if active_count > 1 {
                     ui.label(
-                        RichText::new(format!("+{}", active_tasks.len() - 1))
+                        RichText::new(format!("+{}", active_count - 1))
                             .monospace()
                             .size(11.0)
                             .color(pal.accent),
@@ -208,6 +232,9 @@ pub fn show_top_op_bar(
                     {
                         ui_state.banner_visible = false;
                         ui_state.banner_hide_at = None;
+                        if is_active {
+                            ui_state.dismissed_task_id = Some(display_task.id);
+                        }
                     }
 
                     if ui
@@ -240,17 +267,7 @@ pub fn show_top_op_bar(
                         }
                     }
 
-                    let progress = if display_task.bytes_total > 0 {
-                        (display_task.bytes_done as f32 / display_task.bytes_total as f32)
-                            .clamp(0.0, 1.0)
-                    } else if display_task.files_total > 0 {
-                        (display_task.files_done as f32 / display_task.files_total as f32)
-                            .clamp(0.0, 1.0)
-                    } else if display_task.status == OpStatus::Done {
-                        1.0
-                    } else {
-                        0.0
-                    };
+                    let progress = task_progress(&display_task);
                     ui.add(
                         egui::ProgressBar::new(progress)
                             .desired_width(130.0)
@@ -268,10 +285,16 @@ pub fn show_task_queue_window(
     t: &Strings,
     ops: &FileOpsEngine,
     ui_state: &mut TaskQueueUiState,
-) {
+) -> Option<(PaneId, Vec<PathBuf>)> {
+    // Only clone the full task history when the drawer is actually open!
     let (tasks, active_conflict) = {
-        let st = ops.shared.lock().unwrap();
-        (st.tasks.clone(), st.active_conflict.clone())
+        let st = ops.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let tasks = if ui_state.drawer_open {
+            st.tasks.clone()
+        } else {
+            Vec::new()
+        };
+        (tasks, st.active_conflict.clone())
     };
 
     if ui_state.drawer_open {
@@ -366,17 +389,7 @@ pub fn show_task_queue_window(
                                         );
                                     });
 
-                                    let progress = if task.bytes_total > 0 {
-                                        (task.bytes_done as f32 / task.bytes_total as f32)
-                                            .clamp(0.0, 1.0)
-                                    } else if task.files_total > 0 {
-                                        (task.files_done as f32 / task.files_total as f32)
-                                            .clamp(0.0, 1.0)
-                                    } else if task.status == OpStatus::Done {
-                                        1.0
-                                    } else {
-                                        0.0
-                                    };
+                                    let progress = task_progress(task);
 
                                     ui.add(
                                         egui::ProgressBar::new(progress)
@@ -438,16 +451,7 @@ pub fn show_task_queue_window(
             .min_width(480.0)
             .max_width(480.0)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(
-                        conflict
-                            .dst
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(""),
-                    )
-                    .strong(),
-                );
+                ui.label(RichText::new(path_display_name(&conflict.dst)).strong());
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!(
@@ -476,18 +480,21 @@ pub fn show_task_queue_window(
                             ConflictAction::Overwrite,
                             ui_state.apply_conflict_to_all,
                         );
+                        ui_state.apply_conflict_to_all = false;
                     }
                     if ui.button(t.conflict_autorename).clicked() {
                         ops.resolve_conflict(
                             ConflictAction::AutoRename,
                             ui_state.apply_conflict_to_all,
                         );
+                        ui_state.apply_conflict_to_all = false;
                     }
                     if ui.button(t.conflict_skip).clicked() {
                         ops.resolve_conflict(
                             ConflictAction::Skip,
                             ui_state.apply_conflict_to_all,
                         );
+                        ui_state.apply_conflict_to_all = false;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -495,15 +502,16 @@ pub fn show_task_queue_window(
                             .clicked()
                         {
                             ops.resolve_conflict(ConflictAction::CancelAll, false);
+                            ui_state.apply_conflict_to_all = false;
                         }
                     });
                 });
             });
     }
 
-    let mut confirmed_delete: Option<Vec<PathBuf>> = None;
+    let mut confirmed_delete: Option<(PaneId, Vec<PathBuf>)> = None;
     let mut close_confirm = false;
-    if let Some((_, ref paths)) = ui_state.confirm_fast_delete {
+    if let Some((pane, ref paths)) = ui_state.confirm_fast_delete {
         egui::Window::new(t.fastdel_title)
             .id(egui::Id::new("confirm_fast_delete_modal"))
             .collapsible(false)
@@ -526,12 +534,9 @@ pub fn show_task_queue_window(
                 ui.add_space(6.0);
                 for p in paths.iter().take(5) {
                     ui.label(
-                        RichText::new(format!(
-                            "• {}",
-                            p.file_name().and_then(|n| n.to_str()).unwrap_or("")
-                        ))
-                        .monospace()
-                        .size(11.5),
+                        RichText::new(format!("• {}", path_display_name(p)))
+                            .monospace()
+                            .size(11.5),
                     );
                 }
                 if paths.len() > 5 {
@@ -547,22 +552,19 @@ pub fn show_task_queue_window(
                         .button(RichText::new(t.fastdel_confirm).strong().color(pal.danger))
                         .clicked()
                     {
-                        confirmed_delete = Some(paths.clone());
+                        confirmed_delete = Some((pane, paths.clone()));
                         close_confirm = true;
                     }
                     if ui.button(t.cancel).clicked()
-                        || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                        || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                     {
                         close_confirm = true;
                     }
                 });
             });
     }
-    if let Some(paths) = confirmed_delete {
-        ops.enqueue(crate::fs::ops::OpKind::FastDelete { paths });
-        ui_state.notify_activity();
-    }
     if close_confirm {
         ui_state.confirm_fast_delete = None;
     }
+    confirmed_delete
 }

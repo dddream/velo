@@ -16,7 +16,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
 };
 
-#[derive(Debug)]
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
 pub enum ScanEvent {
     Batch {
         pane: PaneId,
@@ -142,7 +144,12 @@ where
             let attrs = data.dwFileAttributes;
             let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
             let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
-            let is_symlink = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            // Only flag true symlinks / NTFS mount-point junctions (not OneDrive cloud placeholders)
+            let is_symlink = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                && matches!(
+                    data.dwReserved0,
+                    IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+                );
             let size = if is_dir {
                 0
             } else {
@@ -174,7 +181,7 @@ where
             let flush_limit = if first_batch_sent { 2000 } else { 250 };
             if batch.len() >= flush_limit {
                 first_batch_sent = true;
-                on_batch(std::mem::take(&mut batch));
+                on_batch(std::mem::replace(&mut batch, Vec::with_capacity(2000)));
             }
         }
 

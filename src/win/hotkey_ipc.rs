@@ -6,8 +6,9 @@ use std::ffi::c_void;
 use std::mem::zeroed;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -15,15 +16,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
     GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, HWND_NOTOPMOST,
-    HWND_TOPMOST, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW, WM_CLOSE,
-    WM_COPYDATA, WM_HOTKEY, WM_NCDESTROY, WNDCLASSW,
+    SetWindowPos, ShowWindowAsync, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, HWND_NOTOPMOST,
+    HWND_TOPMOST, MSG, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
+    SW_SHOW, WM_CLOSE, WM_COPYDATA, WM_HOTKEY, WM_NCDESTROY, WNDCLASSW,
 };
 
 const HOTKEY_ID_SUMMON: i32 = 0x5645; // 'VE'
 const COPYDATA_OPEN_TARGET: usize = 0x5645_4C4F; // 'VELO'
 const WM_VELO_UPDATE_HOTKEY: u32 = 0x0401; // WM_USER + 1
 const SMTO_ABORTIFHUNG: u32 = 0x0002;
+const MAX_COPYDATA_BYTES: usize = 65_536;
 
 const IPC_CLASS_NAME: &str = "VeloIpcMessageWindowClass";
 const IPC_WINDOW_NAME: &str = "VeloIpcMessageWindow";
@@ -80,7 +82,8 @@ where
     let mut raw_arg: Option<String> = None;
     let mut force_select = false;
 
-    for arg in args.into_iter().skip(1) {
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
         let s = arg.as_ref().trim();
         if s.is_empty() {
             continue;
@@ -88,13 +91,25 @@ where
         if s.eq_ignore_ascii_case("--open") {
             continue;
         }
-        if let Some(rest) = s
-            .strip_prefix("/select,")
-            .or_else(|| s.strip_prefix("/SELECT,"))
-            .or_else(|| s.strip_prefix("--select="))
-        {
+        // Case-insensitive `/select,<path>`, `/select, <path>`, or `--select=<path>`
+        let low = s.to_ascii_lowercase();
+        if let Some(rest_idx) = if low.starts_with("/select,") {
+            Some("/select,".len())
+        } else if low.starts_with("--select=") {
+            Some("--select=".len())
+        } else {
+            None
+        } {
             force_select = true;
-            raw_arg = Some(rest.to_string());
+            let rest = s[rest_idx..].trim();
+            if !rest.is_empty() {
+                raw_arg = Some(rest.to_string());
+            } else if let Some(next_arg) = iter.next() {
+                let next_s = next_arg.as_ref().trim();
+                if !next_s.is_empty() {
+                    raw_arg = Some(next_s.to_string());
+                }
+            }
             break;
         }
         if s.starts_with("--") || s.starts_with('/') {
@@ -210,10 +225,12 @@ pub fn bring_window_to_front(hwnd: HWND) {
         return;
     }
     unsafe {
+        // Use non-blocking ShowWindowAsync + SWP_ASYNCWINDOWPOS so calling from the background
+        // IPC thread can never deadlock against the UI thread during shutdown/join().
         if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         } else {
-            ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
         }
 
         let fg = GetForegroundWindow();
@@ -236,24 +253,9 @@ pub fn bring_window_to_front(hwnd: HWND) {
         }
 
         let _ = BringWindowToTop(hwnd);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS;
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+        let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
         let _ = SetForegroundWindow(hwnd);
 
         if attach_target {
@@ -287,6 +289,7 @@ fn wparam_to_preset(w: WPARAM) -> GlobalHotkeyPreset {
 
 struct IpcWindowState {
     main_hwnd: HWND,
+    ipc_slot: Arc<AtomicUsize>,
     tx: Sender<SystemIpcEvent>,
     ctx: egui::Context,
     hotkey_registered: bool,
@@ -329,10 +332,13 @@ unsafe extern "system" fn ipc_wnd_proc(
             if !ptr.is_null() && lparam != 0 {
                 let st = &*ptr;
                 let cds = &*(lparam as *const CopyDataStruct);
-                if cds.dw_data == COPYDATA_OPEN_TARGET && !cds.lp_data.is_null() && cds.cb_data > 0
+                let len = cds.cb_data as usize;
+                if cds.dw_data == COPYDATA_OPEN_TARGET
+                    && !cds.lp_data.is_null()
+                    && len > 0
+                    && len <= MAX_COPYDATA_BYTES
                 {
-                    let slice =
-                        std::slice::from_raw_parts(cds.lp_data as *const u8, cds.cb_data as usize);
+                    let slice = std::slice::from_raw_parts(cds.lp_data as *const u8, len);
                     if let Some(target) = decode_target_payload(slice) {
                         let _ = st.tx.send(SystemIpcEvent::OpenTarget(target));
                         bring_window_to_front(st.main_hwnd);
@@ -353,6 +359,7 @@ unsafe extern "system" fn ipc_wnd_proc(
         WM_CLOSE => {
             if !ptr.is_null() {
                 let st = &mut *ptr;
+                st.ipc_slot.store(0, Ordering::Release);
                 if st.hotkey_registered {
                     let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SUMMON);
                     st.hotkey_registered = false;
@@ -363,8 +370,14 @@ unsafe extern "system" fn ipc_wnd_proc(
         }
         WM_NCDESTROY => {
             if !ptr.is_null() {
+                let mut boxed = Box::from_raw(ptr);
+                boxed.ipc_slot.store(0, Ordering::Release);
+                if boxed.hotkey_registered {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SUMMON);
+                    boxed.hotkey_registered = false;
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ptr));
+                drop(boxed);
             }
             PostQuitMessage(0);
             return 0;
@@ -381,6 +394,8 @@ unsafe extern "system" fn ipc_wnd_proc(
 pub struct HotkeyIpcHost {
     started: bool,
     ipc_hwnd: Arc<AtomicUsize>,
+    stop_flag: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
     tx: Sender<SystemIpcEvent>,
     rx: Receiver<SystemIpcEvent>,
     pub hotkey_conflict: bool,
@@ -392,6 +407,8 @@ impl HotkeyIpcHost {
         Self {
             started: false,
             ipc_hwnd: Arc::new(AtomicUsize::new(0)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            join: None,
             tx,
             rx,
             hotkey_conflict: false,
@@ -408,15 +425,20 @@ impl HotkeyIpcHost {
             return;
         }
         self.started = true;
+        self.stop_flag.store(false, Ordering::Release);
 
         let main_addr = main_hwnd as usize;
         let ipc_slot = Arc::clone(&self.ipc_hwnd);
+        let stop_flag = Arc::clone(&self.stop_flag);
         let tx = self.tx.clone();
         let ctx_bg = ctx.clone();
 
-        let _ = std::thread::Builder::new()
+        if let Ok(handle) = std::thread::Builder::new()
             .name("velo-hotkey-ipc".to_string())
             .spawn(move || unsafe {
+                if stop_flag.load(Ordering::Acquire) {
+                    return;
+                }
                 let hinst = GetModuleHandleW(null());
                 let class_w = to_wide_null(IPC_CLASS_NAME);
                 let title_w = to_wide_null(IPC_WINDOW_NAME);
@@ -455,14 +477,24 @@ impl HotkeyIpcHost {
 
                 let state = Box::into_raw(Box::new(IpcWindowState {
                     main_hwnd: main_addr as HWND,
+                    ipc_slot: Arc::clone(&ipc_slot),
                     tx,
                     ctx: ctx_bg,
                     hotkey_registered: false,
                 }));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
-                ipc_slot.store(hwnd as usize, Ordering::Release);
+
+                if stop_flag.load(Ordering::Acquire) {
+                    let _ = DestroyWindow(hwnd);
+                    return;
+                }
 
                 apply_hotkey(hwnd, &mut *state, initial_preset);
+                ipc_slot.store(hwnd as usize, Ordering::Release);
+
+                if stop_flag.load(Ordering::Acquire) {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
 
                 let mut msg: MSG = zeroed();
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -470,7 +502,10 @@ impl HotkeyIpcHost {
                     DispatchMessageW(&msg);
                 }
                 ipc_slot.store(0, Ordering::Release);
-            });
+            })
+        {
+            self.join = Some(handle);
+        }
     }
 
     pub fn update_hotkey(&self, preset: GlobalHotkeyPreset) {
@@ -499,11 +534,15 @@ impl HotkeyIpcHost {
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
         let addr = self.ipc_hwnd.swap(0, Ordering::AcqRel);
         if addr != 0 {
             unsafe {
                 let _ = PostMessageW(addr as HWND, WM_CLOSE, 0, 0);
             }
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
         }
     }
 }

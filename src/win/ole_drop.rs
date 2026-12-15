@@ -97,6 +97,45 @@ extern "system" {
         riid: *const GUID,
         ppv: *mut *mut c_void,
     ) -> HRESULT;
+    fn CoReleaseMarshalData(p_stm: *mut c_void) -> HRESULT;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn MultiByteToWideChar(
+        code_page: u32,
+        dw_flags: u32,
+        lp_multi_byte_str: *const u8,
+        cb_multi_byte: i32,
+        lp_wide_char_str: *mut u16,
+        cch_wide_char: i32,
+    ) -> i32;
+}
+
+const CP_ACP: u32 = 0;
+
+unsafe fn decode_ansi_acp(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(len_i32) = i32::try_from(bytes.len()) {
+        let needed = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len_i32, null_mut(), 0);
+        if needed > 0 {
+            let mut wide = vec![0u16; needed as usize];
+            let written = MultiByteToWideChar(
+                CP_ACP,
+                0,
+                bytes.as_ptr(),
+                len_i32,
+                wide.as_mut_ptr(),
+                needed,
+            );
+            if written > 0 {
+                return String::from_utf16_lossy(&wide[..written as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 #[link(name = "user32")]
@@ -305,13 +344,25 @@ impl DropTargetShared {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct ZoneSnapshot {
+    default_dir: PathBuf,
+    left_zone: Option<(egui::Rect, PathBuf)>,
+    right_zone: Option<(egui::Rect, PathBuf)>,
+    pixels_per_point: f32,
+}
+
 /// Manages our custom Win32 OLE `IDropTarget` installed on Velo's main HWND.
 /// Supports both classic `CF_HDROP` AND Outlook / Shell virtual files
 /// (`FileGroupDescriptorW`/`FileGroupDescriptor` + `FileContents` via
 /// `TYMED_ISTREAM`, `TYMED_HGLOBAL`, `TYMED_ISTORAGE`, `TYMED_FILE`, and `IDataObjectAsyncCapability`).
 pub struct OleDropHost {
     hwnd: Option<HWND>,
+    registered: bool,
+    ole_inited: bool,
     attempted: bool,
+    hover_active: Arc<AtomicBool>,
+    last_zones: Option<ZoneSnapshot>,
     shared: Arc<Mutex<DropTargetShared>>,
     tx: Sender<OsDropEvent>,
     rx: Receiver<OsDropEvent>,
@@ -322,7 +373,11 @@ impl OleDropHost {
         let (tx, rx) = unbounded();
         Self {
             hwnd: None,
+            registered: false,
+            ole_inited: false,
             attempted: false,
+            hover_active: Arc::new(AtomicBool::new(false)),
+            last_zones: None,
             shared: Arc::new(Mutex::new(DropTargetShared {
                 default_dir: initial_dir,
                 left_zone: None,
@@ -336,7 +391,7 @@ impl OleDropHost {
     }
 
     pub fn is_registered(&self) -> bool {
-        self.hwnd.is_some()
+        self.registered
     }
 
     pub fn hwnd(&self) -> Option<HWND> {
@@ -345,16 +400,21 @@ impl OleDropHost {
 
     /// Lazily locates Velo's top-level window on the GUI thread and registers our custom OLE `IDropTarget`.
     pub fn ensure_registered(&mut self, ctx: &egui::Context) {
-        if self.hwnd.is_some() || self.attempted {
+        if self.registered || self.attempted {
             return;
         }
         let Some(hwnd) = find_main_thread_hwnd() else {
             return;
         };
+        // Record main HWND even if RegisterDragDrop fails so HotkeyIpcHost / drag-out still work!
+        self.hwnd = Some(hwnd);
         self.attempted = true;
 
         unsafe {
-            let _ = OleInitialize(null_mut());
+            let ole_hr = OleInitialize(null_mut());
+            if ole_hr == S_OK || ole_hr == S_FALSE {
+                self.ole_inited = true;
+            }
             let _ = RevokeDragDrop(hwnd);
 
             let cf_fgdw = register_format("FileGroupDescriptorW");
@@ -366,6 +426,7 @@ impl OleDropHost {
                 ref_count: AtomicU32::new(1),
                 hwnd,
                 shared: Arc::clone(&self.shared),
+                hover_active: Arc::clone(&self.hover_active),
                 tx: self.tx.clone(),
                 ctx: ctx.clone(),
                 cf_fgdw,
@@ -380,27 +441,41 @@ impl OleDropHost {
             ((*(*target).vtbl).base.release)(target as *mut c_void);
 
             if hr == S_OK {
-                self.hwnd = Some(hwnd);
+                self.registered = true;
             }
         }
     }
 
     pub fn update_zones(
-        &self,
+        &mut self,
         default_dir: &Path,
         left_zone: Option<DropZone>,
         right_zone: Option<DropZone>,
         pixels_per_point: f32,
     ) {
+        let ppp = pixels_per_point.max(0.5);
+        let snap = ZoneSnapshot {
+            default_dir: default_dir.to_path_buf(),
+            left_zone: left_zone.as_ref().map(|z| (z.rect, z.dir.clone())),
+            right_zone: right_zone.as_ref().map(|z| (z.rect, z.dir.clone())),
+            pixels_per_point: ppp,
+        };
+        if self.last_zones.as_ref() == Some(&snap) {
+            return;
+        }
+        self.last_zones = Some(snap);
         if let Ok(mut guard) = self.shared.lock() {
             guard.default_dir = default_dir.to_path_buf();
             guard.left_zone = left_zone;
             guard.right_zone = right_zone;
-            guard.pixels_per_point = pixels_per_point.max(0.5);
+            guard.pixels_per_point = ppp;
         }
     }
 
     pub fn hover_info(&self) -> Option<OsDragHover> {
+        if !self.hover_active.load(Ordering::Acquire) {
+            return None;
+        }
         self.shared.lock().ok().and_then(|g| g.hover.clone())
     }
 
@@ -413,9 +488,18 @@ impl OleDropHost {
     }
 
     pub fn revoke(&mut self) {
-        if let Some(hwnd) = self.hwnd.take() {
+        if self.registered {
+            self.registered = false;
+            if let Some(hwnd) = self.hwnd {
+                unsafe {
+                    let _ = RevokeDragDrop(hwnd);
+                }
+            }
+        }
+        if self.ole_inited {
+            self.ole_inited = false;
             unsafe {
-                let _ = RevokeDragDrop(hwnd);
+                OleUninitialize();
             }
         }
     }
@@ -433,6 +517,7 @@ struct VeloDropTarget {
     ref_count: AtomicU32,
     hwnd: HWND,
     shared: Arc<Mutex<DropTargetShared>>,
+    hover_active: Arc<AtomicBool>,
     tx: Sender<OsDropEvent>,
     ctx: egui::Context,
     cf_fgdw: u16,
@@ -562,6 +647,7 @@ unsafe extern "system" fn dt_drag_enter(
                 target_rect,
                 target_dir,
             });
+            target.hover_active.store(true, Ordering::Release);
         }
         target.ctx.request_repaint();
     } else {
@@ -597,6 +683,7 @@ unsafe extern "system" fn dt_drag_over(
             target_rect,
             target_dir,
         });
+        target.hover_active.store(true, Ordering::Release);
     }
     target.ctx.request_repaint();
     S_OK
@@ -605,6 +692,7 @@ unsafe extern "system" fn dt_drag_over(
 unsafe extern "system" fn dt_drag_leave(this: *mut VeloDropTarget) -> HRESULT {
     let target = &*this;
     target.can_accept.store(false, Ordering::Relaxed);
+    target.hover_active.store(false, Ordering::Release);
     if let Ok(mut guard) = target.shared.lock() {
         guard.hover = None;
     }
@@ -624,6 +712,7 @@ unsafe extern "system" fn dt_drop(
         return E_POINTER;
     }
 
+    target.hover_active.store(false, Ordering::Release);
     let dest_dir = if let Ok(mut guard) = target.shared.lock() {
         guard.hover = None;
         let pos = screen_to_logical(target.hwnd, pt, guard.pixels_per_point);
@@ -642,47 +731,67 @@ unsafe extern "system" fn dt_drop(
     let has_hdrop = query_has_hdrop(p_data_obj);
     let effect = choose_drop_effect(*pdw_effect, grf_key_state, has_hdrop);
     let copy_flag = effect != DROPEFFECT_MOVE;
+    // CRITICAL Win32 OLE rule: when Velo executes a CF_HDROP Move asynchronously itself,
+    // returning DROPEFFECT_MOVE signals an "unoptimized move" and tells the drag source to
+    // immediately delete the originals (racing our async worker). Report DROPEFFECT_NONE
+    // for async moves so the source never deletes files out from under Velo.
+    let reported_effect = if has_hdrop && !copy_flag {
+        DROPEFFECT_NONE
+    } else {
+        DROPEFFECT_COPY
+    };
 
     // Support Win32 IDataObjectAsyncCapability (New Outlook / Chromium / WebView2 / OneDrive):
     // Returning promptly from Drop() lets the source app pump downloads/streams on its UI thread.
     if let Some(stream_ptr) = try_start_async_drop(p_data_obj) {
-        let async_effect = if has_hdrop { effect } else { DROPEFFECT_COPY };
-        *pdw_effect = async_effect;
-        let _ = target.tx.send(OsDropEvent::AsyncStarted {
-            dest_dir: dest_dir.clone(),
-        });
-        target.ctx.request_repaint();
-
         let tx = target.tx.clone();
         let ctx = target.ctx.clone();
         let cf_fgdw = target.cf_fgdw;
         let cf_fgda = target.cf_fgda;
         let cf_contents = target.cf_contents;
         let stream_addr = stream_ptr as usize;
+        let dest_for_ev = dest_dir.clone();
 
-        let _ = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("velo-ole-drop".into())
             .spawn(move || {
                 run_async_drop_worker(
                     stream_addr,
                     dest_dir,
                     copy_flag,
-                    async_effect,
+                    reported_effect,
                     cf_fgdw,
                     cf_fgda,
                     cf_contents,
                     tx,
                     ctx,
                 );
-            });
-        return S_OK;
+            }) {
+            Ok(_) => {
+                *pdw_effect = reported_effect;
+                let _ = target.tx.send(OsDropEvent::AsyncStarted {
+                    dest_dir: dest_for_ev,
+                });
+                target.ctx.request_repaint();
+                return S_OK;
+            }
+            Err(_) => {
+                // Clean up marshaled stream & abort async op on spawn failure (no COM leak!)
+                let _ = CoReleaseMarshalData(stream_ptr);
+                let stm = stream_ptr as *mut IStream;
+                ((*(*stm).vtbl).base.release)(stream_ptr);
+                end_async_operation_on(p_data_obj, E_FAIL, DROPEFFECT_NONE);
+                *pdw_effect = DROPEFFECT_NONE;
+                return E_FAIL;
+            }
+        }
     }
 
     let (actual_effect, hr) = extract_and_dispatch(
         p_data_obj,
         &dest_dir,
         copy_flag,
-        effect,
+        reported_effect,
         target.cf_fgdw,
         target.cf_fgda,
         target.cf_contents,
@@ -691,6 +800,20 @@ unsafe extern "system" fn dt_drop(
     );
     *pdw_effect = actual_effect;
     hr
+}
+
+unsafe fn end_async_operation_on(p_data_obj: *mut IDataObject, hr_op: HRESULT, effect: u32) {
+    let mut async_ptr: *mut c_void = null_mut();
+    let qi = ((*(*p_data_obj).vtbl).base.query_interface)(
+        p_data_obj as *mut c_void,
+        &IID_IDATAOBJECT_ASYNC_CAPABILITY,
+        &mut async_ptr,
+    );
+    if qi == S_OK && !async_ptr.is_null() {
+        let async_cap = async_ptr as *mut IDataObjectAsyncCapability;
+        let _ = ((*(*async_cap).vtbl).end_operation)(async_cap, hr_op, null_mut(), effect);
+        ((*(*async_cap).vtbl).base.release)(async_ptr);
+    }
 }
 
 unsafe fn try_start_async_drop(p_data_obj: *mut IDataObject) -> Option<*mut c_void> {
@@ -767,18 +890,18 @@ fn run_async_drop_worker(
                 &ctx,
             );
 
-            let mut async_ptr: *mut c_void = null_mut();
-            let qi = ((*(*data_obj).vtbl).base.query_interface)(
-                obj_ptr,
-                &IID_IDATAOBJECT_ASYNC_CAPABILITY,
-                &mut async_ptr,
-            );
-            if qi == S_OK && !async_ptr.is_null() {
-                let async_cap = async_ptr as *mut IDataObjectAsyncCapability;
-                let _ = ((*(*async_cap).vtbl).end_operation)(async_cap, hr_op, null_mut(), effect);
-                ((*(*async_cap).vtbl).base.release)(async_ptr);
-            }
+            end_async_operation_on(data_obj, hr_op, effect);
             ((*(*data_obj).vtbl).base.release)(obj_ptr);
+        } else {
+            let _ = tx.send(OsDropEvent::VirtualFilesSaved {
+                dest_dir,
+                saved_paths: Vec::new(),
+                errors: vec![format!(
+                    "COM async drop unmarshal failed (0x{:08X})",
+                    hr_unmarshal as u32
+                )],
+            });
+            ctx.request_repaint();
         }
         if ole_hr == S_OK || ole_hr == S_FALSE {
             OleUninitialize();
@@ -840,7 +963,7 @@ fn make_formatetc(cf: u16, lindex: i32, tymed: u32) -> FORMATETC {
     FORMATETC {
         cfFormat: cf,
         ptd: null_mut(),
-        dwAspect: DVASPECT_CONTENT as u32,
+        dwAspect: DVASPECT_CONTENT,
         lindex,
         tymed,
     }
@@ -894,12 +1017,11 @@ unsafe fn extract_hdrop_paths(p_data_obj: *mut IDataObject) -> Vec<PathBuf> {
         if len == 0 {
             continue;
         }
-        let mut buf = vec![0u16; (len + 1) as usize];
+        let buf_len = (len as usize).saturating_add(1);
+        let mut buf = vec![0u16; buf_len];
         let copied = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32);
         if copied > 0 {
-            paths.push(PathBuf::from(String::from_utf16_lossy(
-                &buf[..copied as usize],
-            )));
+            paths.push(PathBuf::from(from_wide_null(&buf)));
         }
     }
     paths
@@ -976,7 +1098,7 @@ unsafe fn read_descriptors_w(
         let is_dir = (fd.dwFlags & FD_ATTRIBUTES) != 0
             && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         let expected_size = ((fd.dwFlags & FD_FILESIZE) != 0)
-            .then(|| ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64));
+            .then_some(((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64));
         let write_time = ((fd.dwFlags & FD_WRITESTIME) != 0).then_some(fd.ftLastWriteTime);
         out.push(VirtualItemMeta {
             rel_name,
@@ -1030,11 +1152,11 @@ unsafe fn read_descriptors_a(
             .position(|&b| b == 0)
             .unwrap_or(name_buf.len());
         let bytes: Vec<u8> = name_buf[..end].iter().map(|&b| b as u8).collect();
-        let rel_name = String::from_utf8_lossy(&bytes).into_owned();
+        let rel_name = decode_ansi_acp(&bytes);
         let is_dir = (fd.dwFlags & FD_ATTRIBUTES) != 0
             && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         let expected_size = ((fd.dwFlags & FD_FILESIZE) != 0)
-            .then(|| ((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64));
+            .then_some(((fd.nFileSizeHigh as u64) << 32) | (fd.nFileSizeLow as u64));
         let write_time = ((fd.dwFlags & FD_WRITESTIME) != 0).then_some(fd.ftLastWriteTime);
         out.push(VirtualItemMeta {
             rel_name,
@@ -1185,9 +1307,8 @@ unsafe fn write_stgmedium_to_file(
                     return Err(format!("IStream::Read failed (0x{:08X})", hr as u32));
                 }
                 if bytes_read > 0 {
-                    writer
-                        .write_all(&buf[..bytes_read as usize])
-                        .map_err(|e| e.to_string())?;
+                    let n = (bytes_read as usize).min(buf.len());
+                    writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
                 }
                 if bytes_read == 0 || hr == S_FALSE {
                     break;
@@ -1202,10 +1323,13 @@ unsafe fn write_stgmedium_to_file(
                 return Err("Empty HGLOBAL".to_string());
             }
             let alloc_size = GlobalSize(hmem);
-            let len = match expected_size {
-                Some(exp) if (exp as usize) <= alloc_size => exp as usize,
-                _ => alloc_size,
-            };
+            let len = expected_size
+                .and_then(|exp| usize::try_from(exp).ok())
+                .filter(|&n| n <= alloc_size)
+                .unwrap_or(alloc_size);
+            if len == 0 {
+                return std::fs::write(dest_path, []).map_err(|e| e.to_string());
+            }
             let ptr = GlobalLock(hmem) as *const u8;
             if ptr.is_null() {
                 return Err("GlobalLock failed".to_string());

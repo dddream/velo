@@ -2,12 +2,15 @@ use crate::fs::ops::generate_unique_path;
 use crate::win::{from_wide_null, to_wide_null};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    KEY_READ, REG_SZ,
+    KEY_READ, REG_EXPAND_SZ, REG_SZ,
 };
+
+static LISTFILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -58,11 +61,11 @@ fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
             null_mut(),
             &mut byte_len,
         );
-        if q1 != 0 || byte_len == 0 || reg_type != REG_SZ {
+        if q1 != 0 || byte_len == 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
             RegCloseKey(hkey);
             return None;
         }
-        let mut buf = vec![0u16; (byte_len as usize + 1) / 2 + 1];
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2) + 1];
         let q2 = RegQueryValueExW(
             hkey,
             val_w.as_ptr(),
@@ -87,6 +90,10 @@ fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
 fn find_in_path(exe_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
+        // Skip UNC shares in %PATH% so dead corporate VPN paths never hang startup
+        if dir.to_string_lossy().starts_with(r"\\") {
+            continue;
+        }
         let cand = dir.join(exe_name);
         if cand.is_file() {
             return Some(cand);
@@ -216,12 +223,7 @@ pub fn detect_ffmpeg() -> Option<PathBuf> {
         candidates.push(PathBuf::from(&profile).join(r"scoop\shims\ffmpeg.exe"));
         candidates.push(PathBuf::from(&profile).join(r"scoop\apps\ffmpeg\current\bin\ffmpeg.exe"));
     }
-    for cand in candidates {
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    candidates.into_iter().find(|cand| cand.is_file())
 }
 
 pub fn ext_lower(path: &Path) -> String {
@@ -321,16 +323,44 @@ pub fn archive_extract_stem(path: &Path) -> String {
         .and_then(|n| n.to_str())
         .unwrap_or("extracted");
     let low = name.to_ascii_lowercase();
-    for compound in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".7z.001", ".zip.001"] {
+    let candidate = [
+        ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".7z.001", ".zip.001",
+    ]
+    .iter()
+    .find_map(|compound| {
         if low.ends_with(compound) && name.len() > compound.len() {
-            return name[..name.len() - compound.len()].to_string();
+            Some(name[..name.len() - compound.len()].to_string())
+        } else {
+            None
         }
+    })
+    .unwrap_or_else(|| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("extracted")
+            .to_string()
+    });
+    let cleaned = candidate.trim().trim_end_matches('.');
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "extracted".to_string()
+    } else {
+        cleaned.to_string()
     }
-    path.file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("extracted")
-        .to_string()
+}
+
+/// Formats `-o<dir>` safely for 7-Zip's command-line parser, avoiding trailing `\` escaping `"`
+/// on drive roots (`C:\` -> `C:\.`) or directories with spaces.
+fn format_7z_output_arg(dir: &Path) -> String {
+    let mut s = dir.to_string_lossy().into_owned();
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if s.ends_with('\\') {
+        format!("-o{}.", s)
+    } else {
+        format!("-o{}", s)
+    }
 }
 
 pub fn extract_with_7zip(
@@ -339,21 +369,27 @@ pub fn extract_with_7zip(
     dest_dir: &Path,
     into_subdir: bool,
 ) -> Result<PathBuf, String> {
+    let mut created_subdir = false;
     let target_dir = if into_subdir {
         let sub = dest_dir.join(archive_extract_stem(archive));
-        std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+        if !sub.exists() {
+            std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
+            created_subdir = true;
+        }
         sub
     } else {
         dest_dir.to_path_buf()
     };
 
     let mut cmd = Command::new(&bin.path);
-    cmd.arg("x")
-        .arg(archive)
-        .arg(format!("-o{}", target_dir.to_string_lossy()));
+    cmd.arg("x").arg(archive).arg(format_7z_output_arg(&target_dir));
     if !bin.is_gui {
-        // Non-interactive CLI mode: auto-rename collisions & hide console flash
-        cmd.arg("-aou").creation_flags(CREATE_NO_WINDOW);
+        // Non-interactive CLI mode: auto-rename collisions, never block stdin on encrypted archives
+        cmd.arg("-y")
+            .arg("-p")
+            .arg("-aou")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
     }
 
     let status = cmd
@@ -362,8 +398,18 @@ pub fn extract_with_7zip(
     // 7-Zip exit codes: 0 = OK, 1 = Warning (non-fatal), 255 = User cancelled
     match status.code() {
         Some(0) | Some(1) => Ok(target_dir),
-        Some(255) => Err("已取消解壓縮".to_string()),
-        code => Err(format!("7-Zip 解壓縮失敗 (code {:?})", code)),
+        Some(255) => {
+            if created_subdir {
+                let _ = std::fs::remove_dir(&target_dir);
+            }
+            Err("已取消解壓縮".to_string())
+        }
+        code => {
+            if created_subdir {
+                let _ = std::fs::remove_dir(&target_dir);
+            }
+            Err(format!("7-Zip 解壓縮失敗 (code {:?})", code))
+        }
     }
 }
 
@@ -399,20 +445,48 @@ pub fn compress_with_7zip(
         raw_out
     };
 
+    // Spill large selections (> 12 KB command line) into a UTF-8 @listfile to avoid
+    // Win32 CreateProcessW's 32,767-character command line limit.
+    let total_arg_chars: usize = sources.iter().map(|p| p.as_os_str().len() + 3).sum();
+    let mut temp_listfile: Option<PathBuf> = None;
+
     let mut cmd = Command::new(&bin.path);
     cmd.arg("a")
         .arg(if as_7z { "-t7z" } else { "-tzip" })
         .arg(&out_archive);
-    for src in sources {
-        cmd.arg(src);
+    if total_arg_chars > 12_000 {
+        let seq = LISTFILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let lf = std::env::temp_dir().join(format!(
+            "velo_7z_list_{}_{}.txt",
+            std::process::id(),
+            seq
+        ));
+        let mut body = String::with_capacity(total_arg_chars);
+        for src in sources {
+            body.push_str(&src.to_string_lossy());
+            body.push('\n');
+        }
+        std::fs::write(&lf, body.as_bytes()).map_err(|e| format!("建立清單檔失敗: {}", e))?;
+        cmd.arg("-scsUTF-8").arg(format!("@{}", lf.to_string_lossy()));
+        temp_listfile = Some(lf);
+    } else {
+        for src in sources {
+            cmd.arg(src);
+        }
     }
     if !bin.is_gui {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.arg("-y")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
     }
 
-    let status = cmd
+    let status_res = cmd
         .status()
-        .map_err(|e| format!("無法啟動 7-Zip: {}", e))?;
+        .map_err(|e| format!("無法啟動 7-Zip: {}", e));
+    if let Some(lf) = temp_listfile {
+        let _ = std::fs::remove_file(lf);
+    }
+    let status = status_res?;
     match status.code() {
         Some(0) | Some(1) => Ok(out_archive),
         Some(255) => Err("已取消壓縮".to_string()),
@@ -837,6 +911,7 @@ pub fn convert_video_with_ffmpeg(
     let args = build_ffmpeg_video_args(src, &dst, opts);
     let output = Command::new(ffmpeg)
         .args(&args)
+        .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("無法執行 ffmpeg: {}", e))?;
@@ -863,6 +938,7 @@ pub fn encode_png_to_webp_with_ffmpeg(
         .arg(src_png)
         .args(["-c:v", "libwebp", "-quality", &q.to_string()])
         .arg(dst_webp)
+        .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("無法執行 ffmpeg: {}", e))?;
@@ -870,6 +946,7 @@ pub fn encode_png_to_webp_with_ffmpeg(
     if output.status.success() {
         Ok(())
     } else {
+        let _ = std::fs::remove_file(dst_webp);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(stderr.lines().last().unwrap_or("WebP 編碼失敗").to_string())
     }
@@ -900,6 +977,7 @@ pub fn encode_png_to_avif_with_ffmpeg(
             "yuv420p",
         ])
         .arg(dst_avif)
+        .stdin(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("無法執行 ffmpeg: {}", e))?;
@@ -907,6 +985,7 @@ pub fn encode_png_to_avif_with_ffmpeg(
     if output.status.success() {
         Ok(())
     } else {
+        let _ = std::fs::remove_file(dst_avif);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(stderr.lines().last().unwrap_or("AVIF 編碼失敗").to_string())
     }

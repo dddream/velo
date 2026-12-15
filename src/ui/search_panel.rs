@@ -127,7 +127,7 @@ impl SearchPanelState {
                         self.elapsed_ms = elapsed_ms;
                         self.truncated = truncated;
                         self.is_searching = false;
-                        self.hits.sort_unstable_by(|a, b| b.score.cmp(&a.score));
+                        self.hits.sort_unstable_by_key(|a| std::cmp::Reverse(a.score));
                     }
                 }
             }
@@ -146,6 +146,11 @@ pub fn show_search_panel(
     state.poll_events();
 
     if !state.open {
+        return;
+    }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        state.open = false;
+        state.stop();
         return;
     }
 

@@ -2,6 +2,8 @@ use crate::win::{from_wide_null, to_wide_null};
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -61,7 +63,7 @@ fn read_reg_sz(subkey: &str, value_name: &str) -> Option<String> {
             RegCloseKey(hkey);
             return None;
         }
-        let mut buf = vec![0u16; (byte_len as usize + 1) / 2 + 1];
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2) + 1];
         let q2 = RegQueryValueExW(
             hkey,
             val_w.as_ptr(),
@@ -187,12 +189,33 @@ pub fn restore_windows_default_file_manager() -> Result<(), String> {
         let base_w = to_wide_null(base);
         unsafe {
             let mut hkey: HKEY = null_mut();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, base_w.as_ptr(), 0, KEY_WRITE, &mut hkey) == 0 {
-                if cur_default.eq_ignore_ascii_case(VERB_NAME) {
-                    let _ = RegDeleteValueW(hkey, empty_w.as_ptr());
+            let rc = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                base_w.as_ptr(),
+                0,
+                KEY_READ | KEY_WRITE | DELETE,
+                &mut hkey,
+            );
+            if rc == ERROR_FILE_NOT_FOUND {
+                continue;
+            }
+            if rc != 0 {
+                return Err(format!("RegOpenKeyExW({}) failed ({})", base, rc));
+            }
+            let mut first_err: Option<String> = None;
+            if cur_default.eq_ignore_ascii_case(VERB_NAME) {
+                let d_rc = RegDeleteValueW(hkey, empty_w.as_ptr());
+                if d_rc != 0 && d_rc != ERROR_FILE_NOT_FOUND {
+                    first_err = Some(format!("RegDeleteValueW({}) failed ({})", base, d_rc));
                 }
-                let _ = RegDeleteTreeW(hkey, verb_w.as_ptr());
-                RegCloseKey(hkey);
+            }
+            let t_rc = RegDeleteTreeW(hkey, verb_w.as_ptr());
+            RegCloseKey(hkey);
+            if t_rc != 0 && t_rc != ERROR_FILE_NOT_FOUND && first_err.is_none() {
+                first_err = Some(format!("RegDeleteTreeW({}) failed ({})", base, t_rc));
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
     }

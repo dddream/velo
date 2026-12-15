@@ -138,7 +138,10 @@ impl UndoStack {
 
         let res = match &entry {
             UndoEntry::Rename { old_path, new_path } => {
-                if old_path.exists() {
+                let same_icase = old_path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&new_path.to_string_lossy());
+                if !same_icase && old_path.exists() {
                     Err(format!("無法復原：目標「{}」已存在", old_path.display()))
                 } else {
                     fs::rename(new_path, old_path).map_err(|e| format!("復原重命名失敗: {}", e))
@@ -208,7 +211,10 @@ impl UndoStack {
 
         let res = match &entry {
             UndoEntry::Rename { old_path, new_path } => {
-                if new_path.exists() {
+                let same_icase = old_path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&new_path.to_string_lossy());
+                if !same_icase && new_path.exists() {
                     Err(format!("無法重做：目標「{}」已存在", new_path.display()))
                 } else {
                     fs::rename(old_path, new_path).map_err(|e| format!("重做重命名失敗: {}", e))
@@ -233,11 +239,12 @@ impl UndoStack {
             UndoEntry::CreateDir { path } => {
                 fs::create_dir(path).map_err(|e| format!("重做新建資料夾失敗: {}", e))
             }
-            UndoEntry::CreateFile { path } => {
-                fs::File::create(path)
-                    .map(|_| ())
-                    .map_err(|e| format!("重做新建檔案失敗: {}", e))
-            }
+            UndoEntry::CreateFile { path } => fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(|_| ())
+                .map_err(|e| format!("重做新建檔案失敗: {}", e)),
             UndoEntry::FastRecycle { records } => {
                 for rec in records {
                     re_recycle(rec)?;
@@ -256,16 +263,26 @@ impl UndoStack {
     }
 }
 
-fn two_phase_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+/// Safe, collision-free two-phase rename shared by Batch Rename and Undo/Redo.
+/// Phase 1 moves all sources to unique sibling temp paths; Phase 2 verifies non-existence
+/// before moving to targets. If Phase 2 fails mid-way on an overlapping cycle/chain,
+/// rollback first returns all finalized items back to their unique temp paths before
+/// restoring every temp path back to its original path (guaranteeing zero data loss).
+pub fn two_phase_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
 
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(pairs.len());
     for (idx, (from, to)) in pairs.iter().enumerate() {
         let parent = from.parent().unwrap_or_else(|| Path::new(""));
-        let tmp = parent.join(format!(".velo_tmp_undo_{}_{}", stamp, idx));
+        let tmp = parent.join(format!(".velo_tmp_ren_{}_{}_{}_{}", pid, seq, stamp, idx));
         if let Err(e) = fs::rename(from, &tmp) {
             for (orig, t, _) in staged.into_iter().rev() {
                 let _ = fs::rename(&t, &orig);
@@ -275,20 +292,33 @@ fn two_phase_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
         staged.push((from.clone(), tmp, to.clone()));
     }
 
-    let mut done: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
-    for (orig, tmp, target) in &staged {
-        if let Err(e) = fs::rename(tmp, target) {
-            for (o, f) in done.into_iter().rev() {
-                let _ = fs::rename(&f, &o);
+    let mut finalized_indices: Vec<usize> = Vec::with_capacity(staged.len());
+    for (i, (_, tmp, target)) in staged.iter().enumerate() {
+        // Refuse silent overwrite if an external process created `target` concurrently
+        let err_msg = if fs::symlink_metadata(target).is_ok() {
+            Some(format!("目標檔案已存在 ({})", target.display()))
+        } else {
+            fs::rename(tmp, target)
+                .err()
+                .map(|e| format!("寫入目標名稱失敗 ({}): {}", target.display(), e))
+        };
+
+        if let Some(msg) = err_msg {
+            // Step 1: Move all already-finalized targets back to their unique temp names
+            // so overlapping chains (1->2, 2->3) never overwrite each other during rollback!
+            for &fi in finalized_indices.iter().rev() {
+                let (_, ref f_tmp, ref f_target) = staged[fi];
+                let _ = fs::rename(f_target, f_tmp);
             }
-            for (o, t, _) in &staged {
-                if t.exists() {
-                    let _ = fs::rename(t, o);
+            // Step 2: Restore all temp names back to original paths
+            for (orig, t, _) in staged.iter().rev() {
+                if fs::symlink_metadata(t).is_ok() {
+                    let _ = fs::rename(t, orig);
                 }
             }
-            return Err(format!("寫入目標名稱失敗 ({}): {}", target.display(), e));
+            return Err(msg);
         }
-        done.push((orig.clone(), target.clone()));
+        finalized_indices.push(i);
     }
     Ok(())
 }
@@ -349,6 +379,41 @@ mod tests {
         fs::write(&f, b"important").unwrap();
         assert!(stack.undo().is_err());
         assert!(f.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_two_phase_rename_rolls_back_losslessly_on_existing_target() {
+        let dir = std::env::temp_dir().join("velo_test_two_phase_rollback");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        let existing = dir.join("existing.txt");
+        fs::write(&a, b"A").unwrap();
+        fs::write(&b, b"B").unwrap();
+        fs::write(&existing, b"DO_NOT_OVERWRITE").unwrap();
+
+        // Pair 1 moves a -> new_a (succeeds), Pair 2 collides with `existing` (must fail + rollback pair 1)
+        let pairs = vec![
+            (a.clone(), dir.join("new_a.txt")),
+            (b.clone(), existing.clone()),
+        ];
+        assert!(two_phase_rename_pairs(&pairs).is_err());
+
+        // Everything must be restored identically, with zero temp files left behind
+        assert_eq!(fs::read_to_string(&a).unwrap(), "A");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "B");
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "DO_NOT_OVERWRITE");
+        assert!(!dir.join("new_a.txt").exists());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".__velo_tmp_"))
+            .collect();
+        assert!(leftovers.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -6,7 +6,7 @@ use crate::fs::dir_cache::DirCache;
 use crate::fs::dir_size::DirSizeCache;
 use crate::fs::git_info::detect_git_branch;
 use crate::fs::media_convert::convert_and_resize_image;
-use crate::fs::ops::{FileOpsEngine, OpKind, OpStatus};
+use crate::fs::ops::{FileOpsEngine, OpKind};
 use crate::fs::scanner::{spawn_dir_scan, ScanEvent};
 use crate::fs::thumbnails::ThumbnailCache;
 use crate::fs::undo::{UndoEntry, UndoStack};
@@ -16,7 +16,8 @@ use crate::fs::view_worker::{
 use crate::fs::watcher::{DirWatcher, WatchEvent};
 use crate::i18n;
 use crate::model::{
-    path_display_name, DriveInfo, PaneId, SortColumn, SortOrder, SortSpec, TagColor, ViewMode,
+    is_same_or_subpath, path_display_name, DriveInfo, PaneId, SortColumn, SortOrder, SortSpec,
+    TagColor, ViewMode,
 };
 use crate::ui::batch_rename_ui::{show_batch_rename_modal, BatchRenameModalState};
 use crate::ui::command_palette::{show_command_palette, CommandPaletteState};
@@ -36,7 +37,7 @@ use crate::ui::task_queue_ui::{
 };
 use crate::ui::theme::{apply_theme, Palette};
 use crate::ui::toolbar::{show_toolbar, ToolbarState};
-use crate::ui::{AppAction, DragState};
+use crate::ui::{AppAction, DragState, TransferMode};
 use crate::win;
 use crate::win::default_fm::{
     query_default_file_manager_status, restore_windows_default_file_manager,
@@ -65,6 +66,7 @@ struct Toast {
 
 struct RightDragMenuState {
     sources: Vec<PathBuf>,
+    archives: Vec<PathBuf>,
     dest_dir: PathBuf,
     pos: egui::Pos2,
     opened_at: Instant,
@@ -84,7 +86,8 @@ pub struct VeloApp {
     drives_tx: Sender<DriveProbeUpdate>,
     drives_rx: Receiver<DriveProbeUpdate>,
     drives_in_flight: Arc<Mutex<HashSet<String>>>,
-    last_watch_refresh: Instant,
+    last_watch_refresh: Option<Instant>,
+    last_drive_refresh: Option<Instant>,
     pending_watch_dirs: Vec<PathBuf>,
     dir_cache: DirCache,
     dir_sizes: DirSizeCache,
@@ -99,11 +102,12 @@ pub struct VeloApp {
 
     whale_mode: bool,
     saved_sort_before_whale: Option<SortSpec>,
-    last_whale_resort: Instant,
+    last_whale_resort: Option<Instant>,
     whale_last_size_gen: u64,
-    last_wheel_view_change: Instant,
+    last_wheel_view_change: Option<Instant>,
+    last_scan_rebuild: [Option<Instant>; 2],
 
-    preload_candidate: Option<(PathBuf, Instant)>,
+    preload_candidate: Option<(PathBuf, Instant, bool)>,
     tag_modal: Option<TagColor>,
 
     scan_tx: Sender<ScanEvent>,
@@ -145,10 +149,13 @@ pub struct VeloApp {
 impl VeloApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        config: AppConfig,
+        mut config: AppConfig,
         config_path: PathBuf,
         initial_target: Option<LaunchTarget>,
     ) -> Self {
+        if !config.dual_pane {
+            config.active_pane = PaneId::Left;
+        }
         win::fonts::configure_windows_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, config.theme);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -246,7 +253,8 @@ impl VeloApp {
             drives_tx,
             drives_rx,
             drives_in_flight,
-            last_watch_refresh: Instant::now() - Duration::from_secs(5),
+            last_watch_refresh: None,
+            last_drive_refresh: None,
             pending_watch_dirs: Vec::new(),
             dir_cache: DirCache::new(),
             dir_sizes: DirSizeCache::new(),
@@ -259,9 +267,10 @@ impl VeloApp {
             diff_result: DualDiffResult::default(),
             whale_mode: false,
             saved_sort_before_whale: None,
-            last_whale_resort: Instant::now(),
+            last_whale_resort: None,
             whale_last_size_gen: 0,
-            last_wheel_view_change: Instant::now() - Duration::from_secs(5),
+            last_wheel_view_change: None,
+            last_scan_rebuild: [None, None],
             preload_candidate: None,
             tag_modal: None,
             scan_tx,
@@ -347,7 +356,7 @@ impl VeloApp {
         if !missing_dirs.is_empty() {
             self.dir_sizes.compute_dirs(missing_dirs, ctx.clone());
         }
-        self.last_whale_resort = Instant::now();
+        self.last_whale_resort = Some(Instant::now());
         self.rebuild_active_view(pane, ctx);
     }
 
@@ -355,6 +364,7 @@ impl VeloApp {
     /// Stage 2: queries labels & free space off the UI thread with isolated per-drive workers for
     /// removable/network shares so an offline NAS/VPN drive can never hide C:\ or D:\.
     fn refresh_drives_async(&mut self, ctx: &egui::Context) {
+        self.last_drive_refresh = Some(Instant::now());
         let fast = win::drives::list_drives_fast(&self.drives);
         self.drives = fast.iter().map(|(d, _)| d.clone()).collect();
         let targets: Vec<(String, u32)> = fast
@@ -371,23 +381,19 @@ impl VeloApp {
 
     fn release_watchers_under(&mut self, targets: &[PathBuf]) {
         let should_release = |watched: &Path| {
-            let w_low = watched.to_string_lossy().to_ascii_lowercase();
-            targets.iter().any(|t| {
-                let t_low = t.to_string_lossy().to_ascii_lowercase();
-                w_low == t_low || w_low.starts_with(&format!("{}\\", t_low))
-            })
+            targets.iter().any(|t| is_same_or_subpath(watched, t))
         };
         if self
             .left_watcher
             .as_ref()
-            .map_or(false, |w| should_release(w.watched_dir()))
+            .is_some_and(|w| should_release(w.watched_dir()))
         {
             self.left_watcher = None;
         }
         if self
             .right_watcher
             .as_ref()
-            .map_or(false, |w| should_release(w.watched_dir()))
+            .is_some_and(|w| should_release(w.watched_dir()))
         {
             self.right_watcher = None;
         }
@@ -442,6 +448,7 @@ impl VeloApp {
             PaneId::Right => self.right_pane.active_mut(),
         };
         tab.sort.dirs_first = dirs_first;
+        tab.view_dirty = false;
 
         if let Some(prev) = tab.view_cancel.take() {
             prev.store(true, Ordering::SeqCst);
@@ -609,16 +616,16 @@ impl VeloApp {
         select_item: Option<PathBuf>,
         push_history: bool,
         ctx: &egui::Context,
-    ) {
+    ) -> bool {
         if !target.exists() {
             self.set_toast(format!("Not found: {}", target.display()), true);
-            return;
+            return false;
         }
         if !target.is_dir() {
             if let Err(e) = win::shell::open_with_default(&target) {
                 self.set_toast(e, true);
             }
-            return;
+            return false;
         }
 
         {
@@ -638,6 +645,8 @@ impl VeloApp {
                 tab.selected.clear();
                 tab.cursor_row = None;
                 tab.anchor_row = None;
+                tab.clear_interaction_state();
+                tab.mark_selection_changed();
             }
             tab.pending_select = select_item;
         }
@@ -655,29 +664,41 @@ impl VeloApp {
                 order: SortOrder::Desc,
                 dirs_first: false,
             };
-            self.last_whale_resort = Instant::now() - Duration::from_secs(5);
+            self.last_whale_resort = None;
         }
+        true
     }
 
     /// Yazi-style lookahead preload: if user highlights a folder for >= 120 ms, quietly preload
     /// its contents into DirCache so Enter / double-click opens it instantaneously.
-    fn tick_lookahead_preload(&mut self) {
-        let active = self.pane(self.config.active_pane).active();
-        let selected_dir = active
+    fn tick_lookahead_preload(&mut self, ctx: &egui::Context) {
+        let active_pane = match self.config.active_pane {
+            PaneId::Left => &self.left_pane,
+            PaneId::Right => &self.right_pane,
+        };
+        let selected_dir: Option<&Path> = active_pane
+            .active()
             .primary_selected_entry()
             .filter(|e| e.is_dir && !e.is_symlink)
-            .map(|e| e.path.clone());
+            .map(|e| e.path.as_path());
 
         match selected_dir {
-            Some(dir) => match &self.preload_candidate {
-                Some((prev_dir, since)) if prev_dir == &dir => {
-                    if since.elapsed() >= Duration::from_millis(120) {
-                        self.dir_cache.preload_async(dir);
-                        self.preload_candidate = None;
+            Some(dir) => match &mut self.preload_candidate {
+                Some((prev_dir, since, triggered)) if prev_dir.as_path() == dir => {
+                    if !*triggered {
+                        let elapsed = since.elapsed();
+                        let delay = Duration::from_millis(120);
+                        if elapsed >= delay {
+                            *triggered = true;
+                            self.dir_cache.preload_async(prev_dir.clone());
+                        } else {
+                            ctx.request_repaint_after(delay.saturating_sub(elapsed));
+                        }
                     }
                 }
                 _ => {
-                    self.preload_candidate = Some((dir, Instant::now()));
+                    self.preload_candidate = Some((dir.to_path_buf(), Instant::now(), false));
+                    ctx.request_repaint_after(Duration::from_millis(120));
                 }
             },
             None => {
@@ -706,16 +727,30 @@ impl VeloApp {
                         PaneId::Left => &mut self.left_pane,
                         PaneId::Right => &mut self.right_pane,
                     };
+                    let active_tab_id = p.active().id;
                     if let Some(tab) = p.tabs.iter_mut().find(|t| t.id == tab_id && t.scan_gen == gen)
                     {
                         if tab.from_cache && fresh_started.insert((pane, tab_id, gen)) {
                             tab.entries = Arc::new(entries);
+                            tab.visible_indices.clear();
                             tab.from_cache = false;
                         } else {
                             Arc::make_mut(&mut tab.entries).append(&mut entries);
                         }
-                        if p.active().id == tab_id {
-                            panes_to_rebuild[if pane == PaneId::Left { 0 } else { 1 }] = true;
+                        if active_tab_id == tab_id {
+                            let idx = if pane == PaneId::Left { 0 } else { 1 };
+                            if tab.entries.len() <= OFF_THREAD_THRESHOLD
+                                || self.last_scan_rebuild[idx]
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(350))
+                            {
+                                panes_to_rebuild[idx] = true;
+                                self.last_scan_rebuild[idx] = Some(Instant::now());
+                            } else {
+                                tab.view_dirty = true;
+                                ctx.request_repaint_after(Duration::from_millis(350));
+                            }
+                        } else {
+                            tab.view_dirty = true;
                         }
                     }
                 }
@@ -729,11 +764,14 @@ impl VeloApp {
                         PaneId::Left => &mut self.left_pane,
                         PaneId::Right => &mut self.right_pane,
                     };
+                    let active_tab_id = p.active().id;
                     if let Some(tab) = p.tabs.iter_mut().find(|t| t.id == tab_id && t.scan_gen == gen)
                     {
                         if tab.from_cache && !fresh_started.contains(&(pane, tab_id, gen)) {
                             // Fresh scan returned 0 items (directory became empty)
                             tab.entries = Arc::new(Vec::new());
+                            tab.visible_indices.clear();
+                            tab.from_cache = false;
                         }
                         tab.is_loading = false;
                         tab.last_scan_ms = elapsed_ms;
@@ -742,12 +780,16 @@ impl VeloApp {
                             self.dir_cache
                                 .put(&tab.current_dir, Arc::clone(&tab.entries));
                         }
-                        if p.active().id == tab_id {
-                            panes_to_rebuild[if pane == PaneId::Left { 0 } else { 1 }] = true;
+                        if active_tab_id == tab_id {
+                            let idx = if pane == PaneId::Left { 0 } else { 1 };
+                            panes_to_rebuild[idx] = true;
+                            self.last_scan_rebuild[idx] = None;
                             if self.whale_mode && pane == self.config.active_pane {
                                 whale_scan_finished_pane = Some(pane);
                             }
                             diff_dirty = true;
+                        } else {
+                            tab.view_dirty = true;
                         }
                     }
                 }
@@ -788,11 +830,13 @@ impl VeloApp {
         if self.whale_mode {
             let size_gen = self.dir_sizes.completed_gen();
             if size_gen != self.whale_last_size_gen {
-                if self.last_whale_resort.elapsed() >= Duration::from_millis(220)
+                if self
+                    .last_whale_resort
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(220))
                     || !self.dir_sizes.has_computing()
                 {
                     self.whale_last_size_gen = size_gen;
-                    self.last_whale_resort = Instant::now();
+                    self.last_whale_resort = Some(Instant::now());
                     let active = self.config.active_pane;
                     let idx = if active == PaneId::Left { 0 } else { 1 };
                     panes_to_rebuild[idx] = true;
@@ -875,8 +919,12 @@ impl VeloApp {
             } else {
                 Duration::from_millis(300)
             };
-            if had_op_completion || self.last_watch_refresh.elapsed() >= min_gap {
-                self.last_watch_refresh = Instant::now();
+            if had_op_completion
+                || self
+                    .last_watch_refresh
+                    .is_none_or(|t| t.elapsed() >= min_gap)
+            {
+                self.last_watch_refresh = Some(Instant::now());
                 for d in self.pending_watch_dirs.drain(..) {
                     if !immediate_refresh_dirs.iter().any(|x| x == &d) {
                         immediate_refresh_dirs.push(d);
@@ -892,7 +940,13 @@ impl VeloApp {
             if had_op_completion && !self.shelf.items.is_empty() {
                 self.shelf.retain_existing();
             }
-            self.refresh_drives_async(ctx);
+            if had_op_completion
+                || self
+                    .last_drive_refresh
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                self.refresh_drives_async(ctx);
+            }
         }
 
         if self.last_clip_check.elapsed() >= Duration::from_millis(600) {
@@ -901,21 +955,30 @@ impl VeloApp {
         }
 
         self.thumbnails.poll_ready(ctx);
-        self.tick_lookahead_preload();
+        self.tick_lookahead_preload(ctx);
     }
 
-    fn handle_keyboard(&mut self, ctx: &egui::Context, actions: &mut Vec<AppAction>) {
+    fn handle_keyboard(
+        &mut self,
+        ctx: &egui::Context,
+        has_active_conflict: bool,
+        actions: &mut Vec<AppAction>,
+    ) {
         let active_pane = self.config.active_pane;
+        let blocking_modal_open = self.task_ui.confirm_fast_delete.is_some()
+            || self.task_ui.new_item_modal.is_some()
+            || self.batch_rename.open
+            || self.media_modal.open
+            || has_active_conflict;
         let other_modal_open = self.command_palette.open
             || self.drive_switcher.open
             || self.quick_look.open
             || self.dedup_modal.open
             || self.search_panel.open
-            || self.batch_rename.open
             || self.settings_modal.open
             || self.tag_modal.is_some()
-            || self.task_ui.confirm_fast_delete.is_some()
-            || self.task_ui.new_item_modal.is_some();
+            || self.right_drag_menu.is_some()
+            || blocking_modal_open;
 
         let (ctrl, shift, alt) = ctx.input(|i| {
             (
@@ -942,14 +1005,14 @@ impl VeloApp {
 
         let modal_open = other_modal_open || self.hotkey_overlay.open;
 
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::Comma)) {
+        if !blocking_modal_open && ctrl && ctx.input(|i| i.key_pressed(egui::Key::Comma)) {
             self.hotkey_overlay.open = false;
             self.drive_switcher.open = false;
             self.settings_modal.open = !self.settings_modal.open;
             return;
         }
 
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::K)) {
+        if !blocking_modal_open && ctrl && ctx.input(|i| i.key_pressed(egui::Key::K)) {
             self.hotkey_overlay.open = false;
             self.drive_switcher.open = false;
             if self.command_palette.open {
@@ -961,7 +1024,8 @@ impl VeloApp {
         }
 
         // Quick Drive Switcher (Alt+D or Alt+F1): press drive letter to jump instantly
-        if alt
+        if !blocking_modal_open
+            && alt
             && !ctrl
             && !ctx.wants_keyboard_input()
             && !self.toolbar.editing_path
@@ -981,6 +1045,18 @@ impl VeloApp {
             return;
         }
 
+        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::L)) {
+            let dir = self.pane(active_pane).active().current_dir.clone();
+            self.toolbar.editing_path = true;
+            self.toolbar.path_input = dir.to_string_lossy().into_owned();
+            self.toolbar.request_focus_path = true;
+            return;
+        }
+
+        if ctx.wants_keyboard_input() || self.toolbar.editing_path {
+            return;
+        }
+
         if ctrl && shift && ctx.input(|i| i.key_pressed(egui::Key::F)) {
             let dir = self.pane(active_pane).active().current_dir.clone();
             actions.push(AppAction::OpenDedupModal(dir));
@@ -989,13 +1065,6 @@ impl VeloApp {
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
             let dir = self.pane(active_pane).active().current_dir.clone();
             actions.push(AppAction::OpenSearchPanel(Some(dir)));
-            return;
-        }
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::L)) {
-            let dir = self.pane(active_pane).active().current_dir.clone();
-            self.toolbar.editing_path = true;
-            self.toolbar.path_input = dir.to_string_lossy().into_owned();
-            self.toolbar.request_focus_path = true;
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::F3)) {
@@ -1031,7 +1100,9 @@ impl VeloApp {
         // Ctrl + Mouse Wheel smooth View Mode zoom (Details <-> List <-> Medium <-> Large)
         if ctrl
             && !alt
-            && self.last_wheel_view_change.elapsed() >= Duration::from_millis(160)
+            && self
+                .last_wheel_view_change
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(160))
         {
             let wheel_dir = ctx.input(|i| {
                 for ev in &i.events {
@@ -1061,7 +1132,7 @@ impl VeloApp {
                     cur_vm.zoom_out()
                 };
                 if next != cur_vm {
-                    self.last_wheel_view_change = Instant::now();
+                    self.last_wheel_view_change = Some(Instant::now());
                     actions.push(AppAction::SetViewMode(next));
                     return;
                 }
@@ -1163,10 +1234,6 @@ impl VeloApp {
             return;
         }
 
-        if ctx.wants_keyboard_input() || self.toolbar.editing_path {
-            return;
-        }
-
         if ctrl && !shift && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
             actions.push(AppAction::Undo);
             return;
@@ -1191,6 +1258,7 @@ impl VeloApp {
                     tab.selected.insert(e.path.clone());
                 }
             }
+            tab.mark_selection_changed();
             return;
         }
         if ctrl && ctx.input(|i| i.key_pressed(egui::Key::C)) {
@@ -1321,7 +1389,9 @@ impl VeloApp {
                 self.pane_mut(active_pane).active_mut().filter_query.clear();
                 actions.push(AppAction::FilterChanged(active_pane));
             } else {
-                self.pane_mut(active_pane).active_mut().selected.clear();
+                let tab = self.pane_mut(active_pane).active_mut();
+                tab.selected.clear();
+                tab.mark_selection_changed();
             }
             return;
         }
@@ -1343,6 +1413,36 @@ impl VeloApp {
                     .filter_query
                     .push_str(&clean);
                 actions.push(AppAction::FilterChanged(active_pane));
+            }
+        }
+    }
+
+    fn on_active_tab_changed(&mut self, pane: PaneId, ctx: &egui::Context) {
+        self.pane_mut(pane).renaming_tab = None;
+        self.config_dirty = true;
+        let (need_scan, view_dirty, dir) = {
+            let tab = self.pane(pane).active();
+            (
+                tab.entries.is_empty() && !tab.is_loading && tab.error.is_none(),
+                tab.view_dirty,
+                tab.current_dir.clone(),
+            )
+        };
+        if need_scan {
+            self.trigger_scan_active_tab(pane, true, ctx);
+        } else {
+            self.sync_watcher(pane, dir, ctx);
+            if self.whale_mode && pane == self.config.active_pane {
+                self.sync_whale_for_pane(pane, ctx);
+            } else if view_dirty {
+                self.rebuild_active_view(pane, ctx);
+            }
+            self.recompute_diff_if_active();
+            if self.diff_mode && self.diff_only {
+                self.rebuild_active_view(PaneId::Left, ctx);
+                if self.config.dual_pane {
+                    self.rebuild_active_view(PaneId::Right, ctx);
+                }
             }
         }
     }
@@ -1369,30 +1469,34 @@ impl VeloApp {
                 }
                 AppAction::GoBack(pane) => {
                     let target = {
-                        let tab = self.pane_mut(pane).active_mut();
+                        let tab = self.pane(pane).active();
                         if tab.history_idx > 0 {
-                            tab.history_idx -= 1;
-                            Some(tab.history[tab.history_idx].clone())
+                            let new_idx = tab.history_idx - 1;
+                            Some((new_idx, tab.history[new_idx].clone()))
                         } else {
                             None
                         }
                     };
-                    if let Some(dir) = target {
-                        self.navigate_pane(pane, dir, None, false, ctx);
+                    if let Some((new_idx, dir)) = target {
+                        if self.navigate_pane(pane, dir, None, false, ctx) {
+                            self.pane_mut(pane).active_mut().history_idx = new_idx;
+                        }
                     }
                 }
                 AppAction::GoForward(pane) => {
                     let target = {
-                        let tab = self.pane_mut(pane).active_mut();
+                        let tab = self.pane(pane).active();
                         if tab.history_idx + 1 < tab.history.len() {
-                            tab.history_idx += 1;
-                            Some(tab.history[tab.history_idx].clone())
+                            let new_idx = tab.history_idx + 1;
+                            Some((new_idx, tab.history[new_idx].clone()))
                         } else {
                             None
                         }
                     };
-                    if let Some(dir) = target {
-                        self.navigate_pane(pane, dir, None, false, ctx);
+                    if let Some((new_idx, dir)) = target {
+                        if self.navigate_pane(pane, dir, None, false, ctx) {
+                            self.pane_mut(pane).active_mut().history_idx = new_idx;
+                        }
                     }
                 }
                 AppAction::GoUp(pane) => {
@@ -1437,25 +1541,7 @@ impl VeloApp {
                         }
                     };
                     if changed {
-                        self.config_dirty = true;
-                        let need_scan = {
-                            let tab = self.pane(pane).active();
-                            tab.entries.is_empty() && !tab.is_loading && tab.error.is_none()
-                        };
-                        let dir = self.pane(pane).active().current_dir.clone();
-                        if need_scan {
-                            self.trigger_scan_active_tab(pane, true, ctx);
-                        } else {
-                            self.sync_watcher(pane, dir, ctx);
-                            if self.whale_mode && pane == self.config.active_pane {
-                                self.sync_whale_for_pane(pane, ctx);
-                            }
-                            self.recompute_diff_if_active();
-                            if self.diff_mode && self.diff_only {
-                                self.rebuild_active_view(PaneId::Left, ctx);
-                                self.rebuild_active_view(PaneId::Right, ctx);
-                            }
-                        }
+                        self.on_active_tab_changed(pane, ctx);
                     }
                 }
                 AppAction::CloseTab { pane, index } => {
@@ -1470,18 +1556,16 @@ impl VeloApp {
                                 vc.store(true, Ordering::SeqCst);
                             }
                             p.tabs.remove(index);
-                            if p.active_tab >= p.tabs.len() {
+                            if index < p.active_tab {
+                                p.active_tab -= 1;
+                            } else if p.active_tab >= p.tabs.len() {
                                 p.active_tab = p.tabs.len() - 1;
                             }
                             closed = true;
                         }
                     }
                     if closed {
-                        self.pane_mut(pane).renaming_tab = None;
-                        self.config_dirty = true;
-                        let dir = self.pane(pane).active().current_dir.clone();
-                        self.sync_watcher(pane, dir, ctx);
-                        self.recompute_diff_if_active();
+                        self.on_active_tab_changed(pane, ctx);
                     }
                 }
                 AppAction::RenameTab {
@@ -1721,17 +1805,14 @@ impl VeloApp {
                     // First release any Velo watcher or active directory handles on this drive
                     // so FSCTL_LOCK_VOLUME is never blocked by Velo itself!
                     let root_path = PathBuf::from(&root);
-                    self.release_watchers_under(&[root_path]);
-                    let root_low = root.to_ascii_lowercase();
+                    self.release_watchers_under(std::slice::from_ref(&root_path));
                     let home = default_home_dir();
                     for pane_id in [PaneId::Left, PaneId::Right] {
-                        let need_nav = self
-                            .pane(pane_id)
-                            .active()
-                            .current_dir
-                            .to_string_lossy()
-                            .to_ascii_lowercase()
-                            .starts_with(&root_low);
+                        if pane_id == PaneId::Right && !self.config.dual_pane {
+                            continue;
+                        }
+                        let need_nav =
+                            is_same_or_subpath(&self.pane(pane_id).active().current_dir, &root_path);
                         if need_nav {
                             self.navigate_pane(pane_id, home.clone(), None, true, ctx);
                         }
@@ -1804,6 +1885,7 @@ impl VeloApp {
                     if let Some(clip) = win::clipboard::read_files_from_clipboard() {
                         let dest_dir = self.pane(pane).active().current_dir.clone();
                         let kind = if clip.is_cut {
+                            self.release_watchers_under(&clip.paths);
                             OpKind::Move {
                                 sources: clip.paths,
                                 dest_dir,
@@ -1874,6 +1956,7 @@ impl VeloApp {
                     }
                     if let Some(parent) = old_path.parent() {
                         let new_path = parent.join(trimmed);
+                        self.release_watchers_under(std::slice::from_ref(&old_path));
                         match std::fs::rename(&old_path, &new_path) {
                             Ok(()) => {
                                 // Migrate tag if item was tagged
@@ -1933,7 +2016,9 @@ impl VeloApp {
                     let paths = self.pane(pane).active().selected_paths_ordered();
                     if !paths.is_empty() {
                         self.release_watchers_under(&paths);
-                        self.pane_mut(pane).active_mut().selected.clear();
+                        let tab = self.pane_mut(pane).active_mut();
+                        tab.selected.clear();
+                        tab.mark_selection_changed();
                         self.ops.enqueue(OpKind::RecycleBin { paths });
                         self.task_ui.notify_activity();
                     }
@@ -1941,7 +2026,6 @@ impl VeloApp {
                 AppAction::RequestFastDelete(pane) => {
                     let paths = self.pane(pane).active().selected_paths_ordered();
                     if !paths.is_empty() {
-                        self.release_watchers_under(&paths);
                         self.task_ui.confirm_fast_delete = Some((pane, paths));
                     }
                 }
@@ -1985,6 +2069,7 @@ impl VeloApp {
                     if !self.shelf.items.is_empty() {
                         let dest_dir = self.pane(pane).active().current_dir.clone();
                         let sources = std::mem::take(&mut self.shelf.items);
+                        self.release_watchers_under(&sources);
                         self.ops.enqueue(OpKind::Move { sources, dest_dir });
                         self.task_ui.notify_activity();
                     }
@@ -1992,6 +2077,7 @@ impl VeloApp {
                 AppAction::ShelfRecycleAll => {
                     if !self.shelf.items.is_empty() {
                         let paths = std::mem::take(&mut self.shelf.items);
+                        self.release_watchers_under(&paths);
                         self.ops.enqueue(OpKind::RecycleBin { paths });
                         self.task_ui.notify_activity();
                     }
@@ -2260,8 +2346,15 @@ impl VeloApp {
                     screen_pos,
                 } => {
                     if !sources.is_empty() {
+                        let has_7zip = self.external_tools.has_7zip();
+                        let archives: Vec<PathBuf> = sources
+                            .iter()
+                            .filter(|p| !p.is_dir() && is_extractable_path(p, has_7zip))
+                            .cloned()
+                            .collect();
                         self.right_drag_menu = Some(RightDragMenuState {
                             sources,
+                            archives,
                             dest_dir,
                             pos: screen_pos,
                             opened_at: Instant::now(),
@@ -2297,6 +2390,7 @@ impl VeloApp {
                 }
                 AppAction::RecyclePaths(paths) => {
                     if !paths.is_empty() {
+                        self.release_watchers_under(&paths);
                         self.ops.enqueue(OpKind::RecycleBin { paths });
                         self.task_ui.notify_activity();
                     }
@@ -2304,51 +2398,48 @@ impl VeloApp {
                 AppAction::DropTransfer {
                     sources,
                     dest_dir,
-                    copy,
+                    mode,
                 } => {
-                    let dest_low = dest_dir.to_string_lossy().to_ascii_lowercase();
-                    let valid: Vec<PathBuf> = sources
+                    let non_self: Vec<PathBuf> = sources
                         .into_iter()
-                        .filter(|s| {
-                            let s_low = s.to_string_lossy().to_ascii_lowercase();
-                            if s_low == dest_low || dest_low.starts_with(&format!("{}\\", s_low)) {
-                                return false;
-                            }
-                            if !copy {
-                                if let Some(parent) = s.parent() {
-                                    if parent.to_string_lossy().eq_ignore_ascii_case(&dest_low) {
-                                        return false;
-                                    }
-                                }
-                            }
-                            true
-                        })
+                        .filter(|s| !is_same_or_subpath(&dest_dir, s))
                         .collect();
-                    if !valid.is_empty() {
+                    if !non_self.is_empty() {
                         // Windows convention: cross-drive drag defaults to Copy; same-drive defaults to Move
-                        let src_drive = valid[0]
-                            .to_string_lossy()
-                            .chars()
-                            .take(2)
-                            .collect::<String>();
-                        let dst_drive = dest_dir
-                            .to_string_lossy()
-                            .chars()
-                            .take(2)
-                            .collect::<String>();
-                        let do_copy = copy || !src_drive.eq_ignore_ascii_case(&dst_drive);
-                        if do_copy {
-                            self.ops.enqueue(OpKind::Copy {
-                                sources: valid,
-                                dest_dir,
-                            });
+                        let same_volume = non_self[0].components().next() == dest_dir.components().next();
+                        let do_copy = match mode {
+                            TransferMode::ForceCopy => true,
+                            TransferMode::ForceMove => false,
+                            TransferMode::Auto => !same_volume,
+                        };
+                        let dest_low = dest_dir.to_string_lossy().to_ascii_lowercase();
+                        let valid: Vec<PathBuf> = if do_copy {
+                            non_self
                         } else {
-                            self.ops.enqueue(OpKind::Move {
-                                sources: valid,
-                                dest_dir,
-                            });
+                            non_self
+                                .into_iter()
+                                .filter(|s| {
+                                    s.parent().is_none_or(|p| {
+                                        !p.to_string_lossy().eq_ignore_ascii_case(&dest_low)
+                                    })
+                                })
+                                .collect()
+                        };
+                        if !valid.is_empty() {
+                            if do_copy {
+                                self.ops.enqueue(OpKind::Copy {
+                                    sources: valid,
+                                    dest_dir,
+                                });
+                            } else {
+                                self.release_watchers_under(&valid);
+                                self.ops.enqueue(OpKind::Move {
+                                    sources: valid,
+                                    dest_dir,
+                                });
+                            }
+                            self.task_ui.notify_activity();
                         }
-                        self.task_ui.notify_activity();
                     }
                 }
             }
@@ -2588,23 +2679,18 @@ impl eframe::App for VeloApp {
         let t = i18n::strings(self.config.language);
         let mut actions = Vec::new();
 
-        self.handle_keyboard(ctx, &mut actions);
+        let (active_ops_count, has_active_conflict) = self.ops.active_summary();
 
-        let active_ops_count = {
-            let st = self.ops.shared.lock().unwrap();
-            st.tasks
-                .iter()
-                .filter(|task| {
-                    matches!(
-                        task.status,
-                        OpStatus::Queued
-                            | OpStatus::Running
-                            | OpStatus::Paused
-                            | OpStatus::WaitingConflict
-                    )
-                })
-                .count()
-        };
+        self.handle_keyboard(ctx, has_active_conflict, &mut actions);
+
+        let screen_rect = ctx.screen_rect();
+        if screen_rect.width().is_finite()
+            && screen_rect.height().is_finite()
+            && screen_rect.width() >= 640.0
+            && screen_rect.height() >= 400.0
+        {
+            self.config.window_size = [screen_rect.width(), screen_rect.height()];
+        }
 
         let active_pane = self.config.active_pane;
         let (cur_dir, can_back, can_fwd, can_up) = {
@@ -2619,22 +2705,24 @@ impl eframe::App for VeloApp {
         let undo_label = self.undo.peek_undo_label();
         let redo_label = self.undo.peek_redo_label();
 
-        let active_view_mode = if self.whale_mode {
-            ViewMode::Details
-        } else {
-            self.config.view_mode_for(&cur_dir)
-        };
         let left_view_mode = if self.whale_mode && active_pane == PaneId::Left {
             ViewMode::Details
         } else {
             self.config
                 .view_mode_for(&self.left_pane.active().current_dir)
         };
-        let right_view_mode = if self.whale_mode && active_pane == PaneId::Right {
+        let right_view_mode = if !self.config.dual_pane {
+            left_view_mode
+        } else if self.whale_mode && active_pane == PaneId::Right {
             ViewMode::Details
         } else {
             self.config
                 .view_mode_for(&self.right_pane.active().current_dir)
+        };
+        let active_view_mode = if active_pane == PaneId::Left {
+            left_view_mode
+        } else {
+            right_view_mode
         };
 
         // Top minimalist Omnibar toolbar
@@ -2690,7 +2778,7 @@ impl eframe::App for VeloApp {
                         t,
                         &mut self.shelf,
                         active_pane,
-                        &self.drag,
+                        &mut self.drag,
                         &mut actions,
                     );
                 });
@@ -2721,7 +2809,7 @@ impl eframe::App for VeloApp {
                     &self.config.favorites,
                     &self.drives,
                     tag_counts,
-                    &self.drag,
+                    &mut self.drag,
                     &mut actions,
                 );
             });
@@ -2966,7 +3054,11 @@ impl eframe::App for VeloApp {
             });
 
         // Modals & overlays
-        let frecency = self.config.ranked_frecency_paths(18);
+        let frecency = if self.command_palette.open {
+            self.config.ranked_frecency_paths(18)
+        } else {
+            Vec::new()
+        };
         show_command_palette(
             ctx,
             &pal,
@@ -3147,7 +3239,11 @@ impl eframe::App for VeloApp {
                     actions.push(AppAction::DropTransfer {
                         sources: paths,
                         dest_dir,
-                        copy,
+                        mode: if copy {
+                            TransferMode::ForceCopy
+                        } else {
+                            TransferMode::Auto
+                        },
                     });
                 }
                 OsDropEvent::AsyncStarted { dest_dir } => {
@@ -3267,7 +3363,7 @@ impl eframe::App for VeloApp {
                 actions.push(AppAction::DropTransfer {
                     sources: os_dropped,
                     dest_dir: cur_dir.clone(),
-                    copy: true,
+                    mode: TransferMode::ForceCopy,
                 });
             }
         }
@@ -3391,12 +3487,6 @@ impl eframe::App for VeloApp {
             }
             if keep_open {
                 let has_7zip = self.external_tools.has_7zip();
-                let archives: Vec<PathBuf> = menu
-                    .sources
-                    .iter()
-                    .filter(|p| !p.is_dir() && is_extractable_path(p, has_7zip))
-                    .cloned()
-                    .collect();
                 let screen = ctx.screen_rect();
                 let clamped_pos = egui::pos2(
                     menu.pos.x.clamp(screen.left() + 8.0, (screen.right() - 230.0).max(8.0)),
@@ -3435,7 +3525,7 @@ impl eframe::App for VeloApp {
                                     actions.push(AppAction::DropTransfer {
                                         sources: menu.sources.clone(),
                                         dest_dir: menu.dest_dir.clone(),
-                                        copy: true,
+                                        mode: TransferMode::ForceCopy,
                                     });
                                     keep_open = false;
                                 }
@@ -3449,31 +3539,29 @@ impl eframe::App for VeloApp {
                                     actions.push(AppAction::DropTransfer {
                                         sources: menu.sources.clone(),
                                         dest_dir: menu.dest_dir.clone(),
-                                        copy: false,
+                                        mode: TransferMode::ForceMove,
                                     });
                                     keep_open = false;
                                 }
 
-                                if !archives.is_empty() {
+                                if !menu.archives.is_empty() {
                                     ui.separator();
                                     let here_lbl = if has_7zip {
                                         t.ctx_extract_7z_here
                                     } else {
                                         t.ctx_extract_here
                                     };
-                                    let folder_lbl = if archives.len() == 1 {
-                                        let stem = archive_extract_stem(&archives[0]);
+                                    let folder_lbl = if menu.archives.len() == 1 {
+                                        let stem = archive_extract_stem(&menu.archives[0]);
                                         if has_7zip {
-                                            format!("{} \"{}\\ \"", t.ctx_extract_7z_folder, stem)
-                                                .replace("\\ \"", "\\\"")
+                                            format!(r#"{} "{}\""#, t.ctx_extract_7z_folder, stem)
                                         } else {
-                                            format!("{} \"{}\\ \"", t.ctx_extract_folder, stem)
-                                                .replace("\\ \"", "\\\"")
+                                            format!(r#"{} "{}\""#, t.ctx_extract_folder, stem)
                                         }
                                     } else if has_7zip {
-                                        format!("{} ({})", t.ctx_extract_7z_folder, archives.len())
+                                        format!("{} ({})", t.ctx_extract_7z_folder, menu.archives.len())
                                     } else {
-                                        format!("{} ({})", t.ctx_extract_folder, archives.len())
+                                        format!("{} ({})", t.ctx_extract_folder, menu.archives.len())
                                     };
 
                                     if ui
@@ -3487,7 +3575,7 @@ impl eframe::App for VeloApp {
                                         .clicked()
                                     {
                                         actions.push(AppAction::ExtractArchives {
-                                            archives: archives.clone(),
+                                            archives: menu.archives.clone(),
                                             dest_dir: menu.dest_dir.clone(),
                                             into_subdir: false,
                                             use_7zip: has_7zip,
@@ -3505,7 +3593,7 @@ impl eframe::App for VeloApp {
                                         .clicked()
                                     {
                                         actions.push(AppAction::ExtractArchives {
-                                            archives,
+                                            archives: menu.archives.clone(),
                                             dest_dir: menu.dest_dir.clone(),
                                             into_subdir: true,
                                             use_7zip: has_7zip,
@@ -3534,7 +3622,7 @@ impl eframe::App for VeloApp {
                     && ctx.input(|i| i.pointer.any_pressed())
                     && ctx
                         .pointer_interact_pos()
-                        .map_or(true, |p| !area_resp.response.rect.contains(p));
+                        .is_none_or(|p| !area_resp.response.rect.contains(p));
                 if keep_open && !clicked_outside {
                     self.right_drag_menu = Some(menu);
                 }
@@ -3610,7 +3698,16 @@ impl eframe::App for VeloApp {
             }
         }
 
-        show_task_queue_window(ctx, &pal, t, &self.ops, &mut self.task_ui);
+        if let Some((del_pane, del_paths)) =
+            show_task_queue_window(ctx, &pal, t, &self.ops, &mut self.task_ui)
+        {
+            self.release_watchers_under(&del_paths);
+            let tab = self.pane_mut(del_pane).active_mut();
+            tab.selected.clear();
+            tab.mark_selection_changed();
+            self.ops.enqueue(OpKind::FastDelete { paths: del_paths });
+            self.task_ui.notify_activity();
+        }
         self.show_new_item_modal(ctx, &pal, t);
 
         if let Some(ref toast) = self.toast {
@@ -3641,14 +3738,33 @@ impl eframe::App for VeloApp {
 
         if !actions.is_empty() {
             self.process_actions(actions, ctx);
+            ctx.request_repaint();
         }
 
-        if self.config_dirty && self.last_config_save.elapsed() >= Duration::from_secs(2) {
-            self.save_config_now(ctx);
+        if self.config_dirty {
+            let elapsed = self.last_config_save.elapsed();
+            let interval = Duration::from_secs(2);
+            if elapsed >= interval {
+                self.save_config_now(ctx);
+            } else {
+                ctx.request_repaint_after(interval.saturating_sub(elapsed));
+            }
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.left_watcher = None;
+        self.right_watcher = None;
+        for pane in [&mut self.left_pane, &mut self.right_pane] {
+            for tab in &mut pane.tabs {
+                if let Some(c) = tab.scan_cancel.take() {
+                    c.store(true, Ordering::SeqCst);
+                }
+                if let Some(c) = tab.view_cancel.take() {
+                    c.store(true, Ordering::SeqCst);
+                }
+            }
+        }
         self.config.left_tabs = self
             .left_pane
             .tabs
@@ -3676,9 +3792,4 @@ impl eframe::App for VeloApp {
         self.ole_drop.revoke();
         self.dir_sizes.cancel_ongoing();
     }
-}
-
-#[allow(dead_code)]
-pub fn current_dir_label(path: &Path) -> String {
-    path_display_name(path)
 }

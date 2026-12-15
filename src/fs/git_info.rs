@@ -1,5 +1,13 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+fn read_small_text(path: &Path) -> Option<String> {
+    let f = File::open(path).ok()?;
+    let mut buf = String::new();
+    f.take(512).read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
 
 /// Ultra-fast (< 0.05 ms) Git branch detection by reading `.git/HEAD` directly.
 /// Never spawns `git.exe`, supports normal repos, detached HEAD, and `.git` worktree pointer files.
@@ -12,7 +20,7 @@ pub fn detect_git_branch(dir: &Path) -> Option<String> {
                 dot_git.join("HEAD")
             } else if meta.is_file() {
                 // Submodule or git worktree: `.git` contains `gitdir: <path>`
-                let text = fs::read_to_string(&dot_git).ok()?;
+                let text = read_small_text(&dot_git)?;
                 let raw = text.trim().strip_prefix("gitdir:")?.trim();
                 let resolved = PathBuf::from(raw);
                 let gitdir = if resolved.is_absolute() {
@@ -25,7 +33,7 @@ pub fn detect_git_branch(dir: &Path) -> Option<String> {
                 return None;
             };
 
-            let head = fs::read_to_string(head_path).ok()?;
+            let head = read_small_text(&head_path)?;
             return parse_git_head(&head);
         }
         cur = cur.parent()?;

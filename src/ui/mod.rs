@@ -20,29 +20,70 @@ pub mod toolbar;
 use crate::config::{GlobalHotkeyPreset, ThemeMode};
 use crate::i18n::Language;
 use crate::model::{PaneId, SortColumn, TagColor, ViewMode};
+use std::collections::HashSet;
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferMode {
+    /// Automatically Move on same volume or Copy across volumes (Explorer left-drag default).
+    Auto,
+    /// Always Copy even on the same volume (Ctrl+drag or Right-Drag -> Copy Here).
+    ForceCopy,
+    /// Always Move even across different volumes (Shift+drag or Right-Drag -> Move Here).
+    ForceMove,
+}
 
 #[derive(Default, Clone)]
 pub struct DragState {
     pub sources: Vec<PathBuf>,
+    source_keys: HashSet<String>,
     pub source_pane: Option<PaneId>,
     pub active: bool,
     pub is_right_drag: bool,
 }
 
 impl DragState {
+    pub fn start(
+        &mut self,
+        sources: Vec<PathBuf>,
+        source_pane: Option<PaneId>,
+        is_right_drag: bool,
+    ) {
+        self.source_keys.clear();
+        self.source_keys.reserve(sources.len());
+        for s in &sources {
+            self.source_keys
+                .insert(s.to_string_lossy().to_ascii_lowercase());
+        }
+        self.sources = sources;
+        self.source_pane = source_pane;
+        self.active = true;
+        self.is_right_drag = is_right_drag;
+    }
+
     pub fn clear(&mut self) {
         self.sources.clear();
+        self.source_keys.clear();
         self.source_pane = None;
         self.active = false;
         self.is_right_drag = false;
     }
 
     pub fn contains_path(&self, p: &std::path::Path) -> bool {
+        if self.source_keys.is_empty() {
+            return false;
+        }
         let low = p.to_string_lossy().to_ascii_lowercase();
-        self.sources
-            .iter()
-            .any(|s| s.to_string_lossy().to_ascii_lowercase() == low)
+        self.source_keys.contains(&low)
+    }
+
+    /// Returns true only when the specific mouse button that started this drag was released.
+    pub fn release_matched(&self, i: &eframe::egui::InputState) -> bool {
+        if self.is_right_drag {
+            i.pointer.secondary_released()
+        } else {
+            i.pointer.primary_released()
+        }
     }
 }
 
@@ -188,6 +229,6 @@ pub enum AppAction {
     DropTransfer {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
-        copy: bool,
+        mode: TransferMode,
     },
 }

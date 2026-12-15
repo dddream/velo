@@ -27,6 +27,7 @@ impl DriveSwitcherState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_drive_switcher(
     ctx: &egui::Context,
     pal: &Palette,
@@ -215,7 +216,9 @@ pub fn show_drive_switcher(
                             Sense::click(),
                         );
 
-                        if resp.hovered() {
+                        if resp.hovered()
+                            && ui.input(|i| i.pointer.delta() != Vec2::ZERO)
+                        {
                             state.selected_idx = idx;
                         }
 

@@ -1,10 +1,11 @@
-use crate::win::to_wide_null;
+use crate::win::{strip_win_long_prefix, to_wide_null};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use windows_sys::core::HRESULT;
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -14,8 +15,7 @@ use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APA
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::UI::Shell::{
     SHFileOperationW, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
-    SHFILEOPSTRUCTW,
+    FOF_WANTNUKEWARNING, FO_DELETE, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOW, SW_SHOWNORMAL};
 
@@ -66,17 +66,17 @@ pub fn open_with_dialog(path: &Path) {
 
 pub fn parse_drive_volume_device(root: &str) -> Option<String> {
     let trimmed = root.trim();
-    let first = trimmed.chars().next()?;
-    if !first.is_ascii_alphabetic() {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
         return None;
     }
-    let letter = first.to_ascii_uppercase();
+    let letter = (bytes[0] as char).to_ascii_uppercase();
     // Never allow ejecting the Windows system drive
     let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
     if sys
         .chars()
         .next()
-        .map_or(false, |c| c.eq_ignore_ascii_case(&letter))
+        .is_some_and(|c| c.eq_ignore_ascii_case(&letter))
     {
         return None;
     }
@@ -141,7 +141,7 @@ pub fn eject_drive(root: &str) -> Result<(), String> {
             return Err("裝置正在使用中，無法安全退出（請先關閉此磁碟上的檔案）".to_string());
         }
 
-        let _ = DeviceIoControl(
+        let dismounted = DeviceIoControl(
             handle,
             FSCTL_DISMOUNT_VOLUME,
             null(),
@@ -150,7 +150,11 @@ pub fn eject_drive(root: &str) -> Result<(), String> {
             0,
             &mut returned,
             null_mut(),
-        );
+        ) != 0;
+        if !dismounted {
+            CloseHandle(handle);
+            return Err("卸載磁碟失敗（請確認無程式正在存取或改用系統列安全移除硬體）".to_string());
+        }
 
         let prevent: u8 = 0; // PREVENT_MEDIA_REMOVAL { PreventMediaRemoval: FALSE }
         let _ = DeviceIoControl(
@@ -180,9 +184,9 @@ pub fn eject_drive(root: &str) -> Result<(), String> {
         if ejected {
             Ok(())
         } else {
-            // Even when IOCTL_STORAGE_EJECT_MEDIA isn't supported by some USB bridges,
-            // FSCTL_LOCK_VOLUME + FSCTL_DISMOUNT_VOLUME succeeded cleanly — report OK!
-            Ok(())
+            // Fixed USB SSD/HDD bridges often ignore IOCTL_STORAGE_EJECT_MEDIA;
+            // report clearly if media was not powered off so the user knows.
+            Err("已卸載磁區，但此 USB 外接裝置不支援軟體彈出（請從工作列「安全移除硬體」或直接拔除前確認燈號停止）".to_string())
         }
     }
 }
@@ -204,8 +208,8 @@ pub fn open_with_default(path: &Path) -> Result<(), String> {
             SW_SHOWNORMAL,
         )
     };
-    if (res as isize) <= 32 {
-        Err(format!("無法開啟項目 (ShellExecute 錯誤碼 {})", res as isize))
+    if (res as usize) <= 32 {
+        Err(format!("無法開啟項目 (ShellExecute 錯誤碼 {})", res as usize))
     } else {
         Ok(())
     }
@@ -228,8 +232,8 @@ pub fn run_as_admin(path: &Path) -> Result<(), String> {
             SW_SHOWNORMAL,
         )
     };
-    if (res as isize) <= 32 {
-        Err(format!("以系統管理員執行失敗 (錯誤碼 {})", res as isize))
+    if (res as usize) <= 32 {
+        Err(format!("以系統管理員執行失敗 (錯誤碼 {})", res as usize))
     } else {
         Ok(())
     }
@@ -262,11 +266,25 @@ fn resolve_target_dir(dir: &Path) -> &Path {
     }
 }
 
-fn find_in_path(exe_name: &str) -> bool {
+fn find_in_local_path(exe_name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&path_var).any(|p| p.join(exe_name).is_file())
+    std::env::split_paths(&path_var).any(|p| {
+        // Skip UNC network entries in %PATH% so offline VPN shares never freeze terminal launch
+        let s = p.to_string_lossy();
+        !s.starts_with(r"\\") && p.join(exe_name).is_file()
+    })
+}
+
+fn has_pwsh() -> bool {
+    static HAS_PWSH: OnceLock<bool> = OnceLock::new();
+    *HAS_PWSH.get_or_init(|| find_in_local_path("pwsh.exe"))
+}
+
+fn has_wt() -> bool {
+    static HAS_WT: OnceLock<bool> = OnceLock::new();
+    *HAS_WT.get_or_init(|| find_in_local_path("wt.exe"))
 }
 
 /// Returns a Windows Terminal `-d` safe path string, or `None` if path contains `;`
@@ -287,13 +305,13 @@ fn wt_safe_dir(target: &Path) -> Option<String> {
 /// hosted inside Windows Terminal `wt.exe` when available) in the specified directory.
 pub fn open_powershell_in(dir: &Path) -> Result<(), String> {
     let target = resolve_target_dir(dir);
-    let ps_exe = if find_in_path("pwsh.exe") {
+    let ps_exe = if has_pwsh() {
         "pwsh.exe"
     } else {
         "powershell.exe"
     };
 
-    if find_in_path("wt.exe") {
+    if has_wt() {
         if let Some(wt_dir) = wt_safe_dir(target) {
             if Command::new("wt.exe")
                 .current_dir(target)
@@ -316,16 +334,15 @@ pub fn open_powershell_in(dir: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    if ps_exe != "powershell.exe" {
-        if Command::new("powershell.exe")
+    if ps_exe != "powershell.exe"
+        && Command::new("powershell.exe")
             .current_dir(target)
             .arg("-NoExit")
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .is_ok()
-        {
-            return Ok(());
-        }
+    {
+        return Ok(());
     }
 
     Err("無法開啟 PowerShell".to_string())
@@ -336,7 +353,7 @@ pub fn open_powershell_in(dir: &Path) -> Result<(), String> {
 pub fn open_cmd_in(dir: &Path) -> Result<(), String> {
     let target = resolve_target_dir(dir);
 
-    if find_in_path("wt.exe") {
+    if has_wt() {
         if let Some(wt_dir) = wt_safe_dir(target) {
             if Command::new("wt.exe")
                 .current_dir(target)
@@ -360,16 +377,27 @@ pub fn open_cmd_in(dir: &Path) -> Result<(), String> {
 
 /// Opens Windows Explorer with the item selected (lightweight escape hatch).
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
-    let arg = format!("/select,\"{}\"", path.to_string_lossy());
-    Command::new("explorer.exe")
-        .raw_arg(arg)
-        .creation_flags(CREATE_NO_WINDOW)
+    let clean = strip_win_long_prefix(path);
+    let trimmed = clean.trim_end_matches('\\');
+    let is_drive_root =
+        trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':';
+
+    let mut cmd = Command::new("explorer.exe");
+    if is_drive_root {
+        cmd.arg(format!("{}\\", trimmed));
+    } else {
+        cmd.raw_arg(format!("/select,\"{}\"", trimmed));
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("無法開啟檔案總管: {}", e))
 }
 
 /// Moves one or more paths into the Windows Recycle Bin safely (STA COM-initialized).
+/// Uses `FOF_WANTNUKEWARNING` (without `FOF_SILENT`) so volumes without a Recycle Bin
+/// (USB flash drives, network shares, or oversized files) ALWAYS prompt the user instead of
+/// silently and permanently destroying data.
 pub fn move_to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
     if paths.is_empty() {
         return Ok(());
@@ -381,8 +409,7 @@ pub fn move_to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
 
     let mut from_buf: Vec<u16> = Vec::new();
     for p in paths {
-        let s = p.to_string_lossy();
-        let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+        let clean = strip_win_long_prefix(p);
         from_buf.extend(clean.encode_utf16());
         from_buf.push(0);
     }
@@ -393,7 +420,7 @@ pub fn move_to_recycle_bin(paths: &[PathBuf]) -> Result<(), String> {
         wFunc: FO_DELETE,
         pFrom: from_buf.as_ptr(),
         pTo: null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT) as u16,
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING) as u16,
         fAnyOperationsAborted: 0,
         hNameMappings: null_mut(),
         lpszProgressTitle: null(),

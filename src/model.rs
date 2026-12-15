@@ -2,18 +2,13 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ViewMode {
+    #[default]
     Details,
     CompactList,
     MediumThumbs,
     LargeThumbs,
-}
-
-impl Default for ViewMode {
-    fn default() -> Self {
-        ViewMode::Details
-    }
 }
 
 impl ViewMode {
@@ -113,8 +108,8 @@ impl FileKind {
         match ext_lower {
             "exe" | "msi" | "bat" | "cmd" | "ps1" | "com" | "scr" | "lnk" => FileKind::Executable,
             "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tif" | "tiff"
-            | "avif" | "heic" | "heif" | "hif" | "jxr" | "dng" | "cr2" | "cr3" | "nef" | "arw"
-            | "rw2" | "orf" | "raf" | "psd" => FileKind::Image,
+            | "tga" | "avif" | "heic" | "heif" | "hif" | "jxr" | "wdp" | "dng" | "cr2" | "cr3"
+            | "nef" | "arw" | "rw2" | "orf" | "raf" | "psd" => FileKind::Image,
             "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m4v" | "m2ts" | "mts"
             | "mpg" | "mpeg" | "3gp" | "ogv" => FileKind::Video,
             "mp3" | "wav" | "flac" | "aac" | "ogg" | "m4a" | "wma" | "opus" => FileKind::Audio,
@@ -250,11 +245,44 @@ pub fn normalize_windows_path(raw: &str) -> PathBuf {
     if trimmed.is_empty() {
         return PathBuf::from(r"C:\");
     }
-    let replaced = trimmed.replace('/', "\\");
-    if replaced.len() == 2 && replaced.as_bytes()[1] == b':' {
+    let mut replaced = trimmed.replace('/', "\\");
+    if replaced.len() == 2
+        && replaced.as_bytes()[0].is_ascii_alphabetic()
+        && replaced.as_bytes()[1] == b':'
+    {
         return PathBuf::from(format!("{}\\", replaced));
     }
+    // Trim trailing backslashes on non-root paths so `C:\Users\` matches `C:\Users` everywhere
+    while replaced.len() > 3 && replaced.ends_with('\\') && !replaced.starts_with(r"\\") {
+        replaced.pop();
+    }
+    if replaced.starts_with(r"\\") {
+        while replaced.len() > 2 && replaced.ends_with('\\') {
+            replaced.pop();
+        }
+    }
     PathBuf::from(replaced)
+}
+
+/// Case-insensitive Windows check for whether `child` is equal to or inside `parent`.
+/// Handles drive roots like `E:\` properly (unlike naive `format!("{}\\", parent)`).
+pub fn is_same_or_subpath(child: &Path, parent: &Path) -> bool {
+    let mut c = child.to_string_lossy().replace('/', "\\").to_lowercase();
+    let mut p = parent.to_string_lossy().replace('/', "\\").to_lowercase();
+    while c.len() > 3 && c.ends_with('\\') {
+        c.pop();
+    }
+    while p.len() > 3 && p.ends_with('\\') {
+        p.pop();
+    }
+    if c == p {
+        return true;
+    }
+    if p.ends_with('\\') {
+        c.starts_with(&p)
+    } else {
+        c.len() > p.len() && c.starts_with(&p) && c.as_bytes()[p.len()] == b'\\'
+    }
 }
 
 pub fn path_display_name(path: &Path) -> String {
@@ -395,5 +423,20 @@ mod tests {
         assert_eq!(split_extension(".gitignore"), "");
         assert_eq!(split_extension("README"), "");
         assert_eq!(split_extension("archive.tar.gz"), "gz");
+    }
+
+    #[test]
+    fn test_is_same_or_subpath_handles_drive_roots_and_prefixes() {
+        assert!(is_same_or_subpath(Path::new(r"E:\Photos"), Path::new(r"E:\")));
+        assert!(is_same_or_subpath(Path::new(r"e:\"), Path::new(r"E:\")));
+        assert!(is_same_or_subpath(
+            Path::new(r"C:\Users\Test\Sub\"),
+            Path::new(r"c:\users\test")
+        ));
+        assert!(!is_same_or_subpath(
+            Path::new(r"C:\Users\Test2"),
+            Path::new(r"C:\Users\Test")
+        ));
+        assert!(!is_same_or_subpath(Path::new(r"D:\Photos"), Path::new(r"E:\")));
     }
 }

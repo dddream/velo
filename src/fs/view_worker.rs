@@ -31,7 +31,7 @@ pub fn compute_visible_indices(
     diff_only_names: Option<&HashSet<String>>,
     cancel: Option<&AtomicBool>,
 ) -> Option<Vec<usize>> {
-    let is_cancelled = || cancel.map_or(false, |c| c.load(Ordering::Relaxed));
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
 
     let mut indices: Vec<usize> = Vec::with_capacity(entries.len());
     for (i, e) in entries.iter().enumerate() {

@@ -14,7 +14,7 @@ pub fn show_file_context_menu(
     t: &Strings,
     pane: PaneId,
     current_dir: &Path,
-    selected_paths: &[PathBuf],
+    selected_items: &[(PathBuf, bool)],
     single_is_dir: bool,
     clicked_item: Option<&Path>,
     dual_pane: bool,
@@ -26,6 +26,10 @@ pub fn show_file_context_menu(
     ui.set_min_width(210.0);
 
     if let Some(item) = clicked_item {
+        let selected_paths = || -> Vec<PathBuf> {
+            selected_items.iter().map(|(p, _)| p.clone()).collect()
+        };
+
         if single_is_dir {
             if ui.button(t.ctx_open_folder).clicked() {
                 actions.push(AppAction::Navigate {
@@ -50,7 +54,7 @@ pub fn show_file_context_menu(
                 actions.push(AppAction::PinFavorite(item.to_path_buf()));
                 ui.close_menu();
             }
-        } else if selected_paths.len() == 1 {
+        } else if selected_items.len() == 1 {
             if ui.button(t.ctx_open_default).clicked() {
                 actions.push(AppAction::OpenPath(item.to_path_buf()));
                 ui.close_menu();
@@ -68,20 +72,35 @@ pub fn show_file_context_menu(
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(ext_low.as_str(), "exe" | "msi" | "bat" | "cmd" | "ps1") {
-                if ui.button(t.ctx_run_as_admin).clicked() {
-                    actions.push(AppAction::RunAsAdmin(item.to_path_buf()));
-                    ui.close_menu();
+            if matches!(ext_low.as_str(), "exe" | "msi" | "bat" | "cmd" | "ps1")
+                && ui.button(t.ctx_run_as_admin).clicked()
+            {
+                actions.push(AppAction::RunAsAdmin(item.to_path_buf()));
+                ui.close_menu();
+            }
+        }
+
+        // Single zero-syscall classification pass using cached `is_dir` flags from `FileEntry`
+        let mut extractable = Vec::new();
+        let mut images = Vec::new();
+        let mut videos = Vec::new();
+        let mut selected_dirs = Vec::new();
+        for (p, is_dir) in selected_items {
+            if *is_dir {
+                selected_dirs.push(p.clone());
+            } else {
+                if is_extractable_path(p, has_7zip) {
+                    extractable.push(p.clone());
+                }
+                if is_convertible_image_path(p) {
+                    images.push(p.clone());
+                } else if is_convertible_video_path(p) {
+                    videos.push(p.clone());
                 }
             }
         }
 
         // Archive extraction (supports multi-select; auto-uses installed 7-Zip for .zip/.7z/.rar/.tar/.iso etc., falls back to built-in Rust ZIP)
-        let extractable: Vec<PathBuf> = selected_paths
-            .iter()
-            .filter(|p| !p.is_dir() && is_extractable_path(p, has_7zip))
-            .cloned()
-            .collect();
         if !extractable.is_empty() {
             ui.separator();
             let here_lbl = if has_7zip {
@@ -92,11 +111,9 @@ pub fn show_file_context_menu(
             let folder_lbl = if extractable.len() == 1 {
                 let stem = archive_extract_stem(&extractable[0]);
                 if has_7zip {
-                    format!("{} \"{}\\ \"", t.ctx_extract_7z_folder, stem)
-                        .replace("\\ \"", "\\\"")
+                    format!(r#"{} "{}\""#, t.ctx_extract_7z_folder, stem)
                 } else {
-                    format!("{} \"{}\\ \"", t.ctx_extract_folder, stem)
-                        .replace("\\ \"", "\\\"")
+                    format!(r#"{} "{}\""#, t.ctx_extract_folder, stem)
                 }
             } else if has_7zip {
                 format!("{} ({})", t.ctx_extract_7z_folder, extractable.len())
@@ -125,16 +142,6 @@ pub fn show_file_context_menu(
         }
 
         // Media convert / resize actions (Images: built-in pure Rust + WIC; Videos: auto-detected FFmpeg)
-        let images: Vec<PathBuf> = selected_paths
-            .iter()
-            .filter(|p| !p.is_dir() && is_convertible_image_path(p))
-            .cloned()
-            .collect();
-        let videos: Vec<PathBuf> = selected_paths
-            .iter()
-            .filter(|p| !p.is_dir() && is_convertible_video_path(p))
-            .cloned()
-            .collect();
         if !images.is_empty() || !videos.is_empty() {
             ui.separator();
             if !images.is_empty() {
@@ -178,7 +185,7 @@ pub fn show_file_context_menu(
             ui.close_menu();
         }
         if ui.button(t.ctx_add_shelf).clicked() {
-            actions.push(AppAction::AddToShelf(selected_paths.to_vec()));
+            actions.push(AppAction::AddToShelf(selected_paths()));
             ui.close_menu();
         }
         if has_7zip {
@@ -186,7 +193,7 @@ pub fn show_file_context_menu(
                 if ui.button(t.ctx_7z_compress_7z).clicked() {
                     actions.push(AppAction::CompressWith7Zip {
                         pane,
-                        paths: selected_paths.to_vec(),
+                        paths: selected_paths(),
                         as_7z: true,
                     });
                     ui.close_menu();
@@ -194,7 +201,7 @@ pub fn show_file_context_menu(
                 if ui.button(t.ctx_7z_compress_zip).clicked() {
                     actions.push(AppAction::CompressWith7Zip {
                         pane,
-                        paths: selected_paths.to_vec(),
+                        paths: selected_paths(),
                         as_7z: false,
                     });
                     ui.close_menu();
@@ -203,7 +210,7 @@ pub fn show_file_context_menu(
         } else if ui.button(t.ctx_compress_zip).clicked() {
             actions.push(AppAction::CompressToZip {
                 pane,
-                paths: selected_paths.to_vec(),
+                paths: selected_paths(),
             });
             ui.close_menu();
         }
@@ -217,12 +224,12 @@ pub fn show_file_context_menu(
 
         ui.separator();
 
-        if selected_paths.len() == 1 && ui.button(t.ctx_rename).clicked() {
+        if selected_items.len() == 1 && ui.button(t.ctx_rename).clicked() {
             actions.push(AppAction::StartInlineRename(pane));
             ui.close_menu();
         }
-        let batch_label = if selected_paths.len() > 1 {
-            format!("{} ({})", t.ctx_batch_rename, selected_paths.len())
+        let batch_label = if selected_items.len() > 1 {
+            format!("{} ({})", t.ctx_batch_rename, selected_items.len())
         } else {
             t.ctx_batch_rename.to_string()
         };
@@ -231,11 +238,6 @@ pub fn show_file_context_menu(
             ui.close_menu();
         }
 
-        let selected_dirs: Vec<PathBuf> = selected_paths
-            .iter()
-            .filter(|p| p.is_dir())
-            .cloned()
-            .collect();
         if !selected_dirs.is_empty() && ui.button(t.ctx_calc_selected_size).clicked() {
             actions.push(AppAction::CalculateDirSizes(selected_dirs));
             ui.close_menu();
@@ -248,7 +250,7 @@ pub fn show_file_context_menu(
                     .color(egui::Color32::from_rgb(r, g, b));
                 if ui.button(label).clicked() {
                     actions.push(AppAction::SetTag {
-                        paths: selected_paths.to_vec(),
+                        paths: selected_paths(),
                         color: Some(*color),
                     });
                     ui.close_menu();
@@ -257,7 +259,7 @@ pub fn show_file_context_menu(
             ui.separator();
             if ui.button(t.tag_clear).clicked() {
                 actions.push(AppAction::SetTag {
-                    paths: selected_paths.to_vec(),
+                    paths: selected_paths(),
                     color: None,
                 });
                 ui.close_menu();
@@ -267,11 +269,11 @@ pub fn show_file_context_menu(
         ui.separator();
 
         if ui.button(t.ctx_copy_path).clicked() {
-            actions.push(AppAction::CopyPathsText(selected_paths.to_vec()));
+            actions.push(AppAction::CopyPathsText(selected_paths()));
             ui.close_menu();
         }
         if ui.button(t.ctx_copy_name).clicked() {
-            actions.push(AppAction::CopyNamesText(selected_paths.to_vec()));
+            actions.push(AppAction::CopyNamesText(selected_paths()));
             ui.close_menu();
         }
 

@@ -1,6 +1,6 @@
+use crate::fs::undo::two_phase_rename_pairs;
 use regex::{Regex, RegexBuilder};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub enum NumberingMode {
     Suffix,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchRenameRules {
     pub find: String,
     pub replace: String,
@@ -96,6 +96,16 @@ pub fn preview_batch_rename(
 
     let regex_error = compiled_regex.as_ref().err().cloned();
     let regex_opt = compiled_regex.ok().flatten();
+    // Pre-compile case-insensitive plain-text regex ONCE outside the loop instead of per file
+    let plain_ci_regex: Option<Regex> =
+        if !rules.use_regex && !rules.case_sensitive && !rules.find.is_empty() {
+            RegexBuilder::new(&regex::escape(&rules.find))
+                .case_insensitive(true)
+                .build()
+                .ok()
+        } else {
+            None
+        };
 
     let source_names_lower: HashSet<String> = paths
         .iter()
@@ -133,7 +143,13 @@ pub fn preview_batch_rename(
             if let Some(ref re) = regex_opt {
                 work = re.replace_all(&work, rules.replace.as_str()).into_owned();
             } else if !rules.use_regex {
-                work = replace_plain(&work, &rules.find, &rules.replace, rules.case_sensitive);
+                if rules.case_sensitive {
+                    work = work.replace(&rules.find, &rules.replace);
+                } else if let Some(ref re) = plain_ci_regex {
+                    work = re
+                        .replace_all(&work, regex::NoExpand(rules.replace.as_str()))
+                        .into_owned();
+                }
             }
         }
 
@@ -217,51 +233,21 @@ pub fn execute_batch_rename(plan: &BatchRenamePlan) -> Result<Vec<(PathBuf, Path
         return Err("重新命名計畫包含錯誤或沒有變更".to_string());
     }
 
-    let to_rename: Vec<&RenamePreviewItem> = plan.items.iter().filter(|i| i.changed).collect();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let pairs: Vec<(PathBuf, PathBuf)> = plan
+        .items
+        .iter()
+        .filter(|i| i.changed)
+        .map(|item| {
+            let parent = item
+                .original_path
+                .parent()
+                .unwrap_or_else(|| Path::new(""));
+            (item.original_path.clone(), parent.join(&item.new_name))
+        })
+        .collect();
 
-    // Phase 1: Rename all changed entries to unique temporary names
-    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(to_rename.len());
-    for (idx, item) in to_rename.iter().enumerate() {
-        let parent = item
-            .original_path
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        let tmp_path = parent.join(format!(".velo_tmp_ren_{}_{}", stamp, idx));
-        let final_path = parent.join(&item.new_name);
-
-        if let Err(e) = fs::rename(&item.original_path, &tmp_path) {
-            // Rollback phase 1
-            for (orig, tmp, _) in staged.into_iter().rev() {
-                let _ = fs::rename(&tmp, &orig);
-            }
-            return Err(format!("重新命名「{}」失敗: {}", item.old_name, e));
-        }
-        staged.push((item.original_path.clone(), tmp_path, final_path));
-    }
-
-    // Phase 2: Move temp names to their final target names
-    let mut finalized: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
-    for (orig, tmp, final_path) in &staged {
-        if let Err(e) = fs::rename(tmp, final_path) {
-            // Best-effort rollback
-            for (f_orig, f_final) in finalized.into_iter().rev() {
-                let _ = fs::rename(&f_final, &f_orig);
-            }
-            for (s_orig, s_tmp, _) in &staged {
-                if s_tmp.exists() {
-                    let _ = fs::rename(s_tmp, s_orig);
-                }
-            }
-            return Err(format!("寫入新檔名失敗 ({}): {}", orig.display(), e));
-        }
-        finalized.push((orig.clone(), final_path.clone()));
-    }
-
-    Ok(finalized)
+    two_phase_rename_pairs(&pairs)?;
+    Ok(pairs)
 }
 
 fn split_stem_and_ext(name: &str) -> (String, String) {
@@ -270,24 +256,6 @@ fn split_stem_and_ext(name: &str) -> (String, String) {
             (name[..idx].to_string(), name[idx..].to_string())
         }
         _ => (name.to_string(), String::new()),
-    }
-}
-
-fn replace_plain(input: &str, find: &str, replace: &str, case_sensitive: bool) -> String {
-    if find.is_empty() {
-        return input.to_string();
-    }
-    if case_sensitive {
-        return input.replace(find, replace);
-    }
-    // Unicode-safe case-insensitive replacement using regex::escape
-    if let Ok(re) = RegexBuilder::new(&regex::escape(find))
-        .case_insensitive(true)
-        .build()
-    {
-        re.replace_all(input, regex::NoExpand(replace)).into_owned()
-    } else {
-        input.to_string()
     }
 }
 
@@ -375,13 +343,15 @@ mod tests {
             PathBuf::from(r"C:\tmp\IMG_001.jpg"),
             PathBuf::from(r"C:\tmp\IMG_002.jpg"),
         ];
-        let mut rules = BatchRenameRules::default();
-        rules.find = r"IMG_\d+".to_string();
-        rules.replace = "trip".to_string();
-        rules.use_regex = true;
-        rules.numbering = NumberingMode::Suffix;
-        rules.number_start = 10;
-        rules.number_padding = 2;
+        let rules = BatchRenameRules {
+            find: r"IMG_\d+".to_string(),
+            replace: "trip".to_string(),
+            use_regex: true,
+            numbering: NumberingMode::Suffix,
+            number_start: 10,
+            number_padding: 2,
+            ..Default::default()
+        };
 
         let plan = preview_batch_rename(&paths, &rules, &[]);
         assert!(plan.can_apply());
@@ -392,9 +362,11 @@ mod tests {
     #[test]
     fn test_detects_collision_and_invalid_chars() {
         let paths = vec![PathBuf::from(r"C:\tmp\a.txt"), PathBuf::from(r"C:\tmp\b.txt")];
-        let mut rules = BatchRenameRules::default();
-        rules.find = "a".to_string();
-        rules.replace = "b".to_string();
+        let rules = BatchRenameRules {
+            find: "a".to_string(),
+            replace: "b".to_string(),
+            ..Default::default()
+        };
         let plan = preview_batch_rename(&paths, &rules, &["a.txt".into(), "b.txt".into()]);
         assert!(!plan.can_apply());
         assert!(plan.error_count >= 1);
@@ -407,23 +379,25 @@ mod tests {
     #[test]
     fn test_execute_cycle_swap_safely() {
         let dir = std::env::temp_dir().join("swiftdir_test_batch_swap");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
 
         let p1 = dir.join("1.txt");
         let p2 = dir.join("2.txt");
-        fs::write(&p1, b"first").unwrap();
-        fs::write(&p2, b"second").unwrap();
+        std::fs::write(&p1, b"first").unwrap();
+        std::fs::write(&p2, b"second").unwrap();
 
         // Rename 1.txt -> 2.txt and 2.txt -> 3.txt (classic overlapping chain)
-        let mut rules = BatchRenameRules::default();
-        rules.find = r"\d+".to_string();
-        rules.replace = "".to_string();
-        rules.use_regex = true;
-        rules.numbering = NumberingMode::Prefix;
-        rules.number_start = 2;
-        rules.number_padding = 1;
-        rules.number_separator = "".to_string();
+        let rules = BatchRenameRules {
+            find: r"\d+".to_string(),
+            replace: "".to_string(),
+            use_regex: true,
+            numbering: NumberingMode::Prefix,
+            number_start: 2,
+            number_padding: 1,
+            number_separator: "".to_string(),
+            ..Default::default()
+        };
 
         let plan = preview_batch_rename(
             &[p1.clone(), p2.clone()],
@@ -433,9 +407,9 @@ mod tests {
         assert!(plan.can_apply(), "plan errors: {:?}", plan.items);
         let pairs = execute_batch_rename(&plan).unwrap();
         assert_eq!(pairs.len(), 2);
-        assert_eq!(fs::read_to_string(dir.join("2.txt")).unwrap(), "first");
-        assert_eq!(fs::read_to_string(dir.join("3.txt")).unwrap(), "second");
+        assert_eq!(std::fs::read_to_string(dir.join("2.txt")).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(dir.join("3.txt")).unwrap(), "second");
 
-        let _ = fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

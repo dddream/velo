@@ -57,6 +57,8 @@ enum QuickContent {
     Fallback,
 }
 
+type PreloadedImage = (PathBuf, usize, usize, Vec<u8>);
+
 pub struct QuickLookState {
     pub open: bool,
     pub just_opened: bool,
@@ -73,8 +75,8 @@ pub struct QuickLookState {
     rx: Option<Receiver<LoadResult>>,
     // Preloaded next image for instant comic/photo flipping
     preload_path: Option<PathBuf>,
-    preload_rx: Option<Receiver<(PathBuf, usize, usize, Vec<u8>)>>,
-    preloaded_img: Option<(PathBuf, usize, usize, Vec<u8>)>,
+    preload_rx: Option<Receiver<PreloadedImage>>,
+    preloaded_img: Option<PreloadedImage>,
 }
 
 impl Default for QuickLookState {
@@ -101,6 +103,16 @@ impl Default for QuickLookState {
 }
 
 impl QuickLookState {
+    pub fn close(&mut self) {
+        self.open = false;
+        self.just_opened = false;
+        self.content = QuickContent::Fallback;
+        self.rx = None;
+        self.preload_path = None;
+        self.preload_rx = None;
+        self.preloaded_img = None;
+    }
+
     pub fn open_entry(
         &mut self,
         entry: &FileEntry,
@@ -131,7 +143,12 @@ impl QuickLookState {
 
         // Check instant hit from background preload buffer!
         if let Some((pp, w, h, rgba)) = self.preloaded_img.take() {
-            if pp == entry.path {
+            self.preload_path = None;
+            if pp == entry.path
+                && w > 0
+                && h > 0
+                && rgba.len() == w.saturating_mul(h).saturating_mul(4)
+            {
                 let ci = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
                 let tex = ctx.load_texture(
                     format!("velo_ql_{}", gen),
@@ -224,35 +241,47 @@ impl QuickLookState {
                     height,
                     rgba,
                 } => {
-                    let ci = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-                    let tex = ctx.load_texture(
-                        format!("velo_ql_img_{}", self.gen),
-                        ci,
-                        TextureOptions::LINEAR,
-                    );
-                    self.content = QuickContent::Image {
-                        texture: tex,
-                        size: [width, height],
-                    };
+                    if width > 0
+                        && height > 0
+                        && rgba.len() == width.saturating_mul(height).saturating_mul(4)
+                    {
+                        let ci = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                        let tex = ctx.load_texture(
+                            format!("velo_ql_img_{}", self.gen),
+                            ci,
+                            TextureOptions::LINEAR,
+                        );
+                        self.content = QuickContent::Image {
+                            texture: tex,
+                            size: [width, height],
+                        };
+                    } else {
+                        self.content = QuickContent::Fallback;
+                    }
                 }
                 LoadPayload::Mesh { mesh, initial_rgba } => {
-                    let ci = ColorImage::from_rgba_unmultiplied(
-                        [ORBIT_RENDER_DIM, ORBIT_RENDER_DIM],
-                        &initial_rgba,
-                    );
-                    let tex = ctx.load_texture(
-                        format!("velo_ql_3d_{}", self.gen),
-                        ci,
-                        TextureOptions::LINEAR,
-                    );
-                    self.content = QuickContent::Mesh3D {
-                        mesh,
-                        texture: tex,
-                        yaw: 34.0,
-                        pitch: 24.0,
-                        zoom: 1.0,
-                        dirty: false,
-                    };
+                    let expected = ORBIT_RENDER_DIM * ORBIT_RENDER_DIM * 4;
+                    if initial_rgba.len() == expected {
+                        let ci = ColorImage::from_rgba_unmultiplied(
+                            [ORBIT_RENDER_DIM, ORBIT_RENDER_DIM],
+                            &initial_rgba,
+                        );
+                        let tex = ctx.load_texture(
+                            format!("velo_ql_3d_{}", self.gen),
+                            ci,
+                            TextureOptions::LINEAR,
+                        );
+                        self.content = QuickContent::Mesh3D {
+                            mesh,
+                            texture: tex,
+                            yaw: 34.0,
+                            pitch: 24.0,
+                            zoom: 1.0,
+                            dirty: false,
+                        };
+                    } else {
+                        self.content = QuickContent::Fallback;
+                    }
                 }
                 LoadPayload::Text(s) => {
                     self.content = QuickContent::Text(s);
@@ -371,15 +400,45 @@ pub fn show_quick_look(
                 close_now = true;
             }
         } else if plus {
-            state.img_zoom = (state.img_zoom * 1.25).min(5.0);
+            if let QuickContent::Mesh3D {
+                ref mut zoom,
+                ref mut dirty,
+                ..
+            } = state.content
+            {
+                *zoom = (*zoom * 1.2).min(3.0);
+                *dirty = true;
+            } else {
+                state.img_zoom = (state.img_zoom * 1.25).min(5.0);
+            }
         } else if minus {
-            state.img_zoom = (state.img_zoom / 1.25).max(0.5);
-            if state.img_zoom <= 1.01 {
-                state.img_pan = Vec2::ZERO;
+            if let QuickContent::Mesh3D {
+                ref mut zoom,
+                ref mut dirty,
+                ..
+            } = state.content
+            {
+                *zoom = (*zoom / 1.2).max(0.4);
+                *dirty = true;
+            } else {
+                state.img_zoom = (state.img_zoom / 1.25).max(0.5);
+                if state.img_zoom <= 1.01 {
+                    state.img_pan = Vec2::ZERO;
+                }
             }
         } else if zero {
-            state.img_zoom = 1.0;
-            state.img_pan = Vec2::ZERO;
+            if let QuickContent::Mesh3D {
+                ref mut zoom,
+                ref mut dirty,
+                ..
+            } = state.content
+            {
+                *zoom = 1.0;
+                *dirty = true;
+            } else {
+                state.img_zoom = 1.0;
+                state.img_pan = Vec2::ZERO;
+            }
         }
     }
 
@@ -722,7 +781,7 @@ pub fn show_quick_look(
         });
 
     if close_now {
-        state.open = false;
+        state.close();
         return QuickLookNav::None;
     }
 

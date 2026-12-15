@@ -1,17 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Language {
+    #[default]
     ZhTw,
     En,
     ZhCn,
     Ja,
-}
-
-impl Default for Language {
-    fn default() -> Self {
-        Language::ZhTw
-    }
 }
 
 impl Language {
@@ -593,7 +588,7 @@ static ZH_TW: Strings = Strings {
     cached_instant: "快取瞬開",
     cat_frequent: "常用",
     hk_title: "VELO 快捷鍵速查",
-    hk_subtitle: "v0.4 · Windows 極速單檔檔案管理員",
+    hk_subtitle: "v0.5 · Windows 極速單檔檔案管理員",
     hk_footer_hint: "按  ?  (Shift + /)  或  Esc  關閉此圖表",
     hk_cat_nav: "導覽與分頁",
     hk_cat_ops: "檔案操作",
@@ -925,7 +920,7 @@ static EN: Strings = Strings {
     cached_instant: "cached",
     cat_frequent: "TOP",
     hk_title: "VELO SHORTCUTS",
-    hk_subtitle: "v0.4 · Ultra-Fast Portable Windows File Manager",
+    hk_subtitle: "v0.5 · Ultra-Fast Portable Windows File Manager",
     hk_footer_hint: "Press  ?  (Shift + /)  or  Esc  to close",
     hk_cat_nav: "Navigation & Tabs",
     hk_cat_ops: "File Operations",
@@ -1257,13 +1252,13 @@ static ZH_CN: Strings = Strings {
     cached_instant: "缓存瞬开",
     cat_frequent: "常用",
     hk_title: "VELO 快捷键速查",
-    hk_subtitle: "v0.4 · Windows 极速单文件管理器",
+    hk_subtitle: "v0.5 · Windows 极速单文件管理器",
     hk_footer_hint: "按  ?  (Shift + /)  或  Esc  关闭此图表",
     hk_cat_nav: "导航与标签页",
     hk_cat_ops: "文件操作",
     hk_cat_search: "筛选与搜索",
     hk_cat_power: "旗舰模式",
-    hk_nav_history: "前进 / 后退 / 上级",
+    hk_nav_history: "后退 / 前进 / 上级",
     hk_nav_omnibar: "万能地址栏",
     hk_nav_tabs: "新建 / 关闭标签",
     hk_nav_tab_jump: "标签页秒切",
@@ -1351,7 +1346,7 @@ static ZH_CN: Strings = Strings {
     rdrag_badge_hint: "右键拖放",
     rdrag_copy_here: "复制到此处",
     rdrag_move_here: "移动到此处",
-    media_img_title: "图片转档与缩放",
+    media_img_title: "图片转换与缩放",
     media_vid_title: "视频格式转换 (FFmpeg)",
     media_selected_label: "已选择",
     media_output_format: "输出格式",
@@ -1589,7 +1584,7 @@ static JA: Strings = Strings {
     cached_instant: "キャッシュ",
     cat_frequent: "頻出",
     hk_title: "VELO ショートカット一覧",
-    hk_subtitle: "v0.4 · Windows 超高速ファイルマネージャー",
+    hk_subtitle: "v0.5 · Windows 超高速ファイルマネージャー",
     hk_footer_hint: "?  (Shift + /)  または  Esc  で閉じる",
     hk_cat_nav: "ナビゲーション・タブ",
     hk_cat_ops: "ファイル操作",

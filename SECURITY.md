@@ -6,8 +6,8 @@ Only the latest released version of **Velo** receives security fixes and updates
 
 | Version | Supported |
 | ------- | --------- |
-| 0.4.x   | Yes       |
-| < 0.4   | No        |
+| 0.5.x   | Yes       |
+| < 0.5   | No        |
 
 ## Build Transparency & Verification
 
@@ -33,7 +33,7 @@ Get-FileHash velo.exe -Algorithm SHA256
 
 - **Zero Telemetry**: Velo makes **zero** network connections, sends no analytics, and installs no background services.
 - **Portable Configuration**: All settings stay strictly inside the local `velo.toml` file next to `velo.exe`.
-- **Safe Archive Handling**: Built-in ZIP extraction enforces strict path traversal (ZIP-Slip) validation.
+- **Safe Archive Handling**: Built-in ZIP extraction enforces strict path traversal (ZIP-Slip), NTFS Alternate Data Stream, Windows reserved device name, and decompression bomb guards.
 
 ## Code Signing Policy
 

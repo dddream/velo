@@ -4,19 +4,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GlobalHotkeyPreset {
+    #[default]
     AltShiftE,
     CtrlAltE,
     CtrlShiftE,
     AltGrave,
     Disabled,
-}
-
-impl Default for GlobalHotkeyPreset {
-    fn default() -> Self {
-        Self::AltShiftE
-    }
 }
 
 impl GlobalHotkeyPreset {
@@ -267,19 +262,60 @@ impl AppConfig {
 
     pub fn load_from(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
-            Ok(content) => toml::from_str::<AppConfig>(&content).unwrap_or_default(),
+            Ok(content) => match toml::from_str::<AppConfig>(&content) {
+                Ok(mut cfg) => {
+                    if !cfg.window_size[0].is_finite() {
+                        cfg.window_size[0] = 1360.0;
+                    }
+                    if !cfg.window_size[1].is_finite() {
+                        cfg.window_size[1] = 840.0;
+                    }
+                    if !cfg.sidebar_width.is_finite() {
+                        cfg.sidebar_width = 224.0;
+                    }
+                    cfg
+                }
+                Err(_) => {
+                    // Preserve unparseable user config before falling back to defaults so on_exit
+                    // never silently destroys tags/favorites/tabs.
+                    if !content.trim().is_empty() {
+                        let bak = path.with_extension("toml.bak");
+                        let _ = std::fs::copy(path, bak);
+                    }
+                    AppConfig::default()
+                }
+            },
             Err(_) => AppConfig::default(),
         }
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        use std::io::Write;
         let serialized = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let tmp_path = path.with_extension("toml.tmp");
-        std::fs::write(&tmp_path, serialized).map_err(|e| e.to_string())?;
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(CONFIG_FILE_NAME);
+        let tmp_path = path.with_file_name(format!("{}.{}.tmp", file_name, pid));
+
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp_path)?;
+            f.write_all(serialized.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.to_string());
         }
-        std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
+
+        // On Windows, `std::fs::rename` uses `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`,
+        // atomically replacing the destination without deleting it first.
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
         Ok(())
     }
 
@@ -394,7 +430,8 @@ impl AppConfig {
         let mut out: Vec<PathBuf> = self
             .tags
             .iter()
-            .filter_map(|(k, &v)| (v == color).then(|| PathBuf::from(k)))
+            .filter(|&(_, &v)| v == color)
+            .map(|(k, _)| PathBuf::from(k))
             .collect();
         out.sort();
         out
@@ -411,11 +448,13 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(CONFIG_FILE_NAME);
 
-        let mut cfg = AppConfig::default();
-        cfg.dual_pane = true;
-        cfg.show_hidden = true;
-        cfg.theme = ThemeMode::CatppuccinMocha;
-        cfg.language = Language::En;
+        let mut cfg = AppConfig {
+            dual_pane: true,
+            show_hidden: true,
+            theme: ThemeMode::CatppuccinMocha,
+            language: Language::En,
+            ..Default::default()
+        };
         cfg.push_recent(Path::new(r"C:\Windows"));
         cfg.push_recent(Path::new(r"C:\Windows"));
         cfg.set_tag(Path::new(r"C:\Windows\notepad.exe"), Some(TagColor::Blue));

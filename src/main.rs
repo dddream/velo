@@ -25,9 +25,16 @@ fn main() -> eframe::Result<()> {
 
     let (cfg, cfg_path) = AppConfig::load_portable();
     let title = i18n::strings(cfg.language).app_title;
+    let sanitize_dim = |v: f32, default: f32, min: f32, max: f32| -> f32 {
+        if v.is_finite() {
+            v.clamp(min, max)
+        } else {
+            default
+        }
+    };
     let initial_size = [
-        cfg.window_size[0].clamp(820.0, 3840.0),
-        cfg.window_size[1].clamp(500.0, 2160.0),
+        sanitize_dim(cfg.window_size[0], 1360.0, 820.0, 3840.0),
+        sanitize_dim(cfg.window_size[1], 840.0, 500.0, 2160.0),
     ];
 
     let native_options = eframe::NativeOptions {

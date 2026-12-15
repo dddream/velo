@@ -9,7 +9,7 @@ use windows_sys::Win32::System::DataExchange::{
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
 use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE};
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
@@ -149,11 +149,12 @@ pub fn read_files_from_clipboard() -> Option<ClipboardFiles> {
             let fmt = preferred_drop_effect_format();
             if fmt != 0 && IsClipboardFormatAvailable(fmt) != 0 {
                 let h_eff = GetClipboardData(fmt);
-                if !h_eff.is_null() {
+                if !h_eff.is_null() && GlobalSize(h_eff) >= size_of::<u32>() {
                     let ptr = GlobalLock(h_eff) as *const u32;
                     if !ptr.is_null() {
-                        let effect = *ptr;
-                        is_cut = (effect & DROPEFFECT_MOVE) != 0;
+                        let effect = std::ptr::read_unaligned(ptr);
+                        is_cut = (effect & DROPEFFECT_MOVE) != 0
+                            && (effect & DROPEFFECT_COPY) == 0;
                         GlobalUnlock(h_eff);
                     }
                 }

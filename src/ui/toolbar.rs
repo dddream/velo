@@ -6,24 +6,13 @@ use crate::ui::AppAction;
 use eframe::egui::{self, CornerRadius, RichText, Stroke};
 use std::path::{Path, PathBuf};
 
+#[derive(Default)]
 pub struct ToolbarState {
     pub editing_path: bool,
     pub path_input: String,
     pub request_focus_path: bool,
     pub ac_matches: Vec<String>,
     pub ac_idx: usize,
-}
-
-impl Default for ToolbarState {
-    fn default() -> Self {
-        Self {
-            editing_path: false,
-            path_input: String::new(),
-            request_focus_path: false,
-            ac_matches: Vec::new(),
-            ac_idx: 0,
-        }
-    }
 }
 
 fn autocomplete_path_dirs(raw: &str) -> Vec<String> {

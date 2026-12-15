@@ -94,6 +94,7 @@ pub fn load_mesh(path: &Path) -> Option<MeshData> {
         _ => return None,
     };
 
+    tris.retain(|t| t[0].is_finite() && t[1].is_finite() && t[2].is_finite());
     if tris.is_empty() {
         return None;
     }
@@ -230,7 +231,11 @@ fn parse_stl_ascii(text: &str) -> Vec<Tri> {
 
     for line in text.lines() {
         let t = line.trim_start();
-        if t.len() > 7 && t[..6].eq_ignore_ascii_case("vertex") {
+        let tb = t.as_bytes();
+        if tb.len() > 7
+            && tb[..6].eq_ignore_ascii_case(b"vertex")
+            && tb[6].is_ascii_whitespace()
+        {
             let mut parts = t[6..].split_whitespace();
             if let (Some(xs), Some(ys), Some(zs)) = (parts.next(), parts.next(), parts.next()) {
                 if let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f32>(), ys.parse::<f32>(), zs.parse::<f32>())
@@ -489,8 +494,8 @@ fn parse_ply(data: &[u8]) -> Option<Vec<Tri>> {
             let mut parts = line.split_whitespace();
             let n = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
             fidx.clear();
-            for _ in 0..n {
-                if let Some(idx) = parts.next().and_then(|s| s.parse::<usize>().ok()) {
+            for tok in parts.take(n) {
+                if let Ok(idx) = tok.parse::<usize>() {
                     if idx < verts.len() {
                         fidx.push(idx);
                     }
@@ -539,8 +544,13 @@ fn parse_ply(data: &[u8]) -> Option<Vec<Tri>> {
             }
             let n = face_count_ty.read_usize_le(&body[off..])?;
             off += face_count_ty.size();
-            let bytes_needed = n.saturating_mul(face_idx_ty.size());
-            if off + bytes_needed > body.len() {
+            let Some(bytes_needed) = n.checked_mul(face_idx_ty.size()) else {
+                break;
+            };
+            let Some(end_off) = off.checked_add(bytes_needed) else {
+                break;
+            };
+            if end_off > body.len() {
                 break;
             }
             if fi % step == 0 && tris.len() < MAX_TRIANGLES && n >= 3 {
@@ -604,7 +614,9 @@ impl JsonVal {
     }
     fn as_usize(&self) -> Option<usize> {
         match self {
-            JsonVal::Num(n) if *n >= 0.0 => Some(*n as usize),
+            JsonVal::Num(n) if n.is_finite() && *n >= 0.0 && *n <= (u32::MAX as f64) => {
+                Some(*n as usize)
+            }
             _ => None,
         }
     }
@@ -845,8 +857,10 @@ fn parse_glb(data: &[u8]) -> Option<Vec<Tri>> {
 
             let mut verts = Vec::with_capacity(v_count.min(400_000));
             for vi in 0..v_count {
-                let off = base + vi * stride;
-                if off + 12 > bin.len() {
+                let Some(off) = vi.checked_mul(stride).and_then(|d| base.checked_add(d)) else {
+                    break;
+                };
+                if off.checked_add(12).is_none_or(|end| end > bin.len()) {
                     break;
                 }
                 verts.push(Vec3::new(
@@ -877,22 +891,27 @@ fn parse_glb(data: &[u8]) -> Option<Vec<Tri>> {
                     5125 => 4usize, // u32
                     _ => continue,
                 };
-                let i_base = idx_bv
+                let Some(i_base) = idx_bv
                     .get("byteOffset")
                     .and_then(JsonVal::as_usize)
                     .unwrap_or(0)
-                    + idx_acc
-                        .get("byteOffset")
-                        .and_then(JsonVal::as_usize)
-                        .unwrap_or(0);
+                    .checked_add(
+                        idx_acc
+                            .get("byteOffset")
+                            .and_then(JsonVal::as_usize)
+                            .unwrap_or(0),
+                    )
+                else {
+                    continue;
+                };
 
                 let tri_total = i_count / 3;
                 let step = (tri_total / MAX_TRIANGLES).max(1);
                 let mut t = 0usize;
                 while t < tri_total && tris.len() < MAX_TRIANGLES {
                     let read_idx = |k: usize| -> Option<usize> {
-                        let o = i_base + k * i_elem;
-                        if o + i_elem > bin.len() {
+                        let o = k.checked_mul(i_elem).and_then(|d| i_base.checked_add(d))?;
+                        if o.checked_add(i_elem)? > bin.len() {
                             return None;
                         }
                         Some(match i_elem {
@@ -944,6 +963,9 @@ fn rasterize_normalized_mesh(
     width: usize,
     height: usize,
 ) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
     let mut rgba = vec![0u8; width * height * 4];
     let mut zbuf = vec![f32::INFINITY; width * height];
 
@@ -1082,7 +1104,9 @@ mod tests {
     use super::*;
 
     fn count_bright_pixels(rgba: &[u8]) -> usize {
-        rgba.chunks_exact(4)
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 55 || px[1] > 65 || px[2] > 80)
             .count()
     }
@@ -1171,7 +1195,7 @@ mod tests {
             bin.extend_from_slice(&f.to_le_bytes());
         }
         let mut json = br#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}]}"#.to_vec();
-        while json.len() % 4 != 0 {
+        while !json.len().is_multiple_of(4) {
             json.push(b' ');
         }
         let total_len = (12 + 8 + json.len() + 8 + bin.len()) as u32;
@@ -1194,5 +1218,20 @@ mod tests {
         let _ = fs::remove_file(&ply_path);
         let _ = fs::remove_file(&glb_path);
         let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_malformed_utf8_stl_and_huge_ply_face_do_not_panic_or_hang() {
+        // CJK bytes spanning index 6 in ASCII STL must never panic on UTF-8 boundary
+        let tris = parse_stl_ascii("solid a測試測試\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendsolid\n");
+        assert_eq!(tris.len(), 1);
+
+        // Corrupt PLY claiming 10^15 indices on a single short line must exit immediately
+        let bad_ply = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n999999999999999 0 1 2\n";
+        let ply_tris = parse_ply(bad_ply).unwrap_or_default();
+        assert_eq!(ply_tris.len(), 1);
+
+        // Zero-dimension render returns empty safely
+        assert!(rasterize_normalized_mesh(&tris, 0.0, 0.0, 1.0, 0, 64).is_empty());
     }
 }

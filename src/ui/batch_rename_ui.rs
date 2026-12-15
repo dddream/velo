@@ -1,5 +1,6 @@
 use crate::fs::batch_rename::{
-    execute_batch_rename, preview_batch_rename, BatchRenameRules, CaseTransform, NumberingMode,
+    execute_batch_rename, preview_batch_rename, BatchRenamePlan, BatchRenameRules, CaseTransform,
+    NumberingMode,
 };
 use crate::i18n::Strings;
 use crate::model::PaneId;
@@ -15,6 +16,7 @@ pub struct BatchRenameModalState {
     pub existing_siblings: Vec<String>,
     pub rules: BatchRenameRules,
     pub status_error: Option<String>,
+    cached_plan: Option<(BatchRenameRules, BatchRenamePlan)>,
 }
 
 impl Default for BatchRenameModalState {
@@ -26,6 +28,7 @@ impl Default for BatchRenameModalState {
             existing_siblings: Vec::new(),
             rules: BatchRenameRules::default(),
             status_error: None,
+            cached_plan: None,
         }
     }
 }
@@ -43,6 +46,23 @@ impl BatchRenameModalState {
         self.existing_siblings = existing_siblings;
         self.rules = BatchRenameRules::default();
         self.status_error = None;
+        self.cached_plan = None;
+    }
+
+    fn ensure_plan(&mut self) -> &BatchRenamePlan {
+        let needs_rebuild = self
+            .cached_plan
+            .as_ref()
+            .is_none_or(|(cached_rules, _)| cached_rules != &self.rules);
+        if needs_rebuild {
+            let plan = preview_batch_rename(
+                &self.target_paths,
+                &self.rules,
+                &self.existing_siblings,
+            );
+            self.cached_plan = Some((self.rules.clone(), plan));
+        }
+        &self.cached_plan.as_ref().expect("just populated").1
     }
 }
 
@@ -56,11 +76,16 @@ pub fn show_batch_rename_modal(
     if !state.open {
         return None;
     }
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        state.open = false;
+        state.cached_plan = None;
+        return None;
+    }
 
     let mut is_open = state.open;
     let mut close_now = false;
     let mut result_out: Option<(String, Vec<(PathBuf, PathBuf)>)> = None;
-    let plan = preview_batch_rename(&state.target_paths, &state.rules, &state.existing_siblings);
+    let plan = state.ensure_plan().clone();
 
     egui::Window::new(format!("{} ({})", t.batch_title, state.target_paths.len()))
         .id(egui::Id::new("velo_batch_rename"))
@@ -319,6 +344,9 @@ pub fn show_batch_rename_modal(
 
     if close_now {
         is_open = false;
+    }
+    if !is_open {
+        state.cached_plan = None;
     }
     state.open = is_open;
     result_out

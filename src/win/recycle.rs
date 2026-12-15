@@ -1,6 +1,7 @@
 use crate::win::shell::move_to_recycle_bin as shell_recycle_fallback;
-use crate::win::{to_long_win_path, to_wide_null};
+use crate::win::{strip_win_long_prefix, to_long_win_path, to_wide_null};
 use std::fs;
+use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::null_mut;
@@ -10,8 +11,8 @@ use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, HANDL
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDriveTypeW, GetFileAttributesW, MoveFileExW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_READONLY, INVALID_FILE_ATTRIBUTES,
+    GetDriveTypeW, GetFileAttributesW, GetVolumeInformationW, MoveFileExW, SetFileAttributesW,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -31,6 +32,7 @@ pub struct RecycledRecord {
 pub struct FastRecycleResult {
     pub fast_records: Vec<RecycledRecord>,
     pub fallback_count: usize,
+    pub error: Option<String>,
 }
 
 /// Retrieves and caches the current Windows user's SID string (e.g. "S-1-5-21-...").
@@ -49,25 +51,27 @@ fn query_current_user_sid() -> Option<String> {
 
         let mut needed: u32 = 0;
         GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
-        if needed == 0 {
+        if (needed as usize) < size_of::<TOKEN_USER>() {
             CloseHandle(token);
             return None;
         }
 
-        let mut buf = vec![0u8; needed as usize];
+        // Allocate 8-byte aligned storage for TOKEN_USER (avoiding unaligned reference UB on x64)
+        let mut buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+        let buf_bytes = (buf.len() * size_of::<u64>()) as u32;
         let ok = GetTokenInformation(
             token,
             TokenUser,
             buf.as_mut_ptr() as *mut _,
-            needed,
+            buf_bytes,
             &mut needed,
         );
         CloseHandle(token);
-        if ok == 0 {
+        if ok == 0 || (needed as usize) < size_of::<TOKEN_USER>() {
             return None;
         }
 
-        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let token_user = std::ptr::read_unaligned(buf.as_ptr() as *const TOKEN_USER);
         let mut sid_ptr: *mut u16 = null_mut();
         if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
             return None;
@@ -108,9 +112,8 @@ fn current_utc_filetime() -> u64 {
 /// - [24..28] u32 LE: UTF-16 path length including trailing NUL
 /// - [28..]   UTF-16LE NUL-terminated original absolute path
 pub fn encode_recycle_i_v2(original_path: &Path, original_size: u64, deletion_ft: u64) -> Vec<u8> {
-    let raw_str = original_path.to_string_lossy();
-    let clean_str = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
-    let clean_path = Path::new(clean_str);
+    let clean_str = strip_win_long_prefix(original_path);
+    let clean_path = Path::new(&clean_str);
     let mut wide: Vec<u16> = clean_path.as_os_str().encode_wide().collect();
     wide.push(0);
 
@@ -159,14 +162,36 @@ fn local_drive_root(path: &Path) -> Option<PathBuf> {
 
 fn win_long_path_buf(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
-    if s.starts_with(r"\\?\") || s.len() < 240 {
+    if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") || s.len() < 240 || !path.is_absolute() {
         return path.to_path_buf();
     }
-    if let Some(unc) = s.strip_prefix(r"\\") {
+    let normalized = s.replace('/', "\\");
+    if let Some(unc) = normalized.strip_prefix(r"\\") {
         PathBuf::from(format!(r"\\?\UNC\{}", unc))
     } else {
-        PathBuf::from(format!(r"\\?\{}", s))
+        PathBuf::from(format!(r"\\?\{}", normalized))
     }
+}
+
+fn is_ntfs_or_refs_volume(drive_root_w: &[u16]) -> bool {
+    let mut fs_name = [0u16; 32];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            drive_root_w.as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let name = crate::win::from_wide_null(&fs_name);
+    name.eq_ignore_ascii_case("NTFS") || name.eq_ignore_ascii_case("ReFS")
 }
 
 fn win_move_long(src: &Path, dst: &Path) -> Result<(), String> {
@@ -176,7 +201,7 @@ fn win_move_long(src: &Path, dst: &Path) -> Result<(), String> {
     if ok != 0 {
         return Ok(());
     }
-    // Retry once after stripping READONLY attribute if present
+    // Retry once after stripping READONLY attribute if present (restoring on failure)
     let attrs = unsafe { GetFileAttributesW(src_w.as_ptr()) };
     if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
         let cleared = attrs & !FILE_ATTRIBUTE_READONLY;
@@ -192,6 +217,11 @@ fn win_move_long(src: &Path, dst: &Path) -> Result<(), String> {
         if ok2 != 0 {
             return Ok(());
         }
+        let code = unsafe { GetLastError() };
+        unsafe {
+            SetFileAttributesW(src_w.as_ptr(), attrs);
+        }
+        return Err(format!("MoveFileExW 失敗 (Win32 錯誤碼 {})", code));
     }
     let code = unsafe { GetLastError() };
     Err(format!("MoveFileExW 失敗 (Win32 錯誤碼 {})", code))
@@ -204,11 +234,11 @@ pub fn try_fast_recycle_one(path: &Path) -> Result<RecycledRecord, String> {
     let sid = current_user_sid().ok_or_else(|| "無法取得目前使用者 SID".to_string())?;
     let drive_root = local_drive_root(path).ok_or_else(|| "非本機磁碟路徑".to_string())?;
 
-    // Only use one-step NTFS recycle on local fixed drives
+    // Only use one-step NTFS recycle on local fixed NTFS/ReFS volumes (exFAT/FAT32 fall back to Shell)
     let drive_w = to_wide_null(drive_root.as_os_str());
     let dtype = unsafe { GetDriveTypeW(drive_w.as_ptr()) };
-    if dtype != DRIVE_FIXED {
-        return Err("非本機固定磁碟".to_string());
+    if dtype != DRIVE_FIXED || !is_ntfs_or_refs_volume(&drive_w) {
+        return Err("非本機固定 NTFS 磁碟".to_string());
     }
 
     // Never recurse on paths already inside $Recycle.Bin or drive root itself
@@ -217,13 +247,11 @@ pub fn try_fast_recycle_one(path: &Path) -> Result<RecycledRecord, String> {
         return Err("不適用於此路徑".to_string());
     }
 
-    let bin_root = drive_root.join("$Recycle.Bin");
-    if !bin_root.is_dir() {
-        return Err("此磁碟機尚未初始化 $Recycle.Bin".to_string());
-    }
-    let user_bin = bin_root.join(sid);
+    // Require an already-initialized per-user Recycle Bin (proper ACLs, Hidden+System, desktop.ini).
+    // If uninitialized, let Shell fallback initialize it properly on the first recycle.
+    let user_bin = drive_root.join("$Recycle.Bin").join(sid);
     if !user_bin.is_dir() {
-        fs::create_dir_all(&user_bin).map_err(|e| format!("無法建立使用者回收筒目錄: {}", e))?;
+        return Err("此磁碟機尚未初始化使用者回收筒".to_string());
     }
 
     let long_src = win_long_path_buf(path);
@@ -233,7 +261,7 @@ pub fn try_fast_recycle_one(path: &Path) -> Result<RecycledRecord, String> {
         String::new()
     } else {
         match path.extension().and_then(|e| e.to_str()) {
-            Some(e) if !e.is_empty() => format!(".{}", e),
+            Some(e) if !e.is_empty() && e.len() <= 32 => format!(".{}", e),
             _ => String::new(),
         }
     };
@@ -243,7 +271,9 @@ pub fn try_fast_recycle_one(path: &Path) -> Result<RecycledRecord, String> {
         let tok = generate_recycle_token(attempt);
         let r_path = user_bin.join(format!("$R{}{}", tok, ext_suffix));
         let i_path = user_bin.join(format!("$I{}{}", tok, ext_suffix));
-        if !r_path.exists() && !i_path.exists() {
+        let r_long = win_long_path_buf(&r_path);
+        let i_long = win_long_path_buf(&i_path);
+        if fs::symlink_metadata(&r_long).is_err() && fs::symlink_metadata(&i_long).is_err() {
             chosen = Some((r_path, i_path));
             break;
         }
@@ -256,7 +286,8 @@ pub fn try_fast_recycle_one(path: &Path) -> Result<RecycledRecord, String> {
     win_move_long(path, &r_path)?;
 
     // Step 2: Write standard Windows $I v2 metadata (rollback on failure)
-    if let Err(e) = fs::write(&i_path, &i_bytes) {
+    let i_long = win_long_path_buf(&i_path);
+    if let Err(e) = fs::write(&i_long, &i_bytes) {
         let _ = win_move_long(&r_path, path);
         return Err(format!("寫入回收筒 $I 資訊檔失敗: {}", e));
     }
@@ -271,11 +302,12 @@ pub fn try_fast_recycle_one(path: &Path) -> Result<RecycledRecord, String> {
 
 /// Fast-recycles all eligible local NTFS paths in O(1) with per-item progress & cancel support,
 /// transparently falling back to COM-initialized `SHFileOperationW` for network shares / FAT32.
+/// Always preserves already-recycled `fast_records` even if a later fallback item fails.
 pub fn fast_recycle_batch_with_progress<F>(
     paths: &[PathBuf],
     cancelled: &AtomicBool,
     mut on_progress: F,
-) -> Result<FastRecycleResult, String>
+) -> FastRecycleResult
 where
     F: FnMut(usize, &Path),
 {
@@ -285,7 +317,7 @@ where
 
     for p in paths {
         if cancelled.load(Ordering::Relaxed) {
-            return Ok(res);
+            return res;
         }
         match try_fast_recycle_one(p) {
             Ok(rec) => {
@@ -300,27 +332,31 @@ where
     // Fallback one item at a time so progress stays live and user can Cancel anytime
     for p in &fallback {
         if cancelled.load(Ordering::Relaxed) {
-            return Ok(res);
+            return res;
         }
-        shell_recycle_fallback(std::slice::from_ref(p))?;
+        if let Err(e) = shell_recycle_fallback(std::slice::from_ref(p)) {
+            res.error = Some(e);
+            break;
+        }
         res.fallback_count += 1;
         done += 1;
         on_progress(done, p);
     }
 
-    Ok(res)
+    res
 }
 
 /// Restores a fast-recycled item back to its exact original location (instant Undo).
 pub fn restore_recycled(record: &RecycledRecord) -> Result<(), String> {
     let orig_long = win_long_path_buf(&record.original_path);
-    if orig_long.exists() {
+    if fs::symlink_metadata(&orig_long).is_ok() {
         return Err(format!(
             "原位置已存在同名項目，無法還原：{}",
             record.original_path.display()
         ));
     }
-    if !record.r_path.exists() {
+    let r_long = win_long_path_buf(&record.r_path);
+    if fs::symlink_metadata(&r_long).is_err() {
         return Err("資源回收筒中的檔案已被清空或移動，無法還原".to_string());
     }
     if let Some(parent) = orig_long.parent() {
@@ -328,20 +364,21 @@ pub fn restore_recycled(record: &RecycledRecord) -> Result<(), String> {
     }
     win_move_long(&record.r_path, &record.original_path)
         .map_err(|e| format!("還原失敗: {}", e))?;
-    let _ = fs::remove_file(&record.i_path);
+    let _ = fs::remove_file(win_long_path_buf(&record.i_path));
     Ok(())
 }
 
 /// Moves a previously restored item back into the Recycle Bin (Redo).
 pub fn re_recycle(record: &RecycledRecord) -> Result<(), String> {
     let orig_long = win_long_path_buf(&record.original_path);
-    if !orig_long.exists() {
+    if fs::symlink_metadata(&orig_long).is_err() {
         return Err("項目已不存在，無法重做移至資源回收筒".to_string());
     }
     win_move_long(&record.original_path, &record.r_path)
         .map_err(|e| format!("重做移至資源回收筒失敗: {}", e))?;
-    if let Err(e) = fs::write(&record.i_path, &record.i_bytes) {
-        let _ = fs::rename(&record.r_path, &record.original_path);
+    let i_long = win_long_path_buf(&record.i_path);
+    if let Err(e) = fs::write(&i_long, &record.i_bytes) {
+        let _ = win_move_long(&record.r_path, &record.original_path);
         return Err(format!("寫入回收筒 $I 資訊檔失敗: {}", e));
     }
     Ok(())
@@ -365,7 +402,9 @@ mod tests {
         assert_eq!(bytes.len(), 28 + wchar_len * 2);
 
         let decoded_units: Vec<u16> = bytes[28..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(*decoded_units.last().unwrap(), 0);

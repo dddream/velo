@@ -336,15 +336,19 @@ fn decode_wic_rgba_inner(
         let _ = ((*(*decoder.as_ptr()).vtbl).get_frame_count)(decoder.as_ptr(), &mut frame_count);
 
         let mut embedded_thumb: Option<ComPtr<IWICBitmapSource>> = None;
+        // Only use embedded thumbnails for small grid previews (<= 512 px) so high-res Quick Look
+        // (1600 px) decodes the crisp full frame instead of a blurry 160 px EXIF thumbnail.
+        let use_embedded = allow_embedded_thumb && max_dim.is_some_and(|lim| lim <= 512);
         if frame_count > 0 {
             let hr = ((*(*decoder.as_ptr()).vtbl).get_frame)(decoder.as_ptr(), 0, &mut frame_raw);
-            if allow_embedded_thumb && succeeded(hr) && !frame_raw.is_null() {
+            if use_embedded && succeeded(hr) && !frame_raw.is_null() {
                 let mut th_raw: *mut IWICBitmapSource = null_mut();
                 let th_hr = ((*(*frame_raw).vtbl).get_thumbnail)(frame_raw, &mut th_raw);
                 if succeeded(th_hr) && !th_raw.is_null() {
                     let th = ComPtr(th_raw);
                     if let Some((tw, th_h)) = source_size(th.as_ptr()) {
-                        if tw.max(th_h) >= 128 {
+                        let min_ok = max_dim.unwrap_or(128).clamp(128, 256);
+                        if tw.max(th_h) >= min_ok {
                             embedded_thumb = Some(th);
                         }
                     }
@@ -358,7 +362,7 @@ fn decode_wic_rgba_inner(
         };
 
         // Fallback to decoder-level thumbnail if frame 0 couldn't be retrieved
-        if allow_embedded_thumb && embedded_thumb.is_none() && frame_guard.is_none() {
+        if use_embedded && embedded_thumb.is_none() && frame_guard.is_none() {
             let mut th_raw: *mut IWICBitmapSource = null_mut();
             let th_hr = ((*(*decoder.as_ptr()).vtbl).get_thumbnail)(decoder.as_ptr(), &mut th_raw);
             if succeeded(th_hr) && !th_raw.is_null() {
@@ -368,11 +372,13 @@ fn decode_wic_rgba_inner(
 
         let source_ptr: *mut IWICBitmapSource = if let Some(ref th) = embedded_thumb {
             th.as_ptr()
-        } else if let Some(ref fr) = frame_guard {
-            fr.as_ptr() as *mut IWICBitmapSource
         } else {
-            return None;
+            let fr = frame_guard.as_ref()?;
+            fr.as_ptr() as *mut IWICBitmapSource
         };
+
+        const MAX_WIC_EDGE: u32 = 16_384;
+        const MAX_WIC_BYTES: usize = 256 * 1024 * 1024; // 256 MiB safety cap against crafted OOM headers
 
         let (src_w, src_h) = source_size(source_ptr)?;
         let (dst_w, dst_h) = match max_dim {
@@ -388,31 +394,32 @@ fn decode_wic_rgba_inner(
                 factory.as_ptr(),
                 &mut scaler_raw,
             );
-            if succeeded(hr) && !scaler_raw.is_null() {
-                let scaler = ComPtr(scaler_raw);
-                let hr = ((*(*scaler.as_ptr()).vtbl).initialize)(
-                    scaler.as_ptr(),
-                    source_ptr,
-                    dst_w,
-                    dst_h,
-                    WIC_BITMAP_INTERPOLATION_MODE_FANT,
-                );
-                if succeeded(hr) {
-                    let p = scaler.as_ptr() as *mut IWICBitmapSource;
-                    scaler_guard = Some(scaler);
-                    p
-                } else {
-                    source_ptr
-                }
-            } else {
-                source_ptr
+            if !succeeded(hr) || scaler_raw.is_null() {
+                return None;
             }
+            let scaler = ComPtr(scaler_raw);
+            let hr = ((*(*scaler.as_ptr()).vtbl).initialize)(
+                scaler.as_ptr(),
+                source_ptr,
+                dst_w,
+                dst_h,
+                WIC_BITMAP_INTERPOLATION_MODE_FANT,
+            );
+            if !succeeded(hr) {
+                return None;
+            }
+            let p = scaler.as_ptr() as *mut IWICBitmapSource;
+            scaler_guard = Some(scaler);
+            p
         } else {
             source_ptr
         };
         let _keep_scaler_alive = &scaler_guard;
 
         let (out_w, out_h) = source_size(scaled_ptr)?;
+        if out_w == 0 || out_h == 0 || out_w > MAX_WIC_EDGE || out_h > MAX_WIC_EDGE {
+            return None;
+        }
 
         let mut conv_raw: *mut IWICFormatConverter = null_mut();
         let hr = ((*(*factory.as_ptr()).vtbl).create_format_converter)(
@@ -452,13 +459,19 @@ fn decode_wic_rgba_inner(
 
         let stride = out_w.checked_mul(4)?;
         let buf_len = (stride as usize).checked_mul(out_h as usize)?;
-        let mut rgba = vec![0u8; buf_len];
+        if buf_len == 0 || buf_len > MAX_WIC_BYTES {
+            return None;
+        }
+        let buf_len_u32 = u32::try_from(buf_len).ok()?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(buf_len).ok()?;
+        rgba.resize(buf_len, 0u8);
 
         let hr = ((*(*(conv.as_ptr() as *mut IWICBitmapSource)).vtbl).copy_pixels)(
             conv.as_ptr() as *mut IWICBitmapSource,
             null(),
             stride,
-            buf_len as u32,
+            buf_len_u32,
             rgba.as_mut_ptr(),
         );
         if !succeeded(hr) {
@@ -466,7 +479,7 @@ fn decode_wic_rgba_inner(
         }
 
         if is_bgra {
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
         }

@@ -50,9 +50,7 @@ pub fn icon_button(
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
 
-    let bg = if active {
-        pal.accent_soft
-    } else if enabled && resp.is_pointer_button_down_on() {
+    let bg = if active || (enabled && resp.is_pointer_button_down_on()) {
         pal.accent_soft
     } else if enabled && resp.hovered() {
         pal.row_hover

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::ptr::{copy_nonoverlapping, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows_sys::core::{GUID, HRESULT};
-use windows_sys::Win32::Foundation::{BOOL, HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{GlobalFree, BOOL, HWND, POINT, RECT};
 use windows_sys::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL};
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::{
@@ -27,6 +27,8 @@ const DRAGDROP_S_USEDEFAULTCURSORS: HRESULT = 0x0004_0102;
 
 const MK_LBUTTON: u32 = 0x0001;
 const VK_LBUTTON: i32 = 0x01;
+const VK_RBUTTON: i32 = 0x02;
+const SM_SWAPBUTTON: i32 = 23;
 const WM_LBUTTONUP: u32 = 0x0202;
 const GA_ROOT: u32 = 2;
 
@@ -69,12 +71,30 @@ const BHID_DATA_OBJECT: GUID = GUID {
 #[link(name = "ole32")]
 extern "system" {
     fn OleInitialize(pv_reserved: *mut c_void) -> HRESULT;
+    fn OleUninitialize();
     fn DoDragDrop(
         p_data_obj: *mut c_void,
         p_drop_source: *mut c_void,
         dw_ok_effects: u32,
         pdw_effect: *mut u32,
     ) -> HRESULT;
+}
+
+struct OleInitGuard(bool);
+
+impl OleInitGuard {
+    unsafe fn init() -> Self {
+        let hr = OleInitialize(null_mut());
+        Self(hr == S_OK || hr == S_FALSE)
+    }
+}
+
+impl Drop for OleInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { OleUninitialize() };
+        }
+    }
 }
 
 #[link(name = "shell32")]
@@ -103,6 +123,7 @@ extern "system" {
     fn WindowFromPoint(point: POINT) -> HWND;
     fn GetAncestor(hwnd: HWND, ga_flags: u32) -> HWND;
     fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetSystemMetrics(n_index: i32) -> i32;
     fn ReleaseCapture() -> BOOL;
     fn PostMessageW(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> BOOL;
 }
@@ -153,7 +174,12 @@ pub fn should_handoff_to_os_drag(hwnd: HWND) -> bool {
         return false;
     }
     unsafe {
-        if (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) == 0 {
+        let primary_vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        if (GetAsyncKeyState(primary_vk) as u16 & 0x8000) == 0 {
             return false;
         }
         let mut screen_pt = POINT { x: 0, y: 0 };
@@ -204,7 +230,7 @@ pub fn start_ole_file_drag(hwnd: HWND, paths: &[PathBuf]) -> DragOutOutcome {
     }
 
     unsafe {
-        let _ = OleInitialize(null_mut());
+        let _ole = OleInitGuard::init();
         let _ = ReleaseCapture();
 
         let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
@@ -287,7 +313,7 @@ unsafe fn try_create_shell_item_array_data_object(paths: &[PathBuf]) -> Option<*
         ILFree(pidl);
     }
 
-    if hr_arr != S_OK || item_array.is_null() {
+    if hr_arr < 0 || item_array.is_null() {
         return None;
     }
 
@@ -301,9 +327,12 @@ unsafe fn try_create_shell_item_array_data_object(paths: &[PathBuf]) -> Option<*
     );
     ((*(*item_array).vtbl).base.release)(item_array as *mut c_void);
 
-    if hr_bind == S_OK && !data_obj.is_null() {
+    if hr_bind >= 0 && !data_obj.is_null() {
         Some(data_obj)
     } else {
+        if !data_obj.is_null() {
+            ((*(*(data_obj as *mut ComUnknown)).vtbl).release)(data_obj);
+        }
         None
     }
 }
@@ -468,7 +497,7 @@ unsafe fn create_hdrop_data_object(paths: &[PathBuf]) -> *mut c_void {
 
 fn is_hdrop_format(fe: &FORMATETC) -> bool {
     fe.cfFormat == CF_HDROP
-        && fe.dwAspect == DVASPECT_CONTENT as u32
+        && fe.dwAspect == DVASPECT_CONTENT
         && (fe.tymed & (TYMED_HGLOBAL as u32)) != 0
 }
 
@@ -487,6 +516,7 @@ unsafe fn build_hdrop_hglobal(paths: &[PathBuf]) -> *mut c_void {
     }
     let ptr = GlobalLock(hmem) as *mut u8;
     if ptr.is_null() {
+        GlobalFree(hmem);
         return null_mut();
     }
     let df = DROPFILES {
@@ -725,7 +755,7 @@ unsafe extern "system" fn en_next(
         *rgelt = FORMATETC {
             cfFormat: CF_HDROP,
             ptd: null_mut(),
-            dwAspect: DVASPECT_CONTENT as u32,
+            dwAspect: DVASPECT_CONTENT,
             lindex: -1,
             tymed: TYMED_HGLOBAL as u32,
         };
@@ -785,7 +815,6 @@ mod tests {
 
     #[link(name = "ole32")]
     extern "system" {
-        fn OleUninitialize();
         fn ReleaseStgMedium(p_medium: *mut STGMEDIUM);
     }
 
@@ -808,7 +837,7 @@ mod tests {
         let fe = FORMATETC {
             cfFormat: CF_HDROP,
             ptd: null_mut(),
-            dwAspect: DVASPECT_CONTENT as u32,
+            dwAspect: DVASPECT_CONTENT,
             lindex: -1,
             tymed: TYMED_HGLOBAL as u32,
         };
@@ -870,7 +899,7 @@ mod tests {
             let fe_hida = FORMATETC {
                 cfFormat: cf_hida,
                 ptd: null_mut(),
-                dwAspect: DVASPECT_CONTENT as u32,
+                dwAspect: DVASPECT_CONTENT,
                 lindex: -1,
                 tymed: TYMED_HGLOBAL as u32,
             };

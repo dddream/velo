@@ -4,12 +4,14 @@ use crate::ui::icons::paint_file_icon;
 use crate::ui::theme::Palette;
 use crate::ui::{AppAction, DragState};
 use eframe::egui::{self, CornerRadius, Rect, RichText, Vec2};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Default)]
 pub struct ShelfState {
     pub open: bool,
     pub items: Vec<PathBuf>,
+    kind_cache: HashMap<PathBuf, FileKind>,
 }
 
 impl ShelfState {
@@ -21,6 +23,14 @@ impl ShelfState {
                 .iter()
                 .any(|x| x.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()));
             if !exists {
+                let is_dir = p.is_dir();
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                self.kind_cache
+                    .insert(p.clone(), FileKind::from_ext(is_dir, &ext));
                 self.items.push(p.clone());
                 added += 1;
             }
@@ -33,16 +43,19 @@ impl ShelfState {
 
     pub fn remove_at(&mut self, idx: usize) {
         if idx < self.items.len() {
-            self.items.remove(idx);
+            let removed = self.items.remove(idx);
+            self.kind_cache.remove(&removed);
         }
     }
 
     pub fn clear(&mut self) {
         self.items.clear();
+        self.kind_cache.clear();
     }
 
     pub fn retain_existing(&mut self) {
         self.items.retain(|p| p.exists());
+        self.kind_cache.retain(|p, _| self.items.contains(p));
     }
 }
 
@@ -52,19 +65,20 @@ pub fn show_shelf_tray(
     t: &Strings,
     shelf: &mut ShelfState,
     active_pane: PaneId,
-    drag: &DragState,
+    drag: &mut DragState,
     actions: &mut Vec<AppAction>,
 ) {
     let tray_rect = ui.max_rect();
-    if drag.active && ui.rect_contains_pointer(tray_rect) {
+    if drag.active && !drag.is_right_drag && ui.rect_contains_pointer(tray_rect) {
         ui.painter().rect_stroke(
             tray_rect,
             CornerRadius::same(4),
             egui::Stroke::new(1.8_f32, pal.accent),
             egui::StrokeKind::Inside,
         );
-        if ui.input(|i| i.pointer.any_released()) {
+        if ui.input(|i| drag.release_matched(i)) {
             actions.push(AppAction::AddToShelf(drag.sources.clone()));
+            drag.clear();
         }
     }
     ui.horizontal(|ui| {
@@ -144,13 +158,12 @@ pub fn show_shelf_tray(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 for (i, path) in shelf.items.iter().enumerate() {
-                    let is_dir = path.is_dir();
                     let name = path_display_name(path);
-                    let kind = if is_dir {
-                        FileKind::Directory
-                    } else {
-                        FileKind::Other
-                    };
+                    let kind = shelf
+                        .kind_cache
+                        .get(path)
+                        .copied()
+                        .unwrap_or(FileKind::Other);
                     egui::Frame::new()
                         .fill(pal.bg_elevated)
                         .stroke(egui::Stroke::new(1.0_f32, pal.border))

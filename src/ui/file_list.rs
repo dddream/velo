@@ -9,7 +9,7 @@ use crate::model::{
 use crate::ui::context_menu::show_file_context_menu;
 use crate::ui::icons::{icon_button, paint_file_icon, UiIcon};
 use crate::ui::theme::Palette;
-use crate::ui::{AppAction, DragState};
+use crate::ui::{AppAction, DragState, TransferMode};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
@@ -31,6 +31,7 @@ pub struct MarqueeState {
     pub active: bool,
     pub base_selection: HashSet<PathBuf>,
     pub additive: bool,
+    pub last_sel_rect: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -80,7 +81,7 @@ fn marquee_intersecting_rows(
             y_pad,
         } => {
             let cols = cols.max(1);
-            let grid_rows = (total_rows + cols - 1) / cols;
+            let grid_rows = total_rows.div_ceil(cols);
             let first_gr =
                 ((sel_rect.top() / row_stride).floor().max(0.0) as usize).min(grid_rows);
             let last_gr_excl =
@@ -127,6 +128,11 @@ pub struct TabState {
     pub is_loading: bool,
     pub is_sorting: bool,
     pub from_cache: bool,
+    pub view_dirty: bool,
+    pub view_rev: u64,
+    pub selection_rev: u64,
+    cached_view_totals: (u64, u64, u64, u64), // (view_rev, dir_size_gen, max_size, total_bytes)
+    cached_sel_bytes: (u64, u64, usize, u64), // (selection_rev, dir_size_gen, selected_len, bytes)
     pub last_scan_ms: f64,
     pub error: Option<String>,
     pub inline_rename: Option<InlineRenameState>,
@@ -162,6 +168,11 @@ impl TabState {
             is_loading: false,
             is_sorting: false,
             from_cache: false,
+            view_dirty: false,
+            view_rev: 1,
+            selection_rev: 1,
+            cached_view_totals: (0, 0, 0, 0),
+            cached_sel_bytes: (0, 0, 0, 0),
             last_scan_ms: 0.0,
             error: None,
             inline_rename: None,
@@ -171,6 +182,29 @@ impl TabState {
             last_grid_cols: 1,
             last_scroll_y: 0.0,
         }
+    }
+
+    pub fn clear_interaction_state(&mut self) {
+        self.marquee = None;
+        self.marquee_scroll_to = None;
+        self.right_press_origin = None;
+        self.last_scroll_y = 0.0;
+    }
+
+    pub fn mark_selection_changed(&mut self) {
+        self.selection_rev = self.selection_rev.wrapping_add(1).max(1);
+    }
+
+    pub fn selected_items_ordered(&self) -> Vec<(PathBuf, bool)> {
+        self.visible_indices
+            .iter()
+            .filter_map(|&idx| {
+                let e = self.entries.get(idx)?;
+                self.selected
+                    .contains(&e.path)
+                    .then(|| (e.path.clone(), e.is_dir))
+            })
+            .collect()
     }
 
     pub fn title(&self) -> String {
@@ -228,40 +262,78 @@ impl TabState {
     pub fn apply_visible_indices(&mut self, indices: Vec<usize>) {
         self.visible_indices = indices;
         self.is_sorting = false;
+        self.view_dirty = false;
+        self.view_rev = self.view_rev.wrapping_add(1).max(1);
+
+        // Unconditionally keep cursor_row & anchor_row in bounds whenever visible list shrinks
+        let len = self.visible_indices.len();
+        if len == 0 {
+            self.cursor_row = None;
+            self.anchor_row = None;
+        } else {
+            if let Some(c) = self.cursor_row {
+                if c >= len {
+                    self.cursor_row = Some(len - 1);
+                }
+            }
+            if let Some(a) = self.anchor_row {
+                if a >= len {
+                    self.anchor_row = Some(len - 1);
+                }
+            }
+        }
 
         if let Some(target) = self.pending_select.take() {
             if let Some(row) = self.visible_indices.iter().position(|&idx| {
-                self.entries.get(idx).map_or(false, |e| {
+                self.entries.get(idx).is_some_and(|e| {
                     e.path
                         .to_string_lossy()
                         .eq_ignore_ascii_case(&target.to_string_lossy())
                 })
             }) {
-                let path = self.entries[self.visible_indices[row]].path.clone();
-                self.selected.clear();
-                self.selected.insert(path);
-                self.cursor_row = Some(row);
-                self.anchor_row = Some(row);
-                self.scroll_to_row = Some(row);
+                if let Some(path) = self
+                    .visible_indices
+                    .get(row)
+                    .and_then(|&idx| self.entries.get(idx))
+                    .map(|e| e.path.clone())
+                {
+                    self.selected.clear();
+                    self.selected.insert(path);
+                    self.cursor_row = Some(row);
+                    self.anchor_row = Some(row);
+                    self.scroll_to_row = Some(row);
+                    self.mark_selection_changed();
+                }
             }
-        } else if !self.filter_query.is_empty() && !self.visible_indices.is_empty() {
-            if self
+        } else if !self.filter_query.is_empty()
+            && !self.visible_indices.is_empty()
+            && self
                 .cursor_row
-                .map_or(true, |r| r >= self.visible_indices.len())
-            {
-                self.select_row(0, false, false);
-                self.scroll_to_row = Some(0);
-            }
+                .is_none_or(|r| r >= self.visible_indices.len())
+        {
+            self.select_row(0, false, false);
+            self.scroll_to_row = Some(0);
         }
     }
 
     pub fn select_row(&mut self, row: usize, ctrl: bool, shift: bool) {
-        if row >= self.visible_indices.len() {
+        let len = self.visible_indices.len();
+        if row >= len {
             return;
         }
-        let path = self.entries[self.visible_indices[row]].path.clone();
+        let Some(path) = self
+            .visible_indices
+            .get(row)
+            .and_then(|&idx| self.entries.get(idx))
+            .map(|e| e.path.clone())
+        else {
+            return;
+        };
         if shift {
-            let anchor = self.anchor_row.unwrap_or(row);
+            let anchor = self
+                .anchor_row
+                .map(|a| a.min(len - 1))
+                .unwrap_or(row);
             let (lo, hi) = if anchor <= row {
                 (anchor, row)
             } else {
@@ -271,8 +343,14 @@ impl TabState {
                 self.selected.clear();
             }
             for r in lo..=hi {
-                let p = self.entries[self.visible_indices[r]].path.clone();
-                self.selected.insert(p);
+                if let Some(p) = self
+                    .visible_indices
+                    .get(r)
+                    .and_then(|&idx| self.entries.get(idx))
+                    .map(|e| e.path.clone())
+                {
+                    self.selected.insert(p);
+                }
             }
             self.cursor_row = Some(row);
         } else if ctrl {
@@ -289,6 +367,7 @@ impl TabState {
             self.cursor_row = Some(row);
             self.anchor_row = Some(row);
         }
+        self.mark_selection_changed();
     }
 
     pub fn move_cursor(&mut self, delta: isize, extend_selection: bool) {
@@ -483,22 +562,35 @@ pub fn show_pane(
                         },
                     );
                 } else {
-                    let (max_size_in_view, total_bytes_in_view) = tab.visible_indices.iter().fold(
-                        (0u64, 0u64),
-                        |(mx, sum), &idx| {
-                            let sz = tab.entries.get(idx).map_or(0, |e| {
-                                if e.is_dir {
-                                    dir_sizes
-                                        .get(&e.path)
-                                        .filter(|d| !d.computing)
-                                        .map_or(0, |d| d.bytes)
-                                } else {
-                                    e.size
-                                }
+                    // Only compute Details size-bar totals in Details mode, cached by (view_rev, dir_size_gen)
+                    // with ONE single dir_sizes mutex lock instead of O(N) locks every frame!
+                    let (max_size_in_view, total_bytes_in_view) = if view_mode == ViewMode::Details {
+                        let ds_gen = dir_sizes.completed_gen();
+                        if tab.cached_view_totals.0 != tab.view_rev
+                            || tab.cached_view_totals.1 != ds_gen
+                        {
+                            let (mx, sum) = dir_sizes.with_entries(|snap| {
+                                tab.visible_indices
+                                    .iter()
+                                    .fold((0u64, 0u64), |(mx, sum), &idx| {
+                                        let sz = tab.entries.get(idx).map_or(0, |e| {
+                                            if e.is_dir {
+                                                snap.get(&e.path)
+                                                    .filter(|d| !d.computing)
+                                                    .map_or(0, |d| d.bytes)
+                                            } else {
+                                                e.size
+                                            }
+                                        });
+                                        (mx.max(sz), sum.saturating_add(sz))
+                                    })
                             });
-                            (mx.max(sz), sum.saturating_add(sz))
-                        },
-                    );
+                            tab.cached_view_totals = (tab.view_rev, ds_gen, mx, sum);
+                        }
+                        (tab.cached_view_totals.2, tab.cached_view_totals.3)
+                    } else {
+                        (0, 0)
+                    };
 
                     let total_rows = tab.visible_indices.len();
 
@@ -514,6 +606,11 @@ pub fn show_pane(
                     let mut empty_clicked = false;
                     let mut pressed_on_file_drag_zone = false;
                     let pane_body_rect = ui.available_rect_before_wrap();
+                    let pane_layer_id = ui.layer_id();
+                    let pane_ctx = ui.ctx().clone();
+                    let pointer_is_on_pane_layer = |pos: Pos2| -> bool {
+                        pane_ctx.layer_id_at(pos) == Some(pane_layer_id)
+                    };
 
                     let (
                         ptr_primary_pressed,
@@ -535,20 +632,21 @@ pub fn show_pane(
                         )
                     });
                     if ptr_secondary_pressed {
-                        tab.right_press_origin = ptr_pos;
+                        tab.right_press_origin = ptr_pos.filter(|&p| pointer_is_on_pane_layer(p));
                     } else if !ptr_secondary_down {
                         tab.right_press_origin = None;
                     }
                     let right_press_origin = tab.right_press_origin;
+                    let left_origin_on_layer = ptr_press_origin.filter(|&o| pointer_is_on_pane_layer(o));
                     let moved_enough_for_drag = ptr_primary_down
                         && !ptr_mods.shift
-                        && ptr_press_origin
+                        && left_origin_on_layer
                             .zip(ptr_pos)
-                            .map_or(false, |(o, p)| (p - o).length() >= 6.0);
+                            .is_some_and(|(o, p)| (p - o).length() >= 6.0);
                     let moved_enough_for_right_drag = ptr_secondary_down
                         && right_press_origin
                             .zip(ptr_pos)
-                            .map_or(false, |(o, p)| (p - o).length() >= 6.0);
+                            .is_some_and(|(o, p)| (p - o).length() >= 6.0);
 
                     let (viewport_rect, scroll_y, content_h, marquee_layout) = if view_mode == ViewMode::Details {
                         tab.last_grid_cols = 1;
@@ -588,20 +686,25 @@ pub fn show_pane(
                             };
 
                             let is_selected = tab.selected.contains(&entry.path);
-                            let is_cut = cut_paths.contains(&entry.path);
+                            let is_cut = !cut_paths.is_empty() && cut_paths.contains(&entry.path);
                             let is_renaming = tab
                                 .inline_rename
                                 .as_ref()
-                                .map_or(false, |r| r.target_path == entry.path);
+                                .is_some_and(|r| r.target_path == entry.path);
                             let diff_status = diff_map
                                 .and_then(|m| m.get(&entry.name.to_lowercase()).copied());
-                            let tag_color =
-                                tags.get(&entry.path.to_string_lossy().to_lowercase()).copied();
+                            let tag_color = if tags.is_empty() {
+                                None
+                            } else {
+                                tags.get(&entry.path.to_string_lossy().to_lowercase()).copied()
+                            };
 
-                            let (rect, resp) = ui.allocate_exact_size(
+                            let (rect, _) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), row_h),
-                                Sense::click(),
+                                Sense::hover(),
                             );
+                            let row_id = ui.id().with(("detail_row", pane_id, tab.id, &entry.path));
+                            let resp = ui.interact(rect, row_id, Sense::click());
 
                             let drop_folder_hover = drag.active
                                 && entry.is_dir
@@ -614,7 +717,7 @@ pub fn show_pane(
                                     Stroke::new(1.6_f32, pal.accent),
                                     StrokeKind::Inside,
                                 );
-                                if ui.input(|i| i.pointer.any_released()) {
+                                if ui.input(|i| drag.release_matched(i)) {
                                     dropped_into_dir = Some(entry.path.clone());
                                 }
                             }
@@ -686,7 +789,7 @@ pub fn show_pane(
                                 pal.text_primary
                             };
 
-                            let has_badge = diff_status.map_or(false, DiffStatus::is_different);
+                            let has_badge = diff_status.is_some_and(DiffStatus::is_different);
                             let badge_reserve = if has_badge { 48.0 } else { 0.0 };
                             let tag_reserve = if tag_color.is_some() { 14.0 } else { 0.0 };
 
@@ -836,7 +939,7 @@ pub fn show_pane(
                                 Pos2::new(type_x + type_w, rect.top()),
                                 Vec2::new(size_w, row_h),
                             );
-                            let (mut size_label, numeric_size, dir_tooltip) = if entry.is_dir {
+                            let (mut size_label, numeric_size, dir_stats) = if entry.is_dir {
                                 match dir_sizes.get(&entry.path) {
                                     Some(info) if info.computing => {
                                         (t.computing.to_string(), None, None)
@@ -844,12 +947,7 @@ pub fn show_pane(
                                     Some(info) => (
                                         format_size(info.bytes),
                                         Some(info.bytes),
-                                        Some(format!(
-                                            "{} ({} / {})",
-                                            format_size(info.bytes),
-                                            info.files,
-                                            info.dirs
-                                        )),
+                                        Some((info.bytes, info.files, info.dirs)),
                                     ),
                                     None => ("—".to_string(), None, None),
                                 }
@@ -857,8 +955,15 @@ pub fn show_pane(
                                 (format_size(entry.size), Some(entry.size), None)
                             };
 
-                            if let Some(tip) = dir_tooltip {
-                                resp.clone().on_hover_text(tip);
+                            if let Some((b, f_cnt, d_cnt)) = dir_stats {
+                                resp.clone().on_hover_ui(|ui| {
+                                    ui.label(format!(
+                                        "{} ({} / {})",
+                                        format_size(b),
+                                        f_cnt,
+                                        d_cnt
+                                    ));
+                                });
                             }
 
                             if let Some(sz) = numeric_size {
@@ -933,7 +1038,9 @@ pub fn show_pane(
                                     Pos2::new(name_hit_right, rect.bottom()),
                                 );
                                 if ptr_primary_pressed
-                                    && ptr_pos.map_or(false, |p| drag_hit_rect.contains(p))
+                                    && ptr_pos.is_some_and(|p| {
+                                        drag_hit_rect.contains(p) && pointer_is_on_pane_layer(p)
+                                    })
                                 {
                                     pressed_on_file_drag_zone = true;
                                 }
@@ -941,7 +1048,8 @@ pub fn show_pane(
                                     && tab.marquee.is_none()
                                     && started_drag_paths.is_none()
                                     && moved_enough_for_drag
-                                    && ptr_press_origin.map_or(false, |o| drag_hit_rect.contains(o))
+                                    && left_origin_on_layer
+                                        .is_some_and(|o| drag_hit_rect.contains(o))
                                 {
                                     let paths = if is_selected {
                                         tab.selected_paths_ordered()
@@ -954,7 +1062,7 @@ pub fn show_pane(
                                     && tab.marquee.is_none()
                                     && started_drag_paths.is_none()
                                     && moved_enough_for_right_drag
-                                    && right_press_origin.map_or(false, |o| rect.contains(o))
+                                    && right_press_origin.is_some_and(|o| rect.contains(o))
                                 {
                                     let paths = if is_selected {
                                         tab.selected_paths_ordered()
@@ -972,35 +1080,39 @@ pub fn show_pane(
                                 } else if resp.middle_clicked() {
                                     middle_clicked_row = Some(row);
                                 }
-                                if resp.secondary_clicked() {
+                                if resp.secondary_clicked()
+                                    && !drag.active
+                                    && !moved_enough_for_right_drag
+                                {
                                     right_clicked_row = Some(row);
                                 }
 
-                                let sel_paths = if is_selected {
-                                    tab.selected_paths_ordered()
-                                } else {
-                                    vec![entry.path.clone()]
-                                };
-                                let single_is_dir = sel_paths.len() == 1 && entry.is_dir;
-                                let entry_path = entry.path.clone();
-                                let cur_dir = tab.current_dir.clone();
-
-                                resp.context_menu(|ui| {
-                                    show_file_context_menu(
-                                        ui,
-                                        t,
-                                        pane_id,
-                                        &cur_dir,
-                                        &sel_paths,
-                                        single_is_dir,
-                                        Some(&entry_path),
-                                        dual_pane,
-                                        has_clip_files,
-                                        has_7zip,
-                                        view_mode,
-                                        actions,
-                                    );
-                                });
+                                // Lazy context menu: compute selection ONLY when menu is actually open
+                                // (eliminates O(visible_rows x N) cloning per frame!)
+                                if !drag.active && !moved_enough_for_right_drag {
+                                    resp.context_menu(|ui| {
+                                        let sel_items = if is_selected {
+                                            tab.selected_items_ordered()
+                                        } else {
+                                            vec![(entry.path.clone(), entry.is_dir)]
+                                        };
+                                        let single_is_dir = sel_items.len() == 1 && entry.is_dir;
+                                        show_file_context_menu(
+                                            ui,
+                                            t,
+                                            pane_id,
+                                            &tab.current_dir,
+                                            &sel_items,
+                                            single_is_dir,
+                                            Some(&entry.path),
+                                            dual_pane,
+                                            has_clip_files,
+                                            has_7zip,
+                                            view_mode,
+                                            actions,
+                                        );
+                                    });
+                                }
                             }
                         }
 
@@ -1069,11 +1181,7 @@ pub fn show_pane(
                         };
 
                         tab.last_grid_cols = cols;
-                        let grid_rows = if total_rows == 0 {
-                            0
-                        } else {
-                            (total_rows + cols - 1) / cols
-                        };
+                        let grid_rows = total_rows.div_ceil(cols);
 
                         let mut scroll_area = egui::ScrollArea::vertical()
                             .id_salt(("file_list", pane_id, tab.id, view_mode as u8))
@@ -1121,22 +1229,25 @@ pub fn show_pane(
                                     };
 
                                     let is_selected = tab.selected.contains(&entry.path);
-                                    let is_cut = cut_paths.contains(&entry.path);
+                                    let is_cut = !cut_paths.is_empty() && cut_paths.contains(&entry.path);
                                     let is_renaming = tab
                                         .inline_rename
                                         .as_ref()
-                                        .map_or(false, |r| r.target_path == entry.path);
+                                        .is_some_and(|r| r.target_path == entry.path);
                                     let diff_status = diff_map
                                         .and_then(|m| m.get(&entry.name.to_lowercase()).copied());
-                                    let tag_color = tags
-                                        .get(&entry.path.to_string_lossy().to_lowercase())
-                                        .copied();
+                                    let tag_color = if tags.is_empty() {
+                                        None
+                                    } else {
+                                        tags.get(&entry.path.to_string_lossy().to_lowercase())
+                                            .copied()
+                                    };
 
                                     let x = band_rect.left() + pad + (col as f32) * (cell_w + gap);
                                     let y = band_rect.top() + if is_compact { 2.0 } else { gap * 0.5 };
                                     let card_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(cell_w, cell_h));
 
-                                    let id = ui.id().with(("grid_item", pane_id, tab.id, row));
+                                    let id = ui.id().with(("grid_item", pane_id, tab.id, &entry.path));
                                     let resp = ui.interact(card_rect, id, Sense::click());
 
                                     let drop_folder_hover = drag.active
@@ -1150,7 +1261,7 @@ pub fn show_pane(
                                             Stroke::new(1.8_f32, pal.accent),
                                             StrokeKind::Inside,
                                         );
-                                        if ui.input(|i| i.pointer.any_released()) {
+                                        if ui.input(|i| drag.release_matched(i)) {
                                             dropped_into_dir = Some(entry.path.clone());
                                         }
                                     }
@@ -1553,20 +1664,24 @@ pub fn show_pane(
                                     }
 
                                     if !is_renaming {
-                                        let hover_info = if entry.is_dir {
-                                            entry.name.clone()
-                                        } else {
-                                            format!(
-                                                "{}\n{}  ·  {}",
-                                                entry.name,
-                                                format_size(entry.size),
-                                                entry.modified_str
-                                            )
-                                        };
-                                        resp.clone().on_hover_text(hover_info);
+                                        resp.clone().on_hover_ui(|ui| {
+                                            if entry.is_dir {
+                                                ui.label(&entry.name);
+                                            } else {
+                                                ui.label(format!(
+                                                    "{}\n{}  ·  {}",
+                                                    entry.name,
+                                                    format_size(entry.size),
+                                                    entry.modified_str
+                                                ));
+                                            }
+                                        });
 
                                         if ptr_primary_pressed
-                                            && ptr_pos.map_or(false, |p| card_rect.contains(p))
+                                            && ptr_pos.is_some_and(|p| {
+                                                card_rect.contains(p)
+                                                    && pointer_is_on_pane_layer(p)
+                                            })
                                         {
                                             pressed_on_file_drag_zone = true;
                                         }
@@ -1574,7 +1689,8 @@ pub fn show_pane(
                                             && tab.marquee.is_none()
                                             && started_drag_paths.is_none()
                                             && moved_enough_for_drag
-                                            && ptr_press_origin.map_or(false, |o| card_rect.contains(o))
+                                            && left_origin_on_layer
+                                                .is_some_and(|o| card_rect.contains(o))
                                         {
                                             let paths = if is_selected {
                                                 tab.selected_paths_ordered()
@@ -1587,7 +1703,8 @@ pub fn show_pane(
                                             && tab.marquee.is_none()
                                             && started_drag_paths.is_none()
                                             && moved_enough_for_right_drag
-                                            && right_press_origin.map_or(false, |o| card_rect.contains(o))
+                                            && right_press_origin
+                                                .is_some_and(|o| card_rect.contains(o))
                                         {
                                             let paths = if is_selected {
                                                 tab.selected_paths_ordered()
@@ -1608,35 +1725,38 @@ pub fn show_pane(
                                         } else if resp.middle_clicked() {
                                             middle_clicked_row = Some(row);
                                         }
-                                        if resp.secondary_clicked() {
+                                        if resp.secondary_clicked()
+                                            && !drag.active
+                                            && !moved_enough_for_right_drag
+                                        {
                                             right_clicked_row = Some(row);
                                         }
 
-                                        let sel_paths = if is_selected {
-                                            tab.selected_paths_ordered()
-                                        } else {
-                                            vec![entry.path.clone()]
-                                        };
-                                        let single_is_dir = sel_paths.len() == 1 && entry.is_dir;
-                                        let entry_path = entry.path.clone();
-                                        let cur_dir = tab.current_dir.clone();
-
-                                        resp.context_menu(|ui| {
-                                            show_file_context_menu(
-                                                ui,
-                                                t,
-                                                pane_id,
-                                                &cur_dir,
-                                                &sel_paths,
-                                                single_is_dir,
-                                                Some(&entry_path),
-                                                dual_pane,
-                                                has_clip_files,
-                                                has_7zip,
-                                                view_mode,
-                                                actions,
-                                            );
-                                        });
+                                        if !drag.active && !moved_enough_for_right_drag {
+                                            resp.context_menu(|ui| {
+                                                let sel_items = if is_selected {
+                                                    tab.selected_items_ordered()
+                                                } else {
+                                                    vec![(entry.path.clone(), entry.is_dir)]
+                                                };
+                                                let single_is_dir =
+                                                    sel_items.len() == 1 && entry.is_dir;
+                                                show_file_context_menu(
+                                                    ui,
+                                                    t,
+                                                    pane_id,
+                                                    &tab.current_dir,
+                                                    &sel_items,
+                                                    single_is_dir,
+                                                    Some(&entry.path),
+                                                    dual_pane,
+                                                    has_clip_files,
+                                                    has_7zip,
+                                                    view_mode,
+                                                    actions,
+                                                );
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -1687,16 +1807,18 @@ pub fn show_pane(
 
                     // Rubber-band marquee multi-select box (all 4 view modes, virtualized + auto-scroll)
                     let mut marquee_suppress_click = false;
+                    let safe_vp_w = viewport_rect.width().max(0.0);
                     if ptr_primary_pressed
                         && !drag.active
                         && started_drag_paths.is_none()
                         && tab.inline_rename.is_none()
                         && !pressed_on_file_drag_zone
+                        && !ui.ctx().is_using_pointer()
                     {
                         if let Some(p) = ptr_pos {
-                            if viewport_rect.contains(p) {
+                            if viewport_rect.contains(p) && pointer_is_on_pane_layer(p) {
                                 let content_pt = Pos2::new(
-                                    (p.x - viewport_rect.left()).clamp(0.0, viewport_rect.width()),
+                                    (p.x - viewport_rect.left()).clamp(0.0, safe_vp_w),
                                     (p.y - viewport_rect.top() + scroll_y).max(0.0),
                                 );
                                 let additive = ptr_mods.ctrl || ptr_mods.command;
@@ -1710,6 +1832,7 @@ pub fn show_pane(
                                         HashSet::new()
                                     },
                                     additive,
+                                    last_sel_rect: None,
                                 });
                             }
                         }
@@ -1737,7 +1860,7 @@ pub fn show_pane(
                                 }
 
                                 m.current_content = Pos2::new(
-                                    (p.x - viewport_rect.left()).clamp(0.0, viewport_rect.width()),
+                                    (p.x - viewport_rect.left()).clamp(0.0, safe_vp_w),
                                     (p.y - viewport_rect.top() + scroll_y).max(0.0),
                                 );
                                 if !m.active && (m.current_content - m.start_content).length() >= 5.0
@@ -1749,41 +1872,46 @@ pub fn show_pane(
                                     marquee_suppress_click = true;
                                     let sel_rect =
                                         Rect::from_two_pos(m.start_content, m.current_content);
-                                    let hit_rows = marquee_intersecting_rows(
-                                        sel_rect,
-                                        total_rows,
-                                        marquee_layout,
-                                    );
-                                    if m.additive {
-                                        tab.selected = m.base_selection.clone();
-                                        for r in &hit_rows {
-                                            if let Some(entry) = tab
-                                                .visible_indices
-                                                .get(*r)
-                                                .and_then(|&idx| tab.entries.get(idx))
-                                            {
-                                                if tab.selected.contains(&entry.path) {
-                                                    tab.selected.remove(&entry.path);
-                                                } else {
+                                    // Only recompute intersecting rows when the box actually changed
+                                    if m.last_sel_rect != Some(sel_rect) {
+                                        m.last_sel_rect = Some(sel_rect);
+                                        let hit_rows = marquee_intersecting_rows(
+                                            sel_rect,
+                                            total_rows,
+                                            marquee_layout,
+                                        );
+                                        if m.additive {
+                                            tab.selected = m.base_selection.clone();
+                                            for r in &hit_rows {
+                                                if let Some(entry) = tab
+                                                    .visible_indices
+                                                    .get(*r)
+                                                    .and_then(|&idx| tab.entries.get(idx))
+                                                {
+                                                    if tab.selected.contains(&entry.path) {
+                                                        tab.selected.remove(&entry.path);
+                                                    } else {
+                                                        tab.selected.insert(entry.path.clone());
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            tab.selected.clear();
+                                            for r in &hit_rows {
+                                                if let Some(entry) = tab
+                                                    .visible_indices
+                                                    .get(*r)
+                                                    .and_then(|&idx| tab.entries.get(idx))
+                                                {
                                                     tab.selected.insert(entry.path.clone());
                                                 }
                                             }
                                         }
-                                    } else {
-                                        tab.selected.clear();
-                                        for r in &hit_rows {
-                                            if let Some(entry) = tab
-                                                .visible_indices
-                                                .get(*r)
-                                                .and_then(|&idx| tab.entries.get(idx))
-                                            {
-                                                tab.selected.insert(entry.path.clone());
-                                            }
+                                        if let Some(&last_r) = hit_rows.last() {
+                                            tab.cursor_row = Some(last_r);
+                                            tab.anchor_row = hit_rows.first().copied();
                                         }
-                                    }
-                                    if let Some(&last_r) = hit_rows.last() {
-                                        tab.cursor_row = Some(last_r);
-                                        tab.anchor_row = hit_rows.first().copied();
+                                        tab.mark_selection_changed();
                                     }
 
                                     let s_start = Pos2::new(
@@ -1831,7 +1959,7 @@ pub fn show_pane(
                                 StrokeKind::Inside,
                             );
                         }
-                        if ui.input(|i| i.pointer.any_released()) {
+                        if ui.input(|i| drag.release_matched(i)) {
                             dropped_into_dir = Some(tab.current_dir.clone());
                         }
                     }
@@ -1841,10 +1969,10 @@ pub fn show_pane(
                             tab.select_row(r, false, false);
                         }
                         tab.marquee = None;
-                        drag.sources = paths;
-                        drag.source_pane = Some(pane_id);
-                        drag.active = true;
-                        drag.is_right_drag = is_right;
+                        if is_right {
+                            ui.ctx().memory_mut(|m| m.close_popup());
+                        }
+                        drag.start(paths, Some(pane_id), is_right);
                     }
                     if let Some(dest_dir) = dropped_into_dir {
                         if drag.active && !drag.sources.is_empty() {
@@ -1856,11 +1984,19 @@ pub fn show_pane(
                                     screen_pos: pos,
                                 });
                             } else {
-                                let copy = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                                let mode = ui.input(|i| {
+                                    if i.modifiers.ctrl || i.modifiers.command {
+                                        TransferMode::ForceCopy
+                                    } else if i.modifiers.shift {
+                                        TransferMode::ForceMove
+                                    } else {
+                                        TransferMode::Auto
+                                    }
+                                });
                                 actions.push(AppAction::DropTransfer {
                                     sources: drag.sources.clone(),
                                     dest_dir,
-                                    copy,
+                                    mode,
                                 });
                             }
                             drag.clear();
@@ -1885,6 +2021,7 @@ pub fn show_pane(
                             actions.push(AppAction::FocusPane(pane_id));
                             if !(ptr_mods.ctrl || ptr_mods.command) {
                                 tab.selected.clear();
+                                tab.mark_selection_changed();
                             }
                         }
                     }
@@ -1974,7 +2111,7 @@ fn show_tab_bar(
                     let is_editing = pane
                         .renaming_tab
                         .as_ref()
-                        .map_or(false, |(idx, _, _)| *idx == i);
+                        .is_some_and(|(idx, _, _)| *idx == i);
 
                     egui::Frame::new()
                         .fill(fill)
@@ -2327,7 +2464,7 @@ fn show_pane_status_bar(
     pal: &Palette,
     t: &Strings,
     pane_id: PaneId,
-    tab: &TabState,
+    tab: &mut TabState,
     dir_sizes: &DirSizeCache,
     actions: &mut Vec<AppAction>,
 ) {
@@ -2372,21 +2509,30 @@ fn show_pane_status_bar(
                 }
 
                 if !tab.selected.is_empty() {
-                    let sel_bytes: u64 = tab
-                        .entries
-                        .iter()
-                        .filter(|e| tab.selected.contains(&e.path))
-                        .map(|e| {
-                            if e.is_dir {
-                                dir_sizes
-                                    .get(&e.path)
-                                    .filter(|d| !d.computing)
-                                    .map_or(0, |d| d.bytes)
-                            } else {
-                                e.size
-                            }
-                        })
-                        .sum();
+                    let ds_gen = dir_sizes.completed_gen();
+                    if tab.cached_sel_bytes.0 != tab.selection_rev
+                        || tab.cached_sel_bytes.1 != ds_gen
+                        || tab.cached_sel_bytes.2 != tab.selected.len()
+                    {
+                        let sel_bytes: u64 = dir_sizes.with_entries(|snap| {
+                            tab.entries
+                                .iter()
+                                .filter(|e| tab.selected.contains(&e.path))
+                                .map(|e| {
+                                    if e.is_dir {
+                                        snap.get(&e.path)
+                                            .filter(|d| !d.computing)
+                                            .map_or(0, |d| d.bytes)
+                                    } else {
+                                        e.size
+                                    }
+                                })
+                                .sum()
+                        });
+                        tab.cached_sel_bytes =
+                            (tab.selection_rev, ds_gen, tab.selected.len(), sel_bytes);
+                    }
+                    let sel_bytes = tab.cached_sel_bytes.3;
                     ui.separator();
                     ui.label(
                         RichText::new(format!(

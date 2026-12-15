@@ -3,7 +3,7 @@ use crate::i18n::Strings;
 use crate::model::{format_size, DriveInfo, PaneId, TagColor};
 use crate::ui::icons::{icon_button, paint_ui_icon, UiIcon};
 use crate::ui::theme::Palette;
-use crate::ui::{AppAction, DragState};
+use crate::ui::{AppAction, DragState, TransferMode};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
@@ -51,7 +51,7 @@ pub fn show_sidebar(
     favorites: &[FavoriteItem],
     drives: &[DriveInfo],
     tag_counts: [usize; 6],
-    drag: &DragState,
+    drag: &mut DragState,
     actions: &mut Vec<AppAction>,
 ) {
     egui::ScrollArea::vertical()
@@ -98,9 +98,7 @@ pub fn show_sidebar(
                     && ui.rect_contains_pointer(rect)
                     && !drag.contains_path(&fav_path);
 
-                let bg = if drop_hover {
-                    pal.accent_soft
-                } else if is_current {
+                let bg = if drop_hover || is_current {
                     pal.accent_soft
                 } else if resp.hovered() {
                     pal.row_hover
@@ -117,7 +115,7 @@ pub fn show_sidebar(
                         Stroke::new(1.5_f32, pal.accent),
                         StrokeKind::Inside,
                     );
-                    if ui.input(|i| i.pointer.any_released()) {
+                    if ui.input(|i| drag.release_matched(i)) {
                         if drag.is_right_drag {
                             let pos = ui
                                 .input(|i| i.pointer.interact_pos())
@@ -128,13 +126,22 @@ pub fn show_sidebar(
                                 screen_pos: pos,
                             });
                         } else {
-                            let copy = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                            let mode = ui.input(|i| {
+                                if i.modifiers.ctrl || i.modifiers.command {
+                                    TransferMode::ForceCopy
+                                } else if i.modifiers.shift {
+                                    TransferMode::ForceMove
+                                } else {
+                                    TransferMode::Auto
+                                }
+                            });
                             actions.push(AppAction::DropTransfer {
                                 sources: drag.sources.clone(),
                                 dest_dir: fav_path.clone(),
-                                copy,
+                                mode,
                             });
                         }
+                        drag.clear();
                     }
                 }
 
@@ -218,12 +225,10 @@ pub fn show_sidebar(
             });
             ui.add_space(4.0);
 
+            let cur_dir_upper = current_dir.to_string_lossy().to_ascii_uppercase();
             for drive in drives {
                 let drive_path = PathBuf::from(&drive.root);
-                let is_active_drive = current_dir
-                    .to_string_lossy()
-                    .to_ascii_uppercase()
-                    .starts_with(&drive.root.to_ascii_uppercase());
+                let is_active_drive = cur_dir_upper.starts_with(&drive.root.to_ascii_uppercase());
 
                 let card_height = if drive.total_bytes > 0 { 52.0 } else { 30.0 };
                 let (rect, resp) = ui.allocate_exact_size(
@@ -231,8 +236,11 @@ pub fn show_sidebar(
                     Sense::click(),
                 );
 
-                let (bg, border) = if drag.active && ui.rect_contains_pointer(rect) {
-                    if ui.input(|i| i.pointer.any_released()) {
+                let (bg, border) = if drag.active
+                    && ui.rect_contains_pointer(rect)
+                    && !drag.contains_path(&drive_path)
+                {
+                    if ui.input(|i| drag.release_matched(i)) {
                         if drag.is_right_drag {
                             let pos = ui
                                 .input(|i| i.pointer.interact_pos())
@@ -243,13 +251,22 @@ pub fn show_sidebar(
                                 screen_pos: pos,
                             });
                         } else {
-                            let copy = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                            let mode = ui.input(|i| {
+                                if i.modifiers.ctrl || i.modifiers.command {
+                                    TransferMode::ForceCopy
+                                } else if i.modifiers.shift {
+                                    TransferMode::ForceMove
+                                } else {
+                                    TransferMode::Auto
+                                }
+                            });
                             actions.push(AppAction::DropTransfer {
                                 sources: drag.sources.clone(),
                                 dest_dir: drive_path.clone(),
-                                copy,
+                                mode,
                             });
                         }
+                        drag.clear();
                     }
                     (pal.accent_soft, pal.accent)
                 } else if is_active_drive {
