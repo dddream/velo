@@ -10,12 +10,7 @@ pub enum Language {
 }
 
 impl Language {
-    pub const ALL: [Language; 4] = [
-        Language::ZhTw,
-        Language::En,
-        Language::ZhCn,
-        Language::Ja,
-    ];
+    pub const ALL: [Language; 4] = [Language::ZhTw, Language::En, Language::ZhCn, Language::Ja];
 
     pub fn native_name(self) -> &'static str {
         match self {

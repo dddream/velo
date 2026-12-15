@@ -163,10 +163,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     sha256_file_cancellable(path, None)
 }
 
-pub fn sha256_file_cancellable(
-    path: &Path,
-    cancel: Option<&AtomicBool>,
-) -> Result<String, String> {
+pub fn sha256_file_cancellable(path: &Path, cancel: Option<&AtomicBool>) -> Result<String, String> {
     let f = open_for_read_long(path).map_err(|e| e.to_string())?;
     sha256_reader(&f, cancel)
 }

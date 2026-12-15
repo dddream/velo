@@ -94,9 +94,8 @@ pub fn show_sidebar(
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
 
-                let drop_hover = drag.active
-                    && ui.rect_contains_pointer(rect)
-                    && !drag.contains_path(&fav_path);
+                let drop_hover =
+                    drag.active && ui.rect_contains_pointer(rect) && !drag.contains_path(&fav_path);
 
                 let bg = if drop_hover || is_current {
                     pal.accent_soft
@@ -415,8 +414,11 @@ pub fn show_sidebar(
                         .rect_filled(rect, CornerRadius::same(5), pal.row_hover);
                 }
 
-                ui.painter()
-                    .circle_filled(Pos2::new(rect.left() + 12.0, rect.center().y), 4.5, dot);
+                ui.painter().circle_filled(
+                    Pos2::new(rect.left() + 12.0, rect.center().y),
+                    4.5,
+                    dot,
+                );
                 ui.painter().text(
                     Pos2::new(rect.left() + 26.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,

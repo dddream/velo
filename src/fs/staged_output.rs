@@ -13,7 +13,10 @@ pub(crate) struct StagedOutput {
     published: bool,
 }
 
-fn reserve<T>(dest: &Path, create: impl Fn(&Path) -> io::Result<T>) -> Result<(PathBuf, T), String> {
+fn reserve<T>(
+    dest: &Path,
+    create: impl Fn(&Path) -> io::Result<T>,
+) -> Result<(PathBuf, T), String> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     for _ in 0..128 {
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -33,14 +36,25 @@ fn reserve<T>(dest: &Path, create: impl Fn(&Path) -> io::Result<T>) -> Result<(P
 impl StagedOutput {
     pub(crate) fn create(dest: &Path) -> Result<(Self, File), String> {
         let (path, file) = reserve(dest, |p| File::create_new(p))?;
-        Ok((Self { path, tool_dir: None, published: false }, file))
+        Ok((
+            Self {
+                path,
+                tool_dir: None,
+                published: false,
+            },
+            file,
+        ))
     }
 
     /// External tools need a new path with a recognizable extension.
     pub(crate) fn for_tool(dest: &Path) -> Result<Self, String> {
         let ext = dest.extension().ok_or("無效的輸出檔名")?;
         let (dir, ()) = reserve(dest, |p| fs::create_dir(p))?;
-        Ok(Self { path: dir.join("output").with_extension(ext), tool_dir: Some(dir), published: false })
+        Ok(Self {
+            path: dir.join("output").with_extension(ext),
+            tool_dir: Some(dir),
+            published: false,
+        })
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -60,7 +74,9 @@ impl StagedOutput {
             if !meta.is_file() || meta.len() == 0 {
                 return Err(format!("輸出檔案為空: {}", dest.display()));
             }
-            File::options().write(true).open(&self.path)
+            File::options()
+                .write(true)
+                .open(&self.path)
                 .and_then(|file| file.sync_all())
                 .map_err(|e| format!("{}: {e}", dest.display()))?;
         }

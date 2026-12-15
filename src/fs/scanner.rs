@@ -81,7 +81,12 @@ pub fn spawn_dir_scan(
                     // Remote .git probes must not delay either the UI or scan completion.
                     if !cancel.load(Ordering::Relaxed) {
                         if let Some(branch) = super::git_info::detect_git_branch(&dir) {
-                            let _ = tx.send(ScanEvent::GitBranch { pane, tab_id, gen, branch: Some(branch) });
+                            let _ = tx.send(ScanEvent::GitBranch {
+                                pane,
+                                tab_id,
+                                gen,
+                                branch: Some(branch),
+                            });
                             ctx.request_repaint();
                         }
                     }
@@ -134,11 +139,7 @@ where
         if err == ERROR_ACCESS_DENIED {
             return Err(format!("存取被拒: {}", dir.display()));
         }
-        return Err(format!(
-            "無法讀取目錄 {} (錯誤碼 {})",
-            dir.display(),
-            err
-        ));
+        return Err(format!("無法讀取目錄 {} (錯誤碼 {})", dir.display(), err));
     }
 
     let mut batch = Vec::with_capacity(256);

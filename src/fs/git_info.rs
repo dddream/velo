@@ -64,7 +64,10 @@ mod tests {
 
     #[test]
     fn test_parse_git_head() {
-        assert_eq!(parse_git_head("ref: refs/heads/main\n").as_deref(), Some("main"));
+        assert_eq!(
+            parse_git_head("ref: refs/heads/main\n").as_deref(),
+            Some("main")
+        );
         assert_eq!(
             parse_git_head("ref: refs/heads/feature/ui\r\n").as_deref(),
             Some("feature/ui")

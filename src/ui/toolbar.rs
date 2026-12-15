@@ -23,25 +23,37 @@ impl ToolbarState {
     }
 
     fn complete_async(&mut self, backwards: bool, ctx: &egui::Context) {
-        if self.completion.is_some() { return; }
+        if self.completion.is_some() {
+            return;
+        }
         let (tx, rx) = crossbeam_channel::bounded(1);
         let input = self.path_input.clone();
         let ctx = ctx.clone();
-        if std::thread::Builder::new().name("velo-path-completion".into()).spawn(move || {
-            if tx.send((autocomplete_path_dirs(&input), backwards)).is_ok() {
-                ctx.request_repaint();
-            }
-        }).is_ok() {
+        if std::thread::Builder::new()
+            .name("velo-path-completion".into())
+            .spawn(move || {
+                if tx.send((autocomplete_path_dirs(&input), backwards)).is_ok() {
+                    ctx.request_repaint();
+                }
+            })
+            .is_ok()
+        {
             self.completion = Some(rx);
         }
     }
 
     fn poll_completion(&mut self) -> bool {
-        let Some(rx) = &self.completion else { return false };
+        let Some(rx) = &self.completion else {
+            return false;
+        };
         match rx.try_recv() {
             Ok((matches, backwards)) => {
                 self.completion = None;
-                self.ac_idx = if backwards { matches.len().saturating_sub(1) } else { 0 };
+                self.ac_idx = if backwards {
+                    matches.len().saturating_sub(1)
+                } else {
+                    0
+                };
                 self.ac_matches = matches;
                 !self.ac_matches.is_empty()
             }
@@ -99,7 +111,10 @@ mod completion_tests {
     #[test]
     fn stale_directory_completion_does_not_change_new_input() {
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let mut toolbar = ToolbarState { completion: Some(rx), ..Default::default() };
+        let mut toolbar = ToolbarState {
+            completion: Some(rx),
+            ..Default::default()
+        };
         tx.send((vec!["old".into()], false)).unwrap();
         toolbar.path_input = "new".into();
         toolbar.reset_completion();
@@ -158,14 +173,32 @@ pub fn show_toolbar(
         let undo_tip = undo_label
             .map(|l| format!("{}：{} (Ctrl+Z)", t.undo_prefix, l))
             .unwrap_or_else(|| t.tip_undo_none.to_string());
-        if icon_button(ui, pal, UiIcon::Undo, undo_label.is_some(), false, &undo_tip).clicked() {
+        if icon_button(
+            ui,
+            pal,
+            UiIcon::Undo,
+            undo_label.is_some(),
+            false,
+            &undo_tip,
+        )
+        .clicked()
+        {
             actions.push(AppAction::Undo);
         }
 
         let redo_tip = redo_label
             .map(|l| format!("{}：{} (Ctrl+Y)", t.redo_prefix, l))
             .unwrap_or_else(|| t.tip_redo_none.to_string());
-        if icon_button(ui, pal, UiIcon::Redo, redo_label.is_some(), false, &redo_tip).clicked() {
+        if icon_button(
+            ui,
+            pal,
+            UiIcon::Redo,
+            redo_label.is_some(),
+            false,
+            &redo_tip,
+        )
+        .clicked()
+        {
             actions.push(AppAction::Redo);
         }
 
@@ -268,7 +301,8 @@ pub fn show_toolbar(
                                 if start_idx > 0 {
                                     ui.label(RichText::new("… ›").color(pal.text_muted).size(12.0));
                                 }
-                                for (i, (label, path)) in crumbs.iter().enumerate().skip(start_idx) {
+                                for (i, (label, path)) in crumbs.iter().enumerate().skip(start_idx)
+                                {
                                     if i > start_idx {
                                         ui.label(
                                             RichText::new("›").color(pal.text_muted).size(12.0),
@@ -281,9 +315,7 @@ pub fn show_toolbar(
                                             .size(12.5)
                                             .color(pal.text_primary)
                                     } else {
-                                        RichText::new(label)
-                                            .size(12.5)
-                                            .color(pal.text_secondary)
+                                        RichText::new(label).size(12.5).color(pal.text_secondary)
                                     };
                                     if ui.add(egui::Button::new(text).frame(false)).clicked() {
                                         actions.push(AppAction::Navigate {
@@ -304,7 +336,11 @@ pub fn show_toolbar(
                                         ui.painter().text(
                                             egui::pos2(rect.right() - 2.0, rect.center().y),
                                             egui::Align2::RIGHT_CENTER,
-                                            if navigating { t.scanning } else { t.omnibar_hint },
+                                            if navigating {
+                                                t.scanning
+                                            } else {
+                                                t.omnibar_hint
+                                            },
                                             egui::FontId::proportional(11.0),
                                             pal.text_muted,
                                         );
@@ -441,10 +477,7 @@ fn build_breadcrumbs(dir: &Path) -> Vec<(String, PathBuf)> {
             }
             Component::RootDir => {
                 accum.push(r"\");
-                let label = accum
-                    .to_string_lossy()
-                    .trim_end_matches('\\')
-                    .to_string();
+                let label = accum.to_string_lossy().trim_end_matches('\\').to_string();
                 out.push((
                     if label.is_empty() {
                         r"\".to_string()

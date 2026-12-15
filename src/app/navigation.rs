@@ -39,32 +39,55 @@ impl VeloApp {
         let (tx, result) = bounded(1);
         let path = target.clone();
         let repaint = ctx.clone();
-        let spawned = std::thread::Builder::new().name("velo-navigate".into()).spawn(move || {
-            let kind = std::fs::metadata(path).map(|m| m.is_dir());
-            if tx.send(kind).is_ok() { repaint.request_repaint(); }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("velo-navigate".into())
+            .spawn(move || {
+                let kind = std::fs::metadata(path).map(|m| m.is_dir());
+                if tx.send(kind).is_ok() {
+                    repaint.request_repaint();
+                }
+            });
         if let Err(e) = spawned {
             self.set_toast(e.to_string(), true);
             return;
         }
-        self.navigation.0.insert(pane, Pending { tab_id, target, select, history_idx, result });
+        self.navigation.0.insert(
+            pane,
+            Pending {
+                tab_id,
+                target,
+                select,
+                history_idx,
+                result,
+            },
+        );
         ctx.request_repaint();
     }
 
     pub(super) fn poll_navigation(&mut self, ctx: &egui::Context) {
         for pane in [PaneId::Left, PaneId::Right] {
-            let Some(request) = self.navigation.0.get(&pane) else { continue };
+            let Some(request) = self.navigation.0.get(&pane) else {
+                continue;
+            };
             let result = match request.result.try_recv() {
                 Err(TryRecvError::Empty) => continue,
                 Err(TryRecvError::Disconnected) => Err(std::io::ErrorKind::Interrupted.into()),
                 Ok(result) => result,
             };
-            let Some(request) = self.navigation.0.remove(&pane) else { continue };
+            let Some(request) = self.navigation.0.remove(&pane) else {
+                continue;
+            };
             if self.pane(pane).active().id != request.tab_id {
                 continue;
             }
             match result {
-                Ok(true) => self.enter_directory(pane, request.target, request.select, request.history_idx, ctx),
+                Ok(true) => self.enter_directory(
+                    pane,
+                    request.target,
+                    request.select,
+                    request.history_idx,
+                    ctx,
+                ),
                 Ok(false) => {
                     if let Err(e) = win::shell::open_with_default(&request.target) {
                         self.set_toast(e, true);
@@ -86,7 +109,16 @@ mod tests {
         for pane in [PaneId::Left, PaneId::Right] {
             let (tx, result) = bounded(1);
             senders.push(tx);
-            nav.0.insert(pane, Pending { tab_id: 1, target: PathBuf::new(), select: None, history_idx: None, result });
+            nav.0.insert(
+                pane,
+                Pending {
+                    tab_id: 1,
+                    target: PathBuf::new(),
+                    select: None,
+                    history_idx: None,
+                    result,
+                },
+            );
         }
         nav.cancel(PaneId::Left);
         assert!(senders[0].send(Ok(true)).is_err());

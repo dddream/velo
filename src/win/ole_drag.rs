@@ -237,17 +237,16 @@ pub fn start_ole_file_drag(hwnd: HWND, paths: &[PathBuf]) -> DragOutOutcome {
         let mut effect = 0u32;
 
         // Primary path: Genuine Windows Shell IDataObject + SHDoDragDrop (native Explorer parity!)
-        let (hr, used_shell) = if let Some(shell_data_obj) =
-            try_create_shell_item_array_data_object(&existing)
-        {
-            // Passing null_mut() for hwnd & pdsrc tells SHDoDragDrop to use Microsoft's own
-            // Shell IDropSource + IDragSourceHelper translucent file preview without fighting winit!
-            let hr = SHDoDragDrop(null_mut(), shell_data_obj, null_mut(), allowed, &mut effect);
-            ((*(*(shell_data_obj as *mut ComUnknown)).vtbl).release)(shell_data_obj);
-            (hr, true)
-        } else {
-            (E_NOTIMPL, false)
-        };
+        let (hr, used_shell) =
+            if let Some(shell_data_obj) = try_create_shell_item_array_data_object(&existing) {
+                // Passing null_mut() for hwnd & pdsrc tells SHDoDragDrop to use Microsoft's own
+                // Shell IDropSource + IDragSourceHelper translucent file preview without fighting winit!
+                let hr = SHDoDragDrop(null_mut(), shell_data_obj, null_mut(), allowed, &mut effect);
+                ((*(*(shell_data_obj as *mut ComUnknown)).vtbl).release)(shell_data_obj);
+                (hr, true)
+            } else {
+                (E_NOTIMPL, false)
+            };
 
         // Fallback path: Direct CF_HDROP COM IDataObject + DoDragDrop if Shell array creation failed
         let final_hr = if used_shell {
@@ -348,9 +347,11 @@ fn guid_eq(a: &GUID, b: &GUID) -> bool {
 #[repr(C)]
 struct IDropSourceVtbl {
     base: IUnknownVtbl,
-    query_continue_drag:
-        unsafe extern "system" fn(*mut VeloDropSource, f_escape_pressed: BOOL, grf_key_state: u32)
-            -> HRESULT,
+    query_continue_drag: unsafe extern "system" fn(
+        *mut VeloDropSource,
+        f_escape_pressed: BOOL,
+        grf_key_state: u32,
+    ) -> HRESULT,
     give_feedback: unsafe extern "system" fn(*mut VeloDropSource, dw_effect: u32) -> HRESULT,
 }
 
@@ -447,11 +448,8 @@ struct HdropDataObjectVtbl {
         *const STGMEDIUM,
         BOOL,
     ) -> HRESULT,
-    enum_format_etc: unsafe extern "system" fn(
-        *mut HdropDataObject,
-        u32,
-        *mut *mut c_void,
-    ) -> HRESULT,
+    enum_format_etc:
+        unsafe extern "system" fn(*mut HdropDataObject, u32, *mut *mut c_void) -> HRESULT,
     d_advise: unsafe extern "system" fn(
         *mut HdropDataObject,
         *const FORMATETC,
@@ -714,8 +712,7 @@ unsafe extern "system" fn en_qi(
         return E_POINTER;
     }
     *ppv = null_mut();
-    if !riid.is_null() && (guid_eq(&*riid, &IID_IUNKNOWN) || guid_eq(&*riid, &IID_IENUMFORMATETC))
-    {
+    if !riid.is_null() && (guid_eq(&*riid, &IID_IUNKNOWN) || guid_eq(&*riid, &IID_IENUMFORMATETC)) {
         *ppv = this;
         en_add_ref(this);
         return S_OK;
@@ -893,7 +890,8 @@ mod tests {
 
         unsafe {
             let ole_hr = OleInitialize(null_mut());
-            let cf_hida = RegisterClipboardFormatW(to_wide_null("Shell IDList Array").as_ptr()) as u16;
+            let cf_hida =
+                RegisterClipboardFormatW(to_wide_null("Shell IDList Array").as_ptr()) as u16;
 
             // 1. Same-folder selection -> genuine Windows Explorer IShellItemArray BHID_DataObject
             let same_folder = vec![f1.clone(), f2.clone()];

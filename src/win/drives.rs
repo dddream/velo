@@ -123,9 +123,7 @@ pub fn list_drives_fast(previous: &[DriveInfo]) -> Vec<(DriveInfo, u32)> {
         let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
         let drive_type = drive_type_label(dtype);
 
-        let prev = previous
-            .iter()
-            .find(|d| d.root.eq_ignore_ascii_case(&root));
+        let prev = previous.iter().find(|d| d.root.eq_ignore_ascii_case(&root));
         let is_rem = !is_system_drive(&root)
             && (dtype == DRIVE_REMOVABLE
                 || dtype == DRIVE_CDROM

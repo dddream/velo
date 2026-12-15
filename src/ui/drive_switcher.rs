@@ -216,9 +216,7 @@ pub fn show_drive_switcher(
                             Sense::click(),
                         );
 
-                        if resp.hovered()
-                            && ui.input(|i| i.pointer.delta() != Vec2::ZERO)
-                        {
+                        if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
                             state.selected_idx = idx;
                         }
 
@@ -302,7 +300,8 @@ pub fn show_drive_switcher(
                         // Free / Total right-aligned
                         if drv.total_bytes > 0 {
                             let used = drv.total_bytes.saturating_sub(drv.free_bytes);
-                            let ratio = (used as f64 / drv.total_bytes as f64).clamp(0.0, 1.0) as f32;
+                            let ratio =
+                                (used as f64 / drv.total_bytes as f64).clamp(0.0, 1.0) as f32;
 
                             painter.text(
                                 Pos2::new(rect.right() - 12.0, title_y),

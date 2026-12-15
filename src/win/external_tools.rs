@@ -1,10 +1,10 @@
 use crate::fs::staged_output::StagedOutput;
 use crate::win::{from_wide_null, to_wide_null};
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
-use std::io::Write;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
     KEY_READ, REG_EXPAND_SZ, REG_SZ,
@@ -364,7 +364,9 @@ fn format_7z_output_arg(dir: &Path) -> String {
 fn check_7zip_result(code: Option<i32>, operation: &str) -> Result<(), String> {
     match code {
         Some(0) => Ok(()),
-        Some(1) => Err(format!("7-Zip {operation}警告：部分項目可能未處理，請檢查檔案。")),
+        Some(1) => Err(format!(
+            "7-Zip {operation}警告：部分項目可能未處理，請檢查檔案。"
+        )),
         Some(255) => Err(format!("已取消{operation}")),
         _ => Err(format!("7-Zip {operation}失敗 (code {code:?})")),
     }
@@ -389,7 +391,9 @@ pub fn extract_with_7zip(
     };
 
     let mut cmd = Command::new(&bin.path);
-    cmd.arg("x").arg(archive).arg(format_7z_output_arg(&target_dir));
+    cmd.arg("x")
+        .arg(archive)
+        .arg(format_7z_output_arg(&target_dir));
     if !bin.is_gui {
         // Non-interactive CLI mode: auto-rename collisions, never block stdin on encrypted archives
         cmd.arg("-y")
@@ -399,7 +403,8 @@ pub fn extract_with_7zip(
             .creation_flags(CREATE_NO_WINDOW);
     }
 
-    let result = cmd.status()
+    let result = cmd
+        .status()
         .map_err(|e| format!("無法啟動 7-Zip: {e}"))
         .and_then(|status| check_7zip_result(status.code(), "解壓縮"));
     if created_subdir && result.is_err() {
@@ -454,7 +459,8 @@ pub fn compress_with_7zip(
         }
         file.flush().map_err(|e| e.to_string())?;
         drop(file);
-        cmd.arg("-scsUTF-8").arg(format!("@{}", list.path().to_string_lossy()));
+        cmd.arg("-scsUTF-8")
+            .arg(format!("@{}", list.path().to_string_lossy()));
         temp_listfile = Some(list);
     } else {
         for src in sources {
@@ -871,10 +877,7 @@ pub fn convert_video_with_ffmpeg(
         dest_dir.to_path_buf()
     };
 
-    let stem = src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("video");
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
     let tag = if opts.format == VideoTargetFormat::Mp4Hevc {
         "_hevc"
     } else {
@@ -894,7 +897,11 @@ pub fn convert_video_with_ffmpeg(
         stage.publish(&raw_dst, true)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let brief = stderr.lines().last().unwrap_or("FFmpeg 轉檔失敗").to_string();
+        let brief = stderr
+            .lines()
+            .last()
+            .unwrap_or("FFmpeg 轉檔失敗")
+            .to_string();
         Err(brief)
     }
 }
@@ -1002,7 +1009,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&src).unwrap(), second);
         assert!(fs::read_dir(&dir).unwrap().flatten().any(|e| {
             let path = e.path();
-            path != src && path.extension().is_some_and(|ext| ext == "txt")
+            path != src
+                && path.extension().is_some_and(|ext| ext == "txt")
                 && fs::read_to_string(path).unwrap() == first
         }));
         fs::remove_dir_all(dir).unwrap();
@@ -1011,39 +1019,69 @@ mod tests {
     #[test]
     #[ignore = "requires installed FFmpeg with libx264, libwebp and libaom-av1"]
     fn installed_ffmpeg_stages_video_and_images_and_rejects_failed_jobs() {
-        use crate::fs::media_convert::{convert_and_resize_image, ImageConvertOptions, ImageTargetFormat};
+        use crate::fs::media_convert::{
+            convert_and_resize_image, ImageConvertOptions, ImageTargetFormat,
+        };
         let binary = std::env::var_os("VELO_TEST_FFMPEG")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
         assert!(binary.is_absolute());
         let ff = binary.as_path();
-        let muxers = Command::new(ff).args(["-hide_banner", "-muxers"])
-            .creation_flags(CREATE_NO_WINDOW).output().unwrap();
+        let muxers = Command::new(ff)
+            .args(["-hide_banner", "-muxers"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
         assert!(muxers.status.success());
-        let avif = String::from_utf8_lossy(&muxers.stdout).lines()
+        let avif = String::from_utf8_lossy(&muxers.stdout)
+            .lines()
             .any(|line| line.split_whitespace().nth(1) == Some("avif"));
         let dir = std::env::temp_dir().join(format!("velo-ffmpeg-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let video = dir.join("sample.mp4");
-        let status = Command::new(ff).args(["-nostdin", "-loglevel", "error", "-n", "-f", "lavfi",
-                "-i", "color=red:size=16x16:duration=0.25", "-c:v", "libx264"])
-            .arg(&video).creation_flags(CREATE_NO_WINDOW).status().unwrap();
+        let status = Command::new(ff)
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-n",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=red:size=16x16:duration=0.25",
+                "-c:v",
+                "libx264",
+            ])
+            .arg(&video)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .unwrap();
         assert!(status.success());
         let verify = |path: &Path| {
-            let status = Command::new(ff).args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
-                .arg(path).args(["-f", "null", "-"])
-                .creation_flags(CREATE_NO_WINDOW).status().unwrap();
+            let status = Command::new(ff)
+                .args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
+                .arg(path)
+                .args(["-f", "null", "-"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
             assert!(status.success(), "Cannot decode {}", path.display());
         };
         let bytes = fs::read(&video).unwrap();
-        let result = convert_video_with_ffmpeg(ff, &video, &dir, &VideoConvertOptions::default()).unwrap();
+        let result =
+            convert_video_with_ffmpeg(ff, &video, &dir, &VideoConvertOptions::default()).unwrap();
         assert_eq!(result, dir.join("sample (1).mp4"));
         assert_eq!(bytes, fs::read(&video).unwrap());
         verify(&result);
         let png = dir.join("picture.png");
-        image::RgbaImage::from_pixel(16, 16, image::Rgba([255u8, 0, 0, 255])).save(&png).unwrap();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([255u8, 0, 0, 255]))
+            .save(&png)
+            .unwrap();
         for format in [ImageTargetFormat::Webp, ImageTargetFormat::Avif] {
-            let opts = ImageConvertOptions { format, ..Default::default() };
+            let opts = ImageConvertOptions {
+                format,
+                ..Default::default()
+            };
             let result = convert_and_resize_image(&png, &dir, opts, Some(ff));
             if format == ImageTargetFormat::Avif && !avif {
                 assert!(result.unwrap_err().contains("AVIF muxer"));
@@ -1054,7 +1092,9 @@ mod tests {
         }
         let invalid = dir.join("broken.mp4");
         fs::write(&invalid, b"not a video").unwrap();
-        assert!(convert_video_with_ffmpeg(ff, &invalid, &dir, &VideoConvertOptions::default()).is_err());
+        assert!(
+            convert_video_with_ffmpeg(ff, &invalid, &dir, &VideoConvertOptions::default()).is_err()
+        );
         assert_eq!(fs::read(&invalid).unwrap(), b"not a video");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 5 + usize::from(avif));
         fs::remove_dir_all(dir).unwrap();
@@ -1063,8 +1103,12 @@ mod tests {
     #[test]
     fn seven_zip_warnings_and_cancellation_are_not_success() {
         assert!(check_7zip_result(Some(0), "壓縮").is_ok());
-        assert!(check_7zip_result(Some(1), "解壓縮").unwrap_err().contains("警告"));
-        assert!(check_7zip_result(Some(255), "壓縮").unwrap_err().contains("取消"));
+        assert!(check_7zip_result(Some(1), "解壓縮")
+            .unwrap_err()
+            .contains("警告"));
+        assert!(check_7zip_result(Some(255), "壓縮")
+            .unwrap_err()
+            .contains("取消"));
         assert!(check_7zip_result(Some(2), "壓縮").is_err());
     }
 

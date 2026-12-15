@@ -37,9 +37,7 @@ pub struct FastRecycleResult {
 
 /// Retrieves and caches the current Windows user's SID string (e.g. "S-1-5-21-...").
 pub fn current_user_sid() -> Option<&'static str> {
-    CACHED_SID
-        .get_or_init(query_current_user_sid)
-        .as_deref()
+    CACHED_SID.get_or_init(query_current_user_sid).as_deref()
 }
 
 fn query_current_user_sid() -> Option<String> {
@@ -362,8 +360,7 @@ pub fn restore_recycled(record: &RecycledRecord) -> Result<(), String> {
     if let Some(parent) = orig_long.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    win_move_long(&record.r_path, &record.original_path)
-        .map_err(|e| format!("還原失敗: {}", e))?;
+    win_move_long(&record.r_path, &record.original_path).map_err(|e| format!("還原失敗: {}", e))?;
     let _ = fs::remove_file(win_long_path_buf(&record.i_path));
     Ok(())
 }

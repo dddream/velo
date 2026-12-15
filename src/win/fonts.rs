@@ -12,9 +12,9 @@ pub fn configure_windows_fonts(ctx: &egui::Context) {
 
     // Load CJK fonts as ordered fallbacks so ZH-TW, ZH-CN, JA, and EN all render cleanly
     let ui_candidates = [
-        ("msjh", "msjh.ttc"),       // Traditional Chinese (Microsoft JhengHei)
+        ("msjh", "msjh.ttc"), // Traditional Chinese (Microsoft JhengHei)
         ("msjh_ttf", "msjh.ttf"),
-        ("msyh", "msyh.ttc"),       // Simplified Chinese (Microsoft YaHei)
+        ("msyh", "msyh.ttc"),        // Simplified Chinese (Microsoft YaHei)
         ("yugothic", "YuGothM.ttc"), // Japanese (Yu Gothic Medium)
         ("meiryo", "meiryo.ttc"),
         ("segoeui", "segoeui.ttf"),

@@ -69,7 +69,8 @@ pub fn compute_visible_indices(
                 return None;
             }
             buf.clear();
-            if let Some(s) = pattern.score(Utf32Str::new(&entries[idx].name, &mut buf), &mut matcher)
+            if let Some(s) =
+                pattern.score(Utf32Str::new(&entries[idx].name, &mut buf), &mut matcher)
             {
                 scored.push((idx, s));
             }
@@ -95,8 +96,16 @@ pub fn compute_visible_indices(
         let cmp = |&a: &usize, &b: &usize| {
             let ea = &entries[a];
             let eb = &entries[b];
-            let da = if ea.is_dir { dir_sizes.get(&ea.path).copied() } else { None };
-            let db = if eb.is_dir { dir_sizes.get(&eb.path).copied() } else { None };
+            let da = if ea.is_dir {
+                dir_sizes.get(&ea.path).copied()
+            } else {
+                None
+            };
+            let db = if eb.is_dir {
+                dir_sizes.get(&eb.path).copied()
+            } else {
+                None
+            };
             compare_entries(ea, eb, sort, da, db)
         };
         if indices.len() > 8_000 {
@@ -105,7 +114,8 @@ pub fn compute_visible_indices(
             indices.sort_unstable_by(cmp);
         }
     } else {
-        let cmp = |&a: &usize, &b: &usize| compare_entries(&entries[a], &entries[b], sort, None, None);
+        let cmp =
+            |&a: &usize, &b: &usize| compare_entries(&entries[a], &entries[b], sort, None, None);
         if indices.len() > 8_000 {
             indices.par_sort_unstable_by(cmp);
         } else {

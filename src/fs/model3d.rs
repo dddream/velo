@@ -232,13 +232,11 @@ fn parse_stl_ascii(text: &str) -> Vec<Tri> {
     for line in text.lines() {
         let t = line.trim_start();
         let tb = t.as_bytes();
-        if tb.len() > 7
-            && tb[..6].eq_ignore_ascii_case(b"vertex")
-            && tb[6].is_ascii_whitespace()
-        {
+        if tb.len() > 7 && tb[..6].eq_ignore_ascii_case(b"vertex") && tb[6].is_ascii_whitespace() {
             let mut parts = t[6..].split_whitespace();
             if let (Some(xs), Some(ys), Some(zs)) = (parts.next(), parts.next(), parts.next()) {
-                if let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f32>(), ys.parse::<f32>(), zs.parse::<f32>())
+                if let (Ok(x), Ok(y), Ok(z)) =
+                    (xs.parse::<f32>(), ys.parse::<f32>(), zs.parse::<f32>())
                 {
                     let v = Vec3::new(x, y, z);
                     if v.is_finite() {
@@ -274,7 +272,8 @@ fn parse_obj(data: &[u8]) -> Option<Vec<Tri>> {
         if let Some(rest) = t.strip_prefix("v ") {
             let mut parts = rest.split_whitespace();
             if let (Some(xs), Some(ys), Some(zs)) = (parts.next(), parts.next(), parts.next()) {
-                if let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f32>(), ys.parse::<f32>(), zs.parse::<f32>())
+                if let (Ok(x), Ok(y), Ok(z)) =
+                    (xs.parse::<f32>(), ys.parse::<f32>(), zs.parse::<f32>())
                 {
                     let v = Vec3::new(x, y, z);
                     if v.is_finite() {
@@ -375,7 +374,9 @@ impl PlyScalar {
             Self::I32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
             Self::U32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
             Self::F32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            Self::F64 => f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32,
+            Self::F64 => {
+                f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32
+            }
         })
     }
 
@@ -451,9 +452,10 @@ fn parse_ply(data: &[u8]) -> Option<Vec<Tri>> {
                         vert_props.push((parts[2].to_string(), ty));
                     }
                 } else if cur_elem == "face" && parts.len() >= 5 && parts[1] == "list" {
-                    if let (Some(ct), Some(it)) =
-                        (PlyScalar::from_name(parts[2]), PlyScalar::from_name(parts[3]))
-                    {
+                    if let (Some(ct), Some(it)) = (
+                        PlyScalar::from_name(parts[2]),
+                        PlyScalar::from_name(parts[3]),
+                    ) {
                         face_count_ty = ct;
                         face_idx_ty = it;
                     }
@@ -492,7 +494,10 @@ fn parse_ply(data: &[u8]) -> Option<Vec<Tri>> {
             }
             let Some(line) = lines.next() else { break };
             let mut parts = line.split_whitespace();
-            let n = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let n = parts
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
             fidx.clear();
             for tok in parts.take(n) {
                 if let Ok(idx) = tok.parse::<usize>() {
@@ -707,7 +712,10 @@ impl<'a> JsonParser<'a> {
             self.i += 1;
         }
         while self.i < self.b.len()
-            && matches!(self.b[self.i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-')
+            && matches!(
+                self.b[self.i],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
         {
             self.i += 1;
         }
@@ -846,8 +854,14 @@ fn parse_glb(data: &[u8]) -> Option<Vec<Tri>> {
                 continue;
             }
             let v_count = pos_acc.get("count").and_then(JsonVal::as_usize)?;
-            let bv_off = pos_bv.get("byteOffset").and_then(JsonVal::as_usize).unwrap_or(0);
-            let acc_off = pos_acc.get("byteOffset").and_then(JsonVal::as_usize).unwrap_or(0);
+            let bv_off = pos_bv
+                .get("byteOffset")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
+            let acc_off = pos_acc
+                .get("byteOffset")
+                .and_then(JsonVal::as_usize)
+                .unwrap_or(0);
             let stride = pos_bv
                 .get("byteStride")
                 .and_then(JsonVal::as_usize)
@@ -1157,7 +1171,10 @@ mod tests {
 
         let (w, h, rgba) = render_3d_thumbnail(&path, 128).expect("render binary STL");
         assert_eq!((w, h), (128, 128));
-        assert!(count_bright_pixels(&rgba) > 1500, "cube should cover central pixels");
+        assert!(
+            count_bright_pixels(&rgba) > 1500,
+            "cube should cover central pixels"
+        );
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
@@ -1223,7 +1240,9 @@ mod tests {
     #[test]
     fn test_malformed_utf8_stl_and_huge_ply_face_do_not_panic_or_hang() {
         // CJK bytes spanning index 6 in ASCII STL must never panic on UTF-8 boundary
-        let tris = parse_stl_ascii("solid a測試測試\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendsolid\n");
+        let tris = parse_stl_ascii(
+            "solid a測試測試\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendsolid\n",
+        );
         assert_eq!(tris.len(), 1);
 
         // Corrupt PLY claiming 10^15 indices on a single short line must exit immediately

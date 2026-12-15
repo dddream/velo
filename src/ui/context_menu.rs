@@ -2,8 +2,7 @@ use crate::i18n::Strings;
 use crate::model::{PaneId, TagColor, ViewMode};
 use crate::ui::AppAction;
 use crate::win::external_tools::{
-    archive_extract_stem, is_convertible_image_path, is_convertible_video_path,
-    is_extractable_path,
+    archive_extract_stem, is_convertible_image_path, is_convertible_video_path, is_extractable_path,
 };
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -26,9 +25,8 @@ pub fn show_file_context_menu(
     ui.set_min_width(210.0);
 
     if let Some(item) = clicked_item {
-        let selected_paths = || -> Vec<PathBuf> {
-            selected_items.iter().map(|(p, _)| p.clone()).collect()
-        };
+        let selected_paths =
+            || -> Vec<PathBuf> { selected_items.iter().map(|(p, _)| p.clone()).collect() };
 
         if single_is_dir {
             if ui.button(t.ctx_open_folder).clicked() {
@@ -339,7 +337,10 @@ pub fn show_file_context_menu(
             ];
             for (mode, label, sc) in items {
                 let prefix = if view_mode == mode { "● " } else { "   " };
-                if ui.button(format!("{}{}  ({})", prefix, label, sc)).clicked() {
+                if ui
+                    .button(format!("{}{}  ({})", prefix, label, sc))
+                    .clicked()
+                {
                     actions.push(AppAction::SetViewMode(mode));
                     ui.close_menu();
                 }
@@ -347,10 +348,7 @@ pub fn show_file_context_menu(
         });
         ui.separator();
         if ui.button(t.ctx_new_folder).clicked() {
-            actions.push(AppAction::OpenNewItemModal {
-                pane,
-                is_dir: true,
-            });
+            actions.push(AppAction::OpenNewItemModal { pane, is_dir: true });
             ui.close_menu();
         }
         if ui.button(t.ctx_new_file).clicked() {

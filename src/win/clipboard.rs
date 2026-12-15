@@ -153,8 +153,7 @@ pub fn read_files_from_clipboard() -> Option<ClipboardFiles> {
                     let ptr = GlobalLock(h_eff) as *const u32;
                     if !ptr.is_null() {
                         let effect = std::ptr::read_unaligned(ptr);
-                        is_cut = (effect & DROPEFFECT_MOVE) != 0
-                            && (effect & DROPEFFECT_COPY) == 0;
+                        is_cut = (effect & DROPEFFECT_MOVE) != 0 && (effect & DROPEFFECT_COPY) == 0;
                         GlobalUnlock(h_eff);
                     }
                 }

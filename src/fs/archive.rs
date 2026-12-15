@@ -6,8 +6,8 @@ use flate2::Compression;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::MetadataExt;
-use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use std::path::{Component, Path, PathBuf};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const LOCAL_FILE_SIG: u32 = 0x0403_4b50;
 const CENTRAL_DIR_SIG: u32 = 0x0201_4b50;
@@ -66,7 +66,10 @@ pub fn compress_paths_to_zip(sources: &[PathBuf], dest_zip: &Path) -> Result<usi
     let mut items = Vec::new();
     let mut total = 0;
     for src in sources {
-        let name = src.file_name().and_then(|n| n.to_str()).ok_or("無效的來源檔名")?;
+        let name = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("無效的來源檔名")?;
         collect_zip_entries(src, name, &mut items, &mut total)?;
     }
     let (stage, mut out) = StagedOutput::create(dest_zip)?;
@@ -86,17 +89,37 @@ fn write_zip_body(out: &mut File, items: &[(String, Option<PathBuf>)]) -> Result
         if local_offset > MAX_ARCHIVE_BYTES {
             return Err(LIMIT_MSG.into());
         }
-        let input = file_path.as_ref().map(File::open).transpose()
+        let input = file_path
+            .as_ref()
+            .map(File::open)
+            .transpose()
             .map_err(|e| format!("讀取 {rel_name} 失敗: {e}"))?;
         let size = match &input {
             Some(f) => f.metadata().map_err(|e| e.to_string())?.len(),
             None => 0,
         };
         check_size(&mut total, size)?;
-        let ext = Path::new(rel_name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-        let store = size < 64 || matches!(ext.as_str(),
-            "zip" | "7z" | "rar" | "gz" | "jpg" | "jpeg" | "png" | "webp" | "heic" | "mp4" | "mkv" | "mp3"
-        );
+        let ext = Path::new(rel_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let store = size < 64
+            || matches!(
+                ext.as_str(),
+                "zip"
+                    | "7z"
+                    | "rar"
+                    | "gz"
+                    | "jpg"
+                    | "jpeg"
+                    | "png"
+                    | "webp"
+                    | "heic"
+                    | "mp4"
+                    | "mkv"
+                    | "mp3"
+            );
         let method = if store { 0u16 } else { 8u16 };
 
         // Reserve CRC and compressed size, then patch them after streaming.
@@ -129,13 +152,19 @@ fn write_zip_body(out: &mut File, items: &[(String, Option<PathBuf>)]) -> Result
         }
         let comp_size = (end - local_offset - hdr.len() as u64) as u32;
         if size > 0 {
-            out.seek(SeekFrom::Start(local_offset + 14)).map_err(|e| e.to_string())?;
-            out.write_all(&crc.to_le_bytes()).map_err(|e| e.to_string())?;
-            out.write_all(&comp_size.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.seek(SeekFrom::Start(local_offset + 14))
+                .map_err(|e| e.to_string())?;
+            out.write_all(&crc.to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            out.write_all(&comp_size.to_le_bytes())
+                .map_err(|e| e.to_string())?;
             out.seek(SeekFrom::Start(end)).map_err(|e| e.to_string())?;
         }
         central.push(CentralEntry {
-            name_bytes, method, crc, comp_size,
+            name_bytes,
+            method,
+            crc,
+            comp_size,
             uncomp_size: size as u32,
             local_offset: local_offset as u32,
             is_dir: file_path.is_none(),
@@ -211,7 +240,10 @@ fn collect_zip_entries(
         let entries = fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))?;
         for ent in entries {
             let ent = ent.map_err(|e| format!("{}: {e}", path.display()))?;
-            let name = ent.file_name().into_string().map_err(|_| "無效的來源檔名")?;
+            let name = ent
+                .file_name()
+                .into_string()
+                .map_err(|_| "無效的來源檔名")?;
             collect_zip_entries(&ent.path(), &format!("{dir_name}{name}"), out, total)?;
         }
     } else if meta.is_file() {
@@ -264,8 +296,9 @@ pub fn safe_zip_subpath(raw_name: &str) -> Option<PathBuf> {
                 if s.contains(':')
                     || s.ends_with('.')
                     || s.ends_with(' ')
-                    || s.chars()
-                        .any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+                    || s.chars().any(|c| {
+                        (c as u32) < 0x20 || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+                    })
                     || is_windows_reserved_name(&s)
                 {
                     return None;
@@ -299,7 +332,9 @@ fn read_at(file: &mut File, offset: u64, data: &mut [u8]) -> Result<(), String> 
 
 fn ensure_dir(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => Ok(()),
+        Ok(meta) if meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 => {
+            Ok(())
+        }
         Ok(_) => Err(format!("目的地不是普通資料夾: {}", dir.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir(dir).map_err(|e| format!("建立 {} 失敗: {e}", dir.display()))
@@ -323,14 +358,21 @@ pub fn extract_zip_to(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
     let tail_start = len.saturating_sub(65_557);
     let mut tail = vec![0; (len - tail_start) as usize];
     read_at(&mut file, tail_start, &mut tail)?;
-    let end = (0..=tail.len() - 22).rev()
-        .find(|&p| u32_at(&tail, p) == EOCD_SIG && p + 22 + u16_at(&tail, p + 20) as usize == tail.len())
+    let end = (0..=tail.len() - 22)
+        .rev()
+        .find(|&p| {
+            u32_at(&tail, p) == EOCD_SIG && p + 22 + u16_at(&tail, p + 20) as usize == tail.len()
+        })
         .ok_or("找不到 ZIP 目錄結尾")?;
     let count = u16_at(&tail, end + 10);
     let cd_size = u32_at(&tail, end + 12) as u64;
     let cd_start = u32_at(&tail, end + 16) as u64;
-    if count == u16::MAX || cd_start == u32::MAX as u64 || cd_size == u32::MAX as u64
-        || u32_at(&tail, end + 4) != 0 || count != u16_at(&tail, end + 8) {
+    if count == u16::MAX
+        || cd_start == u32::MAX as u64
+        || cd_size == u32::MAX as u64
+        || u32_at(&tail, end + 4) != 0
+        || count != u16_at(&tail, end + 8)
+    {
         return Err("分卷或 ZIP64 格式，請使用 7-Zip 解壓縮".into());
     }
     let cd_end = tail_start + end as u64;
@@ -377,21 +419,28 @@ pub fn extract_zip_to(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         read_at(&mut file, local_offset, &mut local)?;
         let start = local_offset + 30 + name_len + u16_at(&local, 28) as u64;
         if u32_at(&local, 0) != LOCAL_FILE_SIG
-            || u16_at(&local, 8) != method || u16_at(&local, 6) & 1 != 0
+            || u16_at(&local, 8) != method
+            || u16_at(&local, 6) & 1 != 0
             || u16_at(&local, 26) as u64 != name_len
             || start + compressed > cd_start
-            || (method == 0 && compressed != size) {
+            || (method == 0 && compressed != size)
+        {
             return Err(format!("ZIP 檔頭或長度錯誤: {raw}"));
         }
         let mut local_name = vec![0; name.len()];
-        file.read_exact(&mut local_name).map_err(|e| e.to_string())?;
+        file.read_exact(&mut local_name)
+            .map_err(|e| e.to_string())?;
         if local_name != name {
             return Err(format!("ZIP 檔名不一致: {raw}"));
         }
 
         let is_dir = raw.ends_with(['/', '\\']);
         let mut dir = dest_dir.to_owned();
-        let parents = if is_dir { relative.as_path() } else { relative.parent().ok_or("無效的 ZIP 路徑")? };
+        let parents = if is_dir {
+            relative.as_path()
+        } else {
+            relative.parent().ok_or("無效的 ZIP 路徑")?
+        };
         for part in parents {
             dir.push(part);
             ensure_dir(&dir)?;
@@ -404,7 +453,8 @@ pub fn extract_zip_to(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         }
 
         let target = dest_dir.join(relative);
-        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| e.to_string())?;
         let (stage, mut output) = StagedOutput::create(&target)?;
         let payload = (&mut file).take(compressed);
         let crc = if method == 0 {
@@ -507,12 +557,17 @@ mod tests {
     fn zip_limits_and_stream_length_are_enforced() {
         let mut total = 0;
         check_size(&mut total, MAX_ENTRY_BYTES).unwrap();
-        assert!(check_size(&mut total, MAX_ENTRY_BYTES + 1).unwrap_err().contains("7-Zip"));
+        assert!(check_size(&mut total, MAX_ENTRY_BYTES + 1)
+            .unwrap_err()
+            .contains("7-Zip"));
         total = MAX_ARCHIVE_BYTES;
         assert!(check_size(&mut total, 1).is_err());
         let data = vec![42; 150_000];
         let mut copy = Vec::new();
-        assert_eq!(stream_entry(&data[..], &mut copy, data.len() as u64).unwrap(), crc32fast::hash(&data));
+        assert_eq!(
+            stream_entry(&data[..], &mut copy, data.len() as u64).unwrap(),
+            crc32fast::hash(&data)
+        );
         assert_eq!(copy, data);
         assert!(stream_entry(&data[..], std::io::sink(), 1).is_err());
         assert!(stream_entry(&data[..], std::io::sink(), 150_001).is_err());
@@ -520,7 +575,10 @@ mod tests {
 
     #[test]
     fn test_safe_zip_subpath_blocks_zip_slip() {
-        assert_eq!(safe_zip_subpath("folder/測試.txt"), Some(PathBuf::from("folder/測試.txt")));
+        assert_eq!(
+            safe_zip_subpath("folder/測試.txt"),
+            Some(PathBuf::from("folder/測試.txt"))
+        );
         assert_eq!(safe_zip_subpath("../evil.exe"), None);
         assert_eq!(safe_zip_subpath("a/../../evil.exe"), None);
         assert_eq!(safe_zip_subpath("/etc/passwd"), None);
@@ -542,7 +600,8 @@ mod tests {
         fs::write(src_dir.join("筆記.txt"), &txt_content).unwrap();
         let zip_file = base.join("archive.zip");
 
-        let count = compress_paths_to_zip(std::slice::from_ref(&src_dir), &zip_file).expect("compress");
+        let count =
+            compress_paths_to_zip(std::slice::from_ref(&src_dir), &zip_file).expect("compress");
         assert!(count >= 2);
 
         let ext_count = extract_zip_to(&zip_file, &out_dir).expect("extract");

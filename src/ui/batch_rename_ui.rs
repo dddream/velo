@@ -55,11 +55,8 @@ impl BatchRenameModalState {
             .as_ref()
             .is_none_or(|(cached_rules, _)| cached_rules != &self.rules);
         if needs_rebuild {
-            let plan = preview_batch_rename(
-                &self.target_paths,
-                &self.rules,
-                &self.existing_siblings,
-            );
+            let plan =
+                preview_batch_rename(&self.target_paths, &self.rules, &self.existing_siblings);
             self.cached_plan = Some((self.rules.clone(), plan));
         }
         &self.cached_plan.as_ref().expect("just populated").1
@@ -100,9 +97,7 @@ pub fn show_batch_rename_modal(
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     ui.label(t.batch_find);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.rules.find).desired_width(200.0),
-                    );
+                    ui.add(egui::TextEdit::singleline(&mut state.rules.find).desired_width(200.0));
                     ui.label(t.batch_replace);
                     ui.add(
                         egui::TextEdit::singleline(&mut state.rules.replace)
@@ -261,7 +256,8 @@ pub fn show_batch_rename_modal(
                             egui::Sense::hover(),
                         );
                         if idx % 2 == 1 {
-                            ui.painter().rect_filled(rect, CornerRadius::ZERO, pal.row_alt);
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::ZERO, pal.row_alt);
                         }
 
                         let left_rect = egui::Rect::from_min_size(

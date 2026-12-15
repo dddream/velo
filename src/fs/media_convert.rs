@@ -1,5 +1,5 @@
-use crate::fs::exif::{apply_exif_orientation, read_jpeg_orientation};
 use super::staged_output::StagedOutput;
+use crate::fs::exif::{apply_exif_orientation, read_jpeg_orientation};
 use crate::win::external_tools::{encode_png_to_avif_with_ffmpeg, encode_png_to_webp_with_ffmpeg};
 use crate::win::wic::decode_full_rgba_wic;
 use image::codecs::jpeg::JpegEncoder;
@@ -207,7 +207,9 @@ fn flatten_to_rgb(img: &DynamicImage, bg_val: u32) -> image::RgbImage {
     // Fast-path already-opaque formats without allocating an RGBA8 intermediate
     match img {
         DynamicImage::ImageRgb8(rgb) => return rgb.clone(),
-        DynamicImage::ImageLuma8(_) | DynamicImage::ImageRgb16(_) | DynamicImage::ImageLuma16(_) => {
+        DynamicImage::ImageLuma8(_)
+        | DynamicImage::ImageRgb16(_)
+        | DynamicImage::ImageLuma16(_) => {
             return img.to_rgb8();
         }
         _ => {}
@@ -235,7 +237,11 @@ fn flatten_to_rgb(img: &DynamicImage, bg_val: u32) -> image::RgbImage {
 
 // BufWriter::drop cannot report the final write error. A conversion must
 // propagate it before publishing the file or offering to recycle the input.
-fn encode_image<W: Write + Seek>(out: W, img: &DynamicImage, opts: ImageConvertOptions) -> Result<(), String> {
+fn encode_image<W: Write + Seek>(
+    out: W,
+    img: &DynamicImage,
+    opts: ImageConvertOptions,
+) -> Result<(), String> {
     let mut writer = BufWriter::new(out);
     let background = if opts.black_bg { 0 } else { 255 };
     match opts.format {
@@ -247,13 +253,16 @@ fn encode_image<W: Write + Seek>(out: W, img: &DynamicImage, opts: ImageConvertO
         ImageTargetFormat::Png => img.write_to(&mut writer, ImageFormat::Png),
         ImageTargetFormat::Bmp => DynamicImage::ImageRgb8(flatten_to_rgb(img, background))
             .write_to(&mut writer, ImageFormat::Bmp),
-        ImageTargetFormat::Ico => DynamicImage::ImageRgba8(img.to_rgba8())
-            .write_to(&mut writer, ImageFormat::Ico),
+        ImageTargetFormat::Ico => {
+            DynamicImage::ImageRgba8(img.to_rgba8()).write_to(&mut writer, ImageFormat::Ico)
+        }
         ImageTargetFormat::Tiff => img.write_to(&mut writer, ImageFormat::Tiff),
-        ImageTargetFormat::Tga => DynamicImage::ImageRgba8(img.to_rgba8())
-            .write_to(&mut writer, ImageFormat::Tga),
+        ImageTargetFormat::Tga => {
+            DynamicImage::ImageRgba8(img.to_rgba8()).write_to(&mut writer, ImageFormat::Tga)
+        }
         ImageTargetFormat::Webp | ImageTargetFormat::Avif => return Err("需要 ffmpeg.exe".into()),
-    }.map_err(|e| e.to_string())?;
+    }
+    .map_err(|e| e.to_string())?;
     writer.flush().map_err(|e| e.to_string())
 }
 
@@ -311,10 +320,7 @@ pub fn convert_and_resize_image(
         img = img.resize_exact(dw, dh, FilterType::Lanczos3);
     }
 
-    let stem = src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("image");
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
     let suffix = match opts.resize {
         ImageResizeMode::Original => String::new(),
         ImageResizeMode::Percent(p) => format!("_{}pct", p),
@@ -326,7 +332,14 @@ pub fn convert_and_resize_image(
         let ff = ffmpeg.ok_or_else(|| "找不到 ffmpeg.exe".to_string())?;
         let png = StagedOutput::for_tool(&raw_dst.with_extension("png"))?;
         let file = File::create_new(png.path()).map_err(|e| e.to_string())?;
-        encode_image(file, &img, ImageConvertOptions { format: ImageTargetFormat::Png, ..opts })?;
+        encode_image(
+            file,
+            &img,
+            ImageConvertOptions {
+                format: ImageTargetFormat::Png,
+                ..opts
+            },
+        )?;
         let stage = StagedOutput::for_tool(&raw_dst)?;
         if opts.format == ImageTargetFormat::Webp {
             encode_png_to_webp_with_ffmpeg(ff, png.path(), stage.path(), opts.quality)?;
@@ -352,9 +365,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("velo-gray-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let src = dir.join("icon.png");
-        let pixels = RgbaImage::from_fn(3, 1, |x, _| image::Rgba([90, 50, 255, [0, 99, 255][x as usize]]));
+        let pixels = RgbaImage::from_fn(3, 1, |x, _| {
+            image::Rgba([90, 50, 255, [0, 99, 255][x as usize]])
+        });
         pixels.save(&src).unwrap();
-        let opts = ImageConvertOptions { grayscale: true, ..Default::default() };
+        let opts = ImageConvertOptions {
+            grayscale: true,
+            ..Default::default()
+        };
         let dst = convert_and_resize_image(&src, &dir, opts, None).unwrap();
         assert_eq!(dst, dir.join("icon (1).png"));
         assert_eq!(image::open(&src).unwrap().to_rgba8(), pixels);
@@ -374,16 +392,24 @@ mod tests {
             fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
                 Err(std::io::Error::other("disk full"))
             }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
         impl Seek for FullDisk {
-            fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> { Ok(0) }
+            fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+                Ok(0)
+            }
         }
         let opts = ImageConvertOptions {
-            format: ImageTargetFormat::Jpg, recycle_originals: true, ..Default::default()
+            format: ImageTargetFormat::Jpg,
+            recycle_originals: true,
+            ..Default::default()
         };
         let img = DynamicImage::new_rgb8(1, 1);
-        assert!(encode_image(FullDisk, &img, opts).unwrap_err().contains("disk full"));
+        assert!(encode_image(FullDisk, &img, opts)
+            .unwrap_err()
+            .contains("disk full"));
     }
 
     #[test]
@@ -481,7 +507,11 @@ mod tests {
         )
         .unwrap();
         assert!(out_tga.exists());
-        let tga_px = image::open(&out_tga).unwrap().to_rgb8().get_pixel(240, 80).0;
+        let tga_px = image::open(&out_tga)
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(240, 80)
+            .0;
         assert_eq!(tga_px[0], tga_px[1]);
         assert_eq!(tga_px[1], tga_px[2]);
 

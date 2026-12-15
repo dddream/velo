@@ -185,9 +185,18 @@ mod tests {
         assert_eq!(diff.summary.left_only, 1);
         assert_eq!(diff.summary.right_only, 1);
         assert_eq!(diff.summary.modified, 1);
-        assert_eq!(diff.left_status.get("same.txt"), Some(&DiffStatus::Identical));
-        assert_eq!(diff.left_status.get("updated.txt"), Some(&DiffStatus::Newer));
-        assert_eq!(diff.right_status.get("updated.txt"), Some(&DiffStatus::Older));
+        assert_eq!(
+            diff.left_status.get("same.txt"),
+            Some(&DiffStatus::Identical)
+        );
+        assert_eq!(
+            diff.left_status.get("updated.txt"),
+            Some(&DiffStatus::Newer)
+        );
+        assert_eq!(
+            diff.right_status.get("updated.txt"),
+            Some(&DiffStatus::Older)
+        );
         assert_eq!(diff.left_to_right_paths.len(), 2);
         assert_eq!(diff.right_to_left_paths.len(), 1);
     }

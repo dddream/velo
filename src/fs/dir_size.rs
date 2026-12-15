@@ -108,7 +108,10 @@ impl DirSizeCache {
     }
 
     pub fn cancel_ongoing(&self) {
-        let prev = self.cancel_current.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = self
+            .cancel_current
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         prev.store(true, Ordering::SeqCst);
         drop(prev);
         let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -122,7 +125,10 @@ impl DirSizeCache {
         }
         let batch_id = self.next_batch_id.fetch_add(1, Ordering::Relaxed);
         let cancel = {
-            let mut guard = self.cancel_current.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .cancel_current
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             guard.store(true, Ordering::SeqCst);
             let next = Arc::new(AtomicBool::new(false));
             *guard = Arc::clone(&next);
@@ -175,9 +181,7 @@ impl DirSizeCache {
                     let k = normalize_dir_key(dir);
                     if !cancel.load(Ordering::Relaxed) {
                         let mut map = entries.lock().unwrap_or_else(|e| e.into_inner());
-                        let should_write = map
-                            .get(&k)
-                            .is_none_or(|cur| cur.batch_id <= batch_id);
+                        let should_write = map.get(&k).is_none_or(|cur| cur.batch_id <= batch_id);
                         if should_write {
                             map.insert(
                                 k,
@@ -274,8 +278,7 @@ fn accumulate_dir_size<'scope>(
                     }
                 } else {
                     local_files += 1;
-                    local_bytes +=
-                        ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                    local_bytes += ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
                 }
             }
             if unsafe { FindNextFileW(handle, &mut data) } == 0 {

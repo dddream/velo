@@ -135,8 +135,18 @@ impl MediaModalState {
             ImageResizePreset::Edge1280 => ImageResizeMode::MaxEdge(1280),
             ImageResizePreset::Edge800 => ImageResizeMode::MaxEdge(800),
             ImageResizePreset::Custom => {
-                let w = self.img_custom_w.trim().parse::<u32>().unwrap_or(1920).max(1);
-                let h = self.img_custom_h.trim().parse::<u32>().unwrap_or(1080).max(1);
+                let w = self
+                    .img_custom_w
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(1920)
+                    .max(1);
+                let h = self
+                    .img_custom_h
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap_or(1080)
+                    .max(1);
                 ImageResizeMode::Custom {
                     width: w,
                     height: h,
@@ -179,17 +189,13 @@ fn pill_button(
     enabled: bool,
     min_w: f32,
 ) -> bool {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(11.5)
-            .color(if !enabled {
-                pal.text_muted
-            } else if selected {
-                pal.accent
-            } else {
-                pal.text_primary
-            }),
-    )
+    let btn = egui::Button::new(RichText::new(label).size(11.5).color(if !enabled {
+        pal.text_muted
+    } else if selected {
+        pal.accent
+    } else {
+        pal.text_primary
+    }))
     .fill(if selected {
         pal.accent_soft
     } else {

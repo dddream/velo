@@ -51,25 +51,25 @@ impl Palette {
                 size_bar: Color32::from_rgba_unmultiplied(96, 168, 255, 44),
             },
             ThemeMode::CatppuccinMocha => Self {
-                bg_base: Color32::from_rgb(30, 30, 46),       // Base
-                bg_sidebar: Color32::from_rgb(24, 24, 37),    // Mantle
-                bg_toolbar: Color32::from_rgb(24, 24, 37),    // Mantle
-                bg_elevated: Color32::from_rgb(49, 50, 68),   // Surface0
-                bg_input: Color32::from_rgb(17, 17, 27),      // Crust
+                bg_base: Color32::from_rgb(30, 30, 46),     // Base
+                bg_sidebar: Color32::from_rgb(24, 24, 37),  // Mantle
+                bg_toolbar: Color32::from_rgb(24, 24, 37),  // Mantle
+                bg_elevated: Color32::from_rgb(49, 50, 68), // Surface0
+                bg_input: Color32::from_rgb(17, 17, 27),    // Crust
                 row_alt: Color32::from_rgb(33, 33, 50),
-                row_hover: Color32::from_rgb(49, 50, 68),     // Surface0
-                row_selected: Color32::from_rgb(69, 71, 90),  // Surface1
+                row_hover: Color32::from_rgb(49, 50, 68), // Surface0
+                row_selected: Color32::from_rgb(69, 71, 90), // Surface1
                 row_selected_unfocused: Color32::from_rgb(49, 50, 68),
-                accent: Color32::from_rgb(180, 190, 254),     // Lavender
+                accent: Color32::from_rgb(180, 190, 254), // Lavender
                 accent_soft: Color32::from_rgba_unmultiplied(180, 190, 254, 36),
                 text_primary: Color32::from_rgb(205, 214, 244), // Text
                 text_secondary: Color32::from_rgb(166, 173, 200), // Subtext0
-                text_muted: Color32::from_rgb(108, 112, 134), // Overlay0
+                text_muted: Color32::from_rgb(108, 112, 134),   // Overlay0
                 border: Color32::from_rgb(69, 71, 90),
                 border_subtle: Color32::from_rgb(49, 50, 68),
-                danger: Color32::from_rgb(243, 139, 168),     // Red
-                success: Color32::from_rgb(166, 227, 161),    // Green
-                warning: Color32::from_rgb(249, 226, 175),    // Yellow
+                danger: Color32::from_rgb(243, 139, 168), // Red
+                success: Color32::from_rgb(166, 227, 161), // Green
+                warning: Color32::from_rgb(249, 226, 175), // Yellow
                 size_bar: Color32::from_rgba_unmultiplied(203, 166, 247, 46), // Mauve tint
             },
             ThemeMode::TokyoNight => Self {
@@ -95,16 +95,16 @@ impl Palette {
                 size_bar: Color32::from_rgba_unmultiplied(125, 207, 255, 44),
             },
             ThemeMode::Nord => Self {
-                bg_base: Color32::from_rgb(46, 52, 64),       // Nord0
+                bg_base: Color32::from_rgb(46, 52, 64), // Nord0
                 bg_sidebar: Color32::from_rgb(40, 46, 57),
                 bg_toolbar: Color32::from_rgb(42, 48, 60),
-                bg_elevated: Color32::from_rgb(59, 66, 82),   // Nord1
+                bg_elevated: Color32::from_rgb(59, 66, 82), // Nord1
                 bg_input: Color32::from_rgb(36, 41, 51),
                 row_alt: Color32::from_rgb(50, 56, 69),
-                row_hover: Color32::from_rgb(67, 76, 94),     // Nord2
+                row_hover: Color32::from_rgb(67, 76, 94), // Nord2
                 row_selected: Color32::from_rgb(76, 86, 106), // Nord3
                 row_selected_unfocused: Color32::from_rgb(59, 66, 82),
-                accent: Color32::from_rgb(136, 192, 208),     // Nord8 Frost
+                accent: Color32::from_rgb(136, 192, 208), // Nord8 Frost
                 accent_soft: Color32::from_rgba_unmultiplied(136, 192, 208, 36),
                 text_primary: Color32::from_rgb(236, 239, 244),
                 text_secondary: Color32::from_rgb(216, 222, 233),

@@ -20,7 +20,9 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows_sys::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
+use windows_sys::Win32::System::Ole::{
+    CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, FILEDESCRIPTORA, FILEDESCRIPTORW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -198,10 +200,8 @@ struct IDataObjectVtbl {
         pmedium: *mut STGMEDIUM,
     ) -> HRESULT,
     _get_data_here: usize,
-    query_get_data: unsafe extern "system" fn(
-        this: *mut IDataObject,
-        pformatetc: *const FORMATETC,
-    ) -> HRESULT,
+    query_get_data:
+        unsafe extern "system" fn(this: *mut IDataObject, pformatetc: *const FORMATETC) -> HRESULT,
 }
 
 #[repr(C)]
@@ -259,9 +259,10 @@ struct IDataObjectAsyncCapability {
 struct IDataObjectAsyncCapabilityVtbl {
     base: IUnknownVtbl,
     _set_async_mode: *const c_void,
-    get_async_mode:
-        unsafe extern "system" fn(this: *mut IDataObjectAsyncCapability, pf_is_async: *mut i32)
-            -> HRESULT,
+    get_async_mode: unsafe extern "system" fn(
+        this: *mut IDataObjectAsyncCapability,
+        pf_is_async: *mut i32,
+    ) -> HRESULT,
     start_operation: unsafe extern "system" fn(
         this: *mut IDataObjectAsyncCapability,
         pbc_reserved: *mut c_void,
@@ -847,7 +848,8 @@ unsafe fn try_start_async_drop(p_data_obj: *mut IDataObject) -> Option<*mut c_vo
         &mut stream,
     );
     if hr_marshal != S_OK || stream.is_null() {
-        let _ = ((*(*async_cap).vtbl).end_operation)(async_cap, E_FAIL, null_mut(), DROPEFFECT_NONE);
+        let _ =
+            ((*(*async_cap).vtbl).end_operation)(async_cap, E_FAIL, null_mut(), DROPEFFECT_NONE);
         ((*(*async_cap).vtbl).base.release)(async_ptr);
         return None;
     }
@@ -1084,9 +1086,7 @@ unsafe fn read_descriptors_w(
     }
 
     let c_items = *(ptr as *const u32) as usize;
-    let max_fit = total_bytes
-        .saturating_sub(size_of::<u32>())
-        / size_of::<FILEDESCRIPTORW>();
+    let max_fit = total_bytes.saturating_sub(size_of::<u32>()) / size_of::<FILEDESCRIPTORW>();
     let count = c_items.min(max_fit);
 
     let base = ptr.add(size_of::<u32>()) as *const FILEDESCRIPTORW;
@@ -1137,9 +1137,7 @@ unsafe fn read_descriptors_a(
     }
 
     let c_items = *(ptr as *const u32) as usize;
-    let max_fit = total_bytes
-        .saturating_sub(size_of::<u32>())
-        / size_of::<FILEDESCRIPTORA>();
+    let max_fit = total_bytes.saturating_sub(size_of::<u32>()) / size_of::<FILEDESCRIPTORA>();
     let count = c_items.min(max_fit);
 
     let base = ptr.add(size_of::<u32>()) as *const FILEDESCRIPTORA;
@@ -1273,7 +1271,10 @@ unsafe fn get_file_contents_medium(
         last_hr = hr;
     }
 
-    Err(format!("IDataObject::GetData(FileContents) failed (0x{:08X})", last_hr as u32))
+    Err(format!(
+        "IDataObject::GetData(FileContents) failed (0x{:08X})",
+        last_hr as u32
+    ))
 }
 
 unsafe fn write_stgmedium_to_file(
@@ -1367,7 +1368,10 @@ unsafe fn write_stgmedium_to_file(
             };
             ((*(*dest_stg).vtbl).base.release)(dest_stg as *mut c_void);
             if hr_copy != S_OK {
-                return Err(format!("IStorage::CopyTo failed (0x{:08X})", hr_copy as u32));
+                return Err(format!(
+                    "IStorage::CopyTo failed (0x{:08X})",
+                    hr_copy as u32
+                ));
             }
             if hr_commit != S_OK {
                 return Err(format!(
@@ -1444,11 +1448,7 @@ pub fn sanitize_virtual_rel_path(raw: &str) -> PathBuf {
             continue;
         }
 
-        let stem_upper = clean
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
+        let stem_upper = clean.split('.').next().unwrap_or("").to_ascii_uppercase();
         let is_reserved = matches!(
             stem_upper.as_str(),
             "CON"
@@ -1587,7 +1587,10 @@ mod tests {
             PathBuf::from("_CON.txt")
         );
         // Empty fallback
-        assert_eq!(sanitize_virtual_rel_path("..."), PathBuf::from("attachment"));
+        assert_eq!(
+            sanitize_virtual_rel_path("..."),
+            PathBuf::from("attachment")
+        );
     }
 
     /// Minimal in-process COM `IDataObject` mimicking Microsoft Outlook dragging
@@ -1716,7 +1719,12 @@ mod tests {
                     // Simulate Classic Outlook quirk: seek pointer past start before returning!
                     let istm = stm as *mut IStream;
                     let mut pos = 0u64;
-                    let _ = ((*(*istm).vtbl).seek)(istm, payload.len() as i64, STREAM_SEEK_SET, &mut pos);
+                    let _ = ((*(*istm).vtbl).seek)(
+                        istm,
+                        payload.len() as i64,
+                        STREAM_SEEK_SET,
+                        &mut pos,
+                    );
 
                     (*pmedium).tymed = TYMED_ISTREAM as u32;
                     (*pmedium).u.pstm = stm;
@@ -1780,9 +1788,17 @@ mod tests {
                 cf_fgdw,
                 cf_contents,
                 items: vec![
-                    ("Invoice 2026.pdf".to_string(), pdf_bytes.clone(), TYMED_ISTREAM),
+                    (
+                        "Invoice 2026.pdf".to_string(),
+                        pdf_bytes.clone(),
+                        TYMED_ISTREAM,
+                    ),
                     ("notes.txt".to_string(), txt_bytes.clone(), TYMED_HGLOBAL),
-                    ("Re: Budget / Q4?.msg".to_string(), Vec::new(), TYMED_ISTORAGE),
+                    (
+                        "Re: Budget / Q4?.msg".to_string(),
+                        Vec::new(),
+                        TYMED_ISTORAGE,
+                    ),
                 ],
             }));
 
@@ -1808,7 +1824,10 @@ mod tests {
             let msg_bytes = std::fs::read(&saved[2]).unwrap();
             // OLE Compound Binary File magic header: D0 CF 11 E0 A1 B1 1A E1
             assert!(msg_bytes.len() >= 512);
-            assert_eq!(&msg_bytes[..8], &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+            assert_eq!(
+                &msg_bytes[..8],
+                &[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
+            );
 
             mock_release(mock as *mut c_void);
             if ole_hr == S_OK || ole_hr == S_FALSE {

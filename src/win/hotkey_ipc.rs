@@ -307,7 +307,9 @@ unsafe fn apply_hotkey(ipc_hwnd: HWND, state: &mut IpcWindowState, preset: Globa
     } else {
         true
     };
-    let _ = state.tx.send(SystemIpcEvent::HotkeyUpdated { preset, registered });
+    let _ = state
+        .tx
+        .send(SystemIpcEvent::HotkeyUpdated { preset, registered });
     state.ctx.request_repaint();
 }
 

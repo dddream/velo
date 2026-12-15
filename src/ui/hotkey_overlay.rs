@@ -120,8 +120,7 @@ pub fn show_hotkey_overlay(
                     );
                     ui.horizontal(|ui| {
                         let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_r.center(), 3.2, pal.success);
+                        ui.painter().circle_filled(dot_r.center(), 3.2, pal.success);
                         ui.label(
                             RichText::new(t.hk_subtitle)
                                 .size(11.5)
@@ -322,10 +321,12 @@ pub fn show_hotkey_overlay(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        RichText::new("Alt+Enter · Ctrl+Alt+N · F5 · Ctrl+A · Ctrl+Shift+N · Backspace · Esc")
-                            .monospace()
-                            .size(10.5)
-                            .color(pal.text_muted),
+                        RichText::new(
+                            "Alt+Enter · Ctrl+Alt+N · F5 · Ctrl+A · Ctrl+Shift+N · Backspace · Esc",
+                        )
+                        .monospace()
+                        .size(10.5)
+                        .color(pal.text_muted),
                     );
                 });
             });
@@ -338,7 +339,8 @@ pub fn show_hotkey_overlay(
 
 fn paint_subtle_grid(painter: &Painter, rect: Rect, pal: &Palette) {
     let step = 28.0;
-    let line_c = Color32::from_rgba_unmultiplied(pal.border.r(), pal.border.g(), pal.border.b(), 32);
+    let line_c =
+        Color32::from_rgba_unmultiplied(pal.border.r(), pal.border.g(), pal.border.b(), 32);
     let mut x = rect.left() + step;
     while x < rect.right() {
         painter.line_segment(
@@ -372,13 +374,7 @@ fn paint_velo_badge(painter: &Painter, rect: Rect, accent: Color32) {
     ));
 }
 
-fn paint_card(
-    painter: &Painter,
-    rect: Rect,
-    pal: &Palette,
-    title: &str,
-    rows: &[ShortcutRow<'_>],
-) {
+fn paint_card(painter: &Painter, rect: Rect, pal: &Palette, title: &str, rows: &[ShortcutRow<'_>]) {
     painter.rect_filled(rect, CornerRadius::same(10), pal.bg_sidebar);
     painter.rect_stroke(
         rect,
@@ -439,7 +435,8 @@ fn paint_key_sequence(painter: &Painter, start: Pos2, tokens: &[KeyToken<'_>], p
     for tok in tokens {
         match *tok {
             KeyToken::Cap(txt) => {
-                let galley = painter.layout_no_wrap(txt.to_string(), font.clone(), pal.text_primary);
+                let galley =
+                    painter.layout_no_wrap(txt.to_string(), font.clone(), pal.text_primary);
                 let w = (galley.size().x + 10.0).max(20.0);
                 let h = 22.0;
                 let cap = Rect::from_min_size(Pos2::new(x, cy - h * 0.5), Vec2::new(w, h));
@@ -489,17 +486,62 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
             // ← → ↑ trio in vibrant accent blue
             let pts = [c.x - 16.0, c.x, c.x + 16.0];
             // Left arrow
-            painter.line_segment([Pos2::new(pts[0] + 5.0, c.y), Pos2::new(pts[0] - 5.0, c.y)], accent_s);
-            painter.line_segment([Pos2::new(pts[0] - 1.5, c.y - 3.5), Pos2::new(pts[0] - 5.0, c.y)], accent_s);
-            painter.line_segment([Pos2::new(pts[0] - 1.5, c.y + 3.5), Pos2::new(pts[0] - 5.0, c.y)], accent_s);
+            painter.line_segment(
+                [Pos2::new(pts[0] + 5.0, c.y), Pos2::new(pts[0] - 5.0, c.y)],
+                accent_s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(pts[0] - 1.5, c.y - 3.5),
+                    Pos2::new(pts[0] - 5.0, c.y),
+                ],
+                accent_s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(pts[0] - 1.5, c.y + 3.5),
+                    Pos2::new(pts[0] - 5.0, c.y),
+                ],
+                accent_s,
+            );
             // Right arrow
-            painter.line_segment([Pos2::new(pts[1] - 5.0, c.y), Pos2::new(pts[1] + 5.0, c.y)], accent_s);
-            painter.line_segment([Pos2::new(pts[1] + 1.5, c.y - 3.5), Pos2::new(pts[1] + 5.0, c.y)], accent_s);
-            painter.line_segment([Pos2::new(pts[1] + 1.5, c.y + 3.5), Pos2::new(pts[1] + 5.0, c.y)], accent_s);
+            painter.line_segment(
+                [Pos2::new(pts[1] - 5.0, c.y), Pos2::new(pts[1] + 5.0, c.y)],
+                accent_s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(pts[1] + 1.5, c.y - 3.5),
+                    Pos2::new(pts[1] + 5.0, c.y),
+                ],
+                accent_s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(pts[1] + 1.5, c.y + 3.5),
+                    Pos2::new(pts[1] + 5.0, c.y),
+                ],
+                accent_s,
+            );
             // Up arrow
-            painter.line_segment([Pos2::new(pts[2], c.y + 5.0), Pos2::new(pts[2], c.y - 5.0)], accent_s);
-            painter.line_segment([Pos2::new(pts[2] - 3.5, c.y - 1.5), Pos2::new(pts[2], c.y - 5.0)], accent_s);
-            painter.line_segment([Pos2::new(pts[2] + 3.5, c.y - 1.5), Pos2::new(pts[2], c.y - 5.0)], accent_s);
+            painter.line_segment(
+                [Pos2::new(pts[2], c.y + 5.0), Pos2::new(pts[2], c.y - 5.0)],
+                accent_s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(pts[2] - 3.5, c.y - 1.5),
+                    Pos2::new(pts[2], c.y - 5.0),
+                ],
+                accent_s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(pts[2] + 3.5, c.y - 1.5),
+                    Pos2::new(pts[2], c.y - 5.0),
+                ],
+                accent_s,
+            );
         }
         MiniGraphic::DriveIcon => {
             // Sleek SSD/Drive bay with C: / D: letter pill and status LED
@@ -523,7 +565,12 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
         MiniGraphic::Omnibar => {
             let box_r = Rect::from_center_size(c, Vec2::new(56.0, 18.0));
             painter.rect_filled(box_r, CornerRadius::same(4), pal.bg_input);
-            painter.rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.0_f32, pal.accent), StrokeKind::Inside);
+            painter.rect_stroke(
+                box_r,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, pal.accent),
+                StrokeKind::Inside,
+            );
             painter.text(
                 Pos2::new(box_r.left() + 6.0, c.y),
                 Align2::LEFT_CENTER,
@@ -536,11 +583,28 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
             let t1 = Rect::from_min_size(Pos2::new(c.x - 26.0, c.y - 7.0), Vec2::new(26.0, 14.0));
             let t2 = Rect::from_min_size(Pos2::new(c.x + 2.0, c.y - 7.0), Vec2::new(16.0, 14.0));
             painter.rect_filled(t1, CornerRadius::same(3), pal.bg_elevated);
-            painter.rect_stroke(t1, CornerRadius::same(3), Stroke::new(1.0_f32, pal.accent), StrokeKind::Inside);
+            painter.rect_stroke(
+                t1,
+                CornerRadius::same(3),
+                Stroke::new(1.0_f32, pal.accent),
+                StrokeKind::Inside,
+            );
             painter.rect_filled(t2, CornerRadius::same(3), pal.bg_input);
             painter.rect_stroke(t2, CornerRadius::same(3), muted_s, StrokeKind::Inside);
-            painter.text(t1.center(), Align2::CENTER_CENTER, "×", FontId::proportional(9.5), pal.text_secondary);
-            painter.text(t2.center(), Align2::CENTER_CENTER, "+", FontId::proportional(10.5), pal.accent);
+            painter.text(
+                t1.center(),
+                Align2::CENTER_CENTER,
+                "×",
+                FontId::proportional(9.5),
+                pal.text_secondary,
+            );
+            painter.text(
+                t2.center(),
+                Align2::CENTER_CENTER,
+                "+",
+                FontId::proportional(10.5),
+                pal.accent,
+            );
         }
         MiniGraphic::TabNums => {
             for i in 0..4 {
@@ -557,38 +621,62 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
                     Align2::CENTER_CENTER,
                     (i + 1).to_string(),
                     FontId::monospace(9.5),
-                    if active { pal.bg_base } else { pal.text_secondary },
+                    if active {
+                        pal.bg_base
+                    } else {
+                        pal.text_secondary
+                    },
                 );
             }
         }
         MiniGraphic::Clipboard => {
-            let board = Rect::from_center_size(Pos2::new(c.x - 3.0, c.y + 1.0), Vec2::new(15.0, 18.0));
+            let board =
+                Rect::from_center_size(Pos2::new(c.x - 3.0, c.y + 1.0), Vec2::new(15.0, 18.0));
             painter.rect_filled(board, CornerRadius::same(2), pal.bg_elevated);
             painter.rect_stroke(board, CornerRadius::same(2), thin_sec, StrokeKind::Inside);
-            let clip = Rect::from_center_size(Pos2::new(c.x - 3.0, board.top()), Vec2::new(7.0, 4.0));
+            let clip =
+                Rect::from_center_size(Pos2::new(c.x - 3.0, board.top()), Vec2::new(7.0, 4.0));
             painter.rect_filled(clip, CornerRadius::same(1), pal.accent);
-            let doc = Rect::from_center_size(Pos2::new(c.x + 7.0, c.y + 4.0), Vec2::new(11.0, 13.0));
+            let doc =
+                Rect::from_center_size(Pos2::new(c.x + 7.0, c.y + 4.0), Vec2::new(11.0, 13.0));
             painter.rect_filled(doc, CornerRadius::same(2), pal.accent_soft);
-            painter.rect_stroke(doc, CornerRadius::same(2), Stroke::new(1.0_f32, pal.accent), StrokeKind::Inside);
+            painter.rect_stroke(
+                doc,
+                CornerRadius::same(2),
+                Stroke::new(1.0_f32, pal.accent),
+                StrokeKind::Inside,
+            );
         }
         MiniGraphic::RenameBox => {
             let box_r = Rect::from_center_size(c, Vec2::new(50.0, 16.0));
             painter.rect_filled(box_r, CornerRadius::same(3), pal.bg_input);
-            painter.rect_stroke(box_r, CornerRadius::same(3), Stroke::new(1.1_f32, pal.accent), StrokeKind::Inside);
+            painter.rect_stroke(
+                box_r,
+                CornerRadius::same(3),
+                Stroke::new(1.1_f32, pal.accent),
+                StrokeKind::Inside,
+            );
             let sel = Rect::from_min_size(box_r.min + Vec2::new(4.0, 3.0), Vec2::new(26.0, 10.0));
             painter.rect_filled(sel, CornerRadius::same(1), pal.accent_soft);
             painter.line_segment(
-                [Pos2::new(sel.right() + 1.0, sel.top() - 1.0), Pos2::new(sel.right() + 1.0, sel.bottom() + 1.0)],
+                [
+                    Pos2::new(sel.right() + 1.0, sel.top() - 1.0),
+                    Pos2::new(sel.right() + 1.0, sel.bottom() + 1.0),
+                ],
                 accent_s,
             );
         }
         MiniGraphic::TrashFlame => {
             // Trash bin on left + lightning/flame accent on right
-            let bin = Rect::from_center_size(Pos2::new(c.x - 4.0, c.y + 2.0), Vec2::new(14.0, 15.0));
+            let bin =
+                Rect::from_center_size(Pos2::new(c.x - 4.0, c.y + 2.0), Vec2::new(14.0, 15.0));
             painter.rect_filled(bin, CornerRadius::same(2), pal.bg_elevated);
             painter.rect_stroke(bin, CornerRadius::same(2), thin_sec, StrokeKind::Inside);
             painter.line_segment(
-                [Pos2::new(bin.left() - 2.0, bin.top() - 2.0), Pos2::new(bin.right() + 2.0, bin.top() - 2.0)],
+                [
+                    Pos2::new(bin.left() - 2.0, bin.top() - 2.0),
+                    Pos2::new(bin.right() + 2.0, bin.top() - 2.0),
+                ],
                 thin_sec,
             );
             // Lightning bolt inside bin
@@ -600,8 +688,16 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
             ];
             painter.add(egui::Shape::line(bolt, Stroke::new(1.4_f32, pal.warning)));
             // Flame dot for Shift+Del
-            painter.circle_filled(Pos2::new(bin.right() + 5.0, bin.bottom() - 4.0), 4.5, pal.danger);
-            painter.circle_filled(Pos2::new(bin.right() + 5.0, bin.bottom() - 3.0), 2.2, pal.warning);
+            painter.circle_filled(
+                Pos2::new(bin.right() + 5.0, bin.bottom() - 4.0),
+                4.5,
+                pal.danger,
+            );
+            painter.circle_filled(
+                Pos2::new(bin.right() + 5.0, bin.bottom() - 3.0),
+                2.2,
+                pal.warning,
+            );
         }
         MiniGraphic::UndoRedo => {
             let undo_s = Stroke::new(1.6_f32, pal.success);
@@ -617,8 +713,17 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
                 ],
                 undo_s,
             ));
-            painter.line_segment([Pos2::new(lx - 2.5, c.y - 6.0), Pos2::new(lx - 6.0, c.y - 3.0)], undo_s);
-            painter.line_segment([Pos2::new(lx - 2.5, c.y), Pos2::new(lx - 6.0, c.y - 3.0)], undo_s);
+            painter.line_segment(
+                [
+                    Pos2::new(lx - 2.5, c.y - 6.0),
+                    Pos2::new(lx - 6.0, c.y - 3.0),
+                ],
+                undo_s,
+            );
+            painter.line_segment(
+                [Pos2::new(lx - 2.5, c.y), Pos2::new(lx - 6.0, c.y - 3.0)],
+                undo_s,
+            );
             // Right blue redo curve
             let rx = c.x + 11.0;
             painter.add(egui::Shape::line(
@@ -630,8 +735,17 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
                 ],
                 redo_s,
             ));
-            painter.line_segment([Pos2::new(rx + 2.5, c.y - 6.0), Pos2::new(rx + 6.0, c.y - 3.0)], redo_s);
-            painter.line_segment([Pos2::new(rx + 2.5, c.y), Pos2::new(rx + 6.0, c.y - 3.0)], redo_s);
+            painter.line_segment(
+                [
+                    Pos2::new(rx + 2.5, c.y - 6.0),
+                    Pos2::new(rx + 6.0, c.y - 3.0),
+                ],
+                redo_s,
+            );
+            painter.line_segment(
+                [Pos2::new(rx + 2.5, c.y), Pos2::new(rx + 6.0, c.y - 3.0)],
+                redo_s,
+            );
         }
         MiniGraphic::TerminalBox => {
             let term = Rect::from_center_size(c, Vec2::new(42.0, 20.0));
@@ -666,7 +780,10 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
             // Speed lines on left + glowing magnifier
             for dy in [-4.0_f32, 0.0, 4.0] {
                 painter.line_segment(
-                    [Pos2::new(c.x - 18.0, c.y + dy), Pos2::new(c.x - 10.0, c.y + dy)],
+                    [
+                        Pos2::new(c.x - 18.0, c.y + dy),
+                        Pos2::new(c.x - 10.0, c.y + dy),
+                    ],
                     Stroke::new(1.2_f32, pal.accent),
                 );
             }
@@ -678,9 +795,17 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
         MiniGraphic::CmdPopup => {
             let pop = Rect::from_center_size(c, Vec2::new(42.0, 22.0));
             painter.rect_filled(pop, CornerRadius::same(4), pal.bg_input);
-            painter.rect_stroke(pop, CornerRadius::same(4), Stroke::new(1.0_f32, pal.accent), StrokeKind::Inside);
+            painter.rect_stroke(
+                pop,
+                CornerRadius::same(4),
+                Stroke::new(1.0_f32, pal.accent),
+                StrokeKind::Inside,
+            );
             painter.line_segment(
-                [Pos2::new(pop.left() + 4.0, pop.top() + 7.0), Pos2::new(pop.right() - 4.0, pop.top() + 7.0)],
+                [
+                    Pos2::new(pop.left() + 4.0, pop.top() + 7.0),
+                    Pos2::new(pop.right() - 4.0, pop.top() + 7.0),
+                ],
                 muted_s,
             );
             let bar1 = Rect::from_min_size(pop.min + Vec2::new(4.0, 10.0), Vec2::new(26.0, 3.0));
@@ -710,7 +835,11 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
                     painter.rect_filled(
                         sq,
                         CornerRadius::same(2),
-                        if active { pal.accent_soft } else { pal.bg_input },
+                        if active {
+                            pal.accent_soft
+                        } else {
+                            pal.bg_input
+                        },
                     );
                     painter.rect_stroke(
                         sq,
@@ -728,14 +857,30 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
             painter.rect_filled(a, CornerRadius::same(2), pal.bg_input);
             painter.rect_stroke(a, CornerRadius::same(2), thin_sec, StrokeKind::Inside);
             painter.rect_filled(b, CornerRadius::same(2), pal.accent_soft);
-            painter.rect_stroke(b, CornerRadius::same(2), Stroke::new(1.1_f32, pal.warning), StrokeKind::Inside);
-            painter.line_segment([Pos2::new(b.left() + 3.0, b.center().y), Pos2::new(b.right() - 3.0, b.center().y)], Stroke::new(1.2_f32, pal.warning));
+            painter.rect_stroke(
+                b,
+                CornerRadius::same(2),
+                Stroke::new(1.1_f32, pal.warning),
+                StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(b.left() + 3.0, b.center().y),
+                    Pos2::new(b.right() - 3.0, b.center().y),
+                ],
+                Stroke::new(1.2_f32, pal.warning),
+            );
         }
         MiniGraphic::QuickLookBox => {
             // Crisp preview frame with mountain photo silhouette + magnifying gleam
             let fr = Rect::from_center_size(c, Vec2::new(38.0, 22.0));
             painter.rect_filled(fr, CornerRadius::same(4), pal.bg_input);
-            painter.rect_stroke(fr, CornerRadius::same(4), Stroke::new(1.2_f32, pal.accent), StrokeKind::Inside);
+            painter.rect_stroke(
+                fr,
+                CornerRadius::same(4),
+                Stroke::new(1.2_f32, pal.accent),
+                StrokeKind::Inside,
+            );
             let mtn = vec![
                 Pos2::new(fr.left() + 4.0, fr.bottom() - 3.0),
                 Pos2::new(fr.left() + 13.0, fr.top() + 8.0),
@@ -744,17 +889,33 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
                 Pos2::new(fr.right() - 4.0, fr.bottom() - 3.0),
             ];
             painter.add(egui::Shape::line(mtn, Stroke::new(1.3_f32, pal.success)));
-            painter.circle_filled(Pos2::new(fr.right() - 9.0, fr.top() + 6.5), 2.2, pal.warning);
+            painter.circle_filled(
+                Pos2::new(fr.right() - 9.0, fr.top() + 6.5),
+                2.2,
+                pal.warning,
+            );
         }
         MiniGraphic::DualPane => {
             let win = Rect::from_center_size(c, Vec2::new(46.0, 22.0));
             painter.rect_filled(win, CornerRadius::same(4), pal.bg_input);
             painter.rect_stroke(win, CornerRadius::same(4), thin_sec, StrokeKind::Inside);
-            painter.line_segment([Pos2::new(c.x, win.top()), Pos2::new(c.x, win.bottom())], Stroke::new(1.2_f32, pal.accent));
+            painter.line_segment(
+                [Pos2::new(c.x, win.top()), Pos2::new(c.x, win.bottom())],
+                Stroke::new(1.2_f32, pal.accent),
+            );
             // ↔ arrow in center
-            painter.line_segment([Pos2::new(c.x - 8.0, c.y), Pos2::new(c.x + 8.0, c.y)], accent_s);
-            painter.line_segment([Pos2::new(c.x - 5.0, c.y - 3.0), Pos2::new(c.x - 8.0, c.y)], accent_s);
-            painter.line_segment([Pos2::new(c.x + 5.0, c.y + 3.0), Pos2::new(c.x + 8.0, c.y)], accent_s);
+            painter.line_segment(
+                [Pos2::new(c.x - 8.0, c.y), Pos2::new(c.x + 8.0, c.y)],
+                accent_s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 5.0, c.y - 3.0), Pos2::new(c.x - 8.0, c.y)],
+                accent_s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 5.0, c.y + 3.0), Pos2::new(c.x + 8.0, c.y)],
+                accent_s,
+            );
         }
         MiniGraphic::DiffColumns => {
             let l = Rect::from_min_size(Pos2::new(c.x - 22.0, c.y - 10.0), Vec2::new(19.0, 20.0));
@@ -764,10 +925,26 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
             painter.rect_stroke(l, CornerRadius::same(3), muted_s, StrokeKind::Inside);
             painter.rect_stroke(ri, CornerRadius::same(3), muted_s, StrokeKind::Inside);
             // Green / Amber diff bars
-            painter.rect_filled(Rect::from_min_size(l.min + Vec2::new(3.0, 4.0), Vec2::new(13.0, 3.0)), CornerRadius::same(1), pal.success);
-            painter.rect_filled(Rect::from_min_size(l.min + Vec2::new(3.0, 10.0), Vec2::new(10.0, 3.0)), CornerRadius::same(1), pal.accent);
-            painter.rect_filled(Rect::from_min_size(ri.min + Vec2::new(3.0, 4.0), Vec2::new(13.0, 3.0)), CornerRadius::same(1), pal.warning);
-            painter.rect_filled(Rect::from_min_size(ri.min + Vec2::new(3.0, 10.0), Vec2::new(11.0, 3.0)), CornerRadius::same(1), pal.success);
+            painter.rect_filled(
+                Rect::from_min_size(l.min + Vec2::new(3.0, 4.0), Vec2::new(13.0, 3.0)),
+                CornerRadius::same(1),
+                pal.success,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(l.min + Vec2::new(3.0, 10.0), Vec2::new(10.0, 3.0)),
+                CornerRadius::same(1),
+                pal.accent,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(ri.min + Vec2::new(3.0, 4.0), Vec2::new(13.0, 3.0)),
+                CornerRadius::same(1),
+                pal.warning,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(ri.min + Vec2::new(3.0, 10.0), Vec2::new(11.0, 3.0)),
+                CornerRadius::same(1),
+                pal.success,
+            );
         }
         MiniGraphic::ShelfTray => {
             // Tray base + 3 tiny collected file cards
@@ -789,10 +966,23 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
             let win = Rect::from_center_size(c, Vec2::new(46.0, 22.0));
             painter.rect_filled(win, CornerRadius::same(4), pal.bg_input);
             painter.rect_stroke(win, CornerRadius::same(4), thin_sec, StrokeKind::Inside);
-            let side = Rect::from_min_max(Pos2::new(win.right() - 16.0, win.top() + 1.0), Pos2::new(win.right() - 1.0, win.bottom() - 1.0));
+            let side = Rect::from_min_max(
+                Pos2::new(win.right() - 16.0, win.top() + 1.0),
+                Pos2::new(win.right() - 1.0, win.bottom() - 1.0),
+            );
             painter.rect_filled(side, CornerRadius::same(2), pal.accent_soft);
-            painter.line_segment([Pos2::new(side.left(), win.top()), Pos2::new(side.left(), win.bottom())], Stroke::new(1.1_f32, pal.accent));
-            painter.circle_filled(Pos2::new(side.center().x, side.top() + 6.5), 2.5, pal.accent);
+            painter.line_segment(
+                [
+                    Pos2::new(side.left(), win.top()),
+                    Pos2::new(side.left(), win.bottom()),
+                ],
+                Stroke::new(1.1_f32, pal.accent),
+            );
+            painter.circle_filled(
+                Pos2::new(side.center().x, side.top() + 6.5),
+                2.5,
+                pal.accent,
+            );
         }
         MiniGraphic::WhaleBars => {
             // Red, Amber, Blue horizontal heat bars
@@ -802,7 +992,8 @@ fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palet
                 (pal.accent, 18.0, 6.5_f32),
             ];
             for (col, w, dy) in bars {
-                let br = Rect::from_min_size(Pos2::new(c.x - 22.0, c.y + dy - 2.0), Vec2::new(w, 4.0));
+                let br =
+                    Rect::from_min_size(Pos2::new(c.x - 22.0, c.y + dy - 2.0), Vec2::new(w, 4.0));
                 painter.rect_filled(br, CornerRadius::same(2), col);
             }
         }

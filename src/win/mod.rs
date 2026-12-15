@@ -48,8 +48,9 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 
 pub fn to_long_win_path(path: &Path) -> Vec<u16> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let already_prefixed = wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
-        || wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16]);
+    let already_prefixed =
+        wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16])
+            || wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'.' as u16, b'\\' as u16]);
     if already_prefixed || wide.len() < 240 || !path.is_absolute() {
         wide.push(0);
         return wide;
@@ -146,14 +147,19 @@ mod tests {
         assert_eq!(fs::read(&b).unwrap(), b"second");
         let upper = dir.join("A.txt");
         rename_no_replace(&a, &upper).unwrap();
-        assert!(fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name() == "A.txt"));
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .any(|e| e.unwrap().file_name() == "A.txt"));
         assert_eq!(fs::read(&upper).unwrap(), b"first");
         fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn test_strip_win_long_prefix_drive_and_unc() {
-        assert_eq!(strip_win_long_prefix(Path::new(r"\\?\C:\Temp\a.txt")), r"C:\Temp\a.txt");
+        assert_eq!(
+            strip_win_long_prefix(Path::new(r"\\?\C:\Temp\a.txt")),
+            r"C:\Temp\a.txt"
+        );
         assert_eq!(
             strip_win_long_prefix(Path::new(r"\\?\UNC\server\share\doc.pdf")),
             r"\\server\share\doc.pdf"

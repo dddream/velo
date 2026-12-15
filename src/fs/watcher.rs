@@ -18,10 +18,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 #[derive(Debug, Clone)]
 pub struct WatchEvent {
@@ -55,8 +55,15 @@ impl DirWatcher {
         let join = std::thread::Builder::new()
             .name("velo-dir-watcher".to_string())
             .spawn(move || {
-                watch_loop(thread_dir, worker_event.as_raw_handle(), thread_stop, tx, ctx);
-            }).ok()?;
+                watch_loop(
+                    thread_dir,
+                    worker_event.as_raw_handle(),
+                    thread_stop,
+                    tx,
+                    ctx,
+                );
+            })
+            .ok()?;
 
         Some(Self {
             stop_flag,
@@ -71,7 +78,9 @@ impl DirWatcher {
     }
 
     pub fn is_running(&self) -> bool {
-        self.join.as_ref().is_some_and(|thread| !thread.is_finished())
+        self.join
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
     }
 
     /// Explicitly wait before an eject or an operation requiring a closed handle.
@@ -104,7 +113,9 @@ fn watch_loop(
     tx: Sender<WatchEvent>,
     ctx: egui::Context,
 ) {
-    if stop_flag.load(Ordering::Acquire) { return; }
+    if stop_flag.load(Ordering::Acquire) {
+        return;
+    }
     let dir_w = to_long_win_path(&dir);
     let dir_handle = unsafe {
         CreateFileW(

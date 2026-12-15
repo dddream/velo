@@ -98,8 +98,10 @@ impl InspectorState {
         if !matches!(
             entry.kind,
             FileKind::Code | FileKind::Config | FileKind::Document
-        ) && !matches!(entry.ext_lower.as_str(), "txt" | "md" | "log" | "csv" | "xml")
-        {
+        ) && !matches!(
+            entry.ext_lower.as_str(),
+            "txt" | "md" | "log" | "csv" | "xml"
+        ) {
             return;
         }
 
@@ -250,7 +252,11 @@ pub fn show_inspector_panel(
                     meta_row(ui, pal, t.inspector_modified, &item.modified_str);
 
                     ui.add_space(2.0);
-                    ui.label(RichText::new(t.inspector_path).size(11.0).color(pal.text_muted));
+                    ui.label(
+                        RichText::new(t.inspector_path)
+                            .size(11.0)
+                            .color(pal.text_muted),
+                    );
                     ui.label(
                         RichText::new(item.path.to_string_lossy())
                             .monospace()
@@ -345,7 +351,11 @@ pub fn show_inspector_panel(
                         let cache_key = (item.path.clone(), item.modified_ft, item.size);
                         let is_hashing = state.hashing_key.as_ref() == Some(&cache_key);
                         if is_hashing {
-                            ui.label(RichText::new(t.inspector_hashing).color(pal.accent).size(11.5));
+                            ui.label(
+                                RichText::new(t.inspector_hashing)
+                                    .color(pal.accent)
+                                    .size(11.5),
+                            );
                         } else if let Some(res) = state.hash_cache.get(&cache_key) {
                             match res {
                                 Ok(hex) => {

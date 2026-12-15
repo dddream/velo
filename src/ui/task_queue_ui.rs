@@ -171,7 +171,8 @@ pub fn show_top_op_bar(
                 } else {
                     let (dot_r, _) =
                         ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot_r.center(), 3.8, accent_color);
+                    ui.painter()
+                        .circle_filled(dot_r.center(), 3.8, accent_color);
                 }
 
                 ui.label(
@@ -200,15 +201,13 @@ pub fn show_top_op_bar(
                 } else {
                     display_task.current_item.clone()
                 };
-                ui.label(
-                    RichText::new(detail)
-                        .size(11.5)
-                        .color(if display_task.status == OpStatus::Failed {
-                            pal.danger
-                        } else {
-                            pal.text_secondary
-                        }),
-                );
+                ui.label(RichText::new(detail).size(11.5).color(
+                    if display_task.status == OpStatus::Failed {
+                        pal.danger
+                    } else {
+                        pal.text_secondary
+                    },
+                ));
 
                 if display_task.bytes_per_sec > 1.0 && display_task.status == OpStatus::Running {
                     ui.label(
@@ -339,7 +338,9 @@ pub fn show_task_queue_window(
                                     ui.horizontal(|ui| {
                                         let status_color = match task.status {
                                             OpStatus::Running => pal.accent,
-                                            OpStatus::Paused | OpStatus::WaitingConflict => pal.warning,
+                                            OpStatus::Paused | OpStatus::WaitingConflict => {
+                                                pal.warning
+                                            }
                                             OpStatus::Done => pal.success,
                                             OpStatus::Failed | OpStatus::Cancelled => pal.danger,
                                             OpStatus::Queued => pal.text_muted,
@@ -490,10 +491,7 @@ pub fn show_task_queue_window(
                         ui_state.apply_conflict_to_all = false;
                     }
                     if ui.button(t.conflict_skip).clicked() {
-                        ops.resolve_conflict(
-                            ConflictAction::Skip,
-                            ui_state.apply_conflict_to_all,
-                        );
+                        ops.resolve_conflict(ConflictAction::Skip, ui_state.apply_conflict_to_all);
                         ui_state.apply_conflict_to_all = false;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -556,7 +554,8 @@ pub fn show_task_queue_window(
                         close_confirm = true;
                     }
                     if ui.button(t.cancel).clicked()
-                        || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                        || ctx
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                     {
                         close_confirm = true;
                     }

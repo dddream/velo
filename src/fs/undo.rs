@@ -191,10 +191,12 @@ impl UndoStack {
         match entry {
             UndoEntry::Unavailable(reason) => return Err(reason.to_string()),
             UndoEntry::Rename { old_path, new_path } => {
-                rename_no_replace(new_path, old_path).map_err(|e| format!("復原重命名失敗: {}", e))?;
+                rename_no_replace(new_path, old_path)
+                    .map_err(|e| format!("復原重命名失敗: {}", e))?;
             }
             UndoEntry::BatchRename { pairs } => {
-                let reverse_pairs: Vec<_> = pairs.iter().map(|(o, n)| (n.clone(), o.clone())).collect();
+                let reverse_pairs: Vec<_> =
+                    pairs.iter().map(|(o, n)| (n.clone(), o.clone())).collect();
                 two_phase_rename_pairs(&reverse_pairs)?;
             }
             UndoEntry::Move { steps } => replay_moves(steps, true)?,
@@ -230,7 +232,8 @@ impl UndoStack {
         match entry {
             UndoEntry::Unavailable(reason) => return Err(reason.to_string()),
             UndoEntry::Rename { old_path, new_path } => {
-                rename_no_replace(old_path, new_path).map_err(|e| format!("重做重命名失敗: {}", e))?;
+                rename_no_replace(old_path, new_path)
+                    .map_err(|e| format!("重做重命名失敗: {}", e))?;
             }
             UndoEntry::BatchRename { pairs } => two_phase_rename_pairs(pairs)?,
             UndoEntry::Move { steps } => replay_moves(steps, false)?,
@@ -272,7 +275,12 @@ pub fn two_phase_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String
     let restore = |staged: &[(PathBuf, PathBuf, PathBuf)], mut msg: String| {
         for (orig, tmp, _) in staged.iter().rev() {
             if let Err(err) = rename_no_replace(tmp, orig) {
-                msg.push_str(&format!("。無法還原 {}，暫存檔 {} ({})", orig.display(), tmp.display(), err));
+                msg.push_str(&format!(
+                    "。無法還原 {}，暫存檔 {} ({})",
+                    orig.display(),
+                    tmp.display(),
+                    err
+                ));
             }
         }
         msg
@@ -281,7 +289,10 @@ pub fn two_phase_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String
         let parent = from.parent().unwrap_or_else(|| Path::new(""));
         let tmp = parent.join(format!(".velo_tmp_ren_{}_{}_{}_{}", pid, seq, stamp, idx));
         if let Err(e) = rename_no_replace(from, &tmp) {
-            return Err(restore(&staged, format!("操作失敗 ({}): {}", from.display(), e)));
+            return Err(restore(
+                &staged,
+                format!("操作失敗 ({}): {}", from.display(), e),
+            ));
         }
         staged.push((from.clone(), tmp, to.clone()));
     }
@@ -293,7 +304,11 @@ pub fn two_phase_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String
             for fi in (0..i).rev() {
                 let (_, f_tmp, f_target) = &staged[fi];
                 if let Err(error) = rename_no_replace(f_target, f_tmp) {
-                    msg.push_str(&format!("。無法移回暫存檔 {} ({})", f_target.display(), error));
+                    msg.push_str(&format!(
+                        "。無法移回暫存檔 {} ({})",
+                        f_target.display(),
+                        error
+                    ));
                     // Do not restore an unrelated file occupying this staging path.
                     rollback.remove(fi);
                 }

@@ -47,7 +47,11 @@ pub fn icon_button(
     tooltip: &str,
 ) -> Response {
     let size = Vec2::splat(28.0);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
 
     let bg = if active || (enabled && resp.is_pointer_button_down_on()) {
@@ -71,7 +75,12 @@ pub fn icon_button(
     }
 
     let fg = if !enabled {
-        Color32::from_rgba_unmultiplied(pal.text_muted.r(), pal.text_muted.g(), pal.text_muted.b(), 110)
+        Color32::from_rgba_unmultiplied(
+            pal.text_muted.r(),
+            pal.text_muted.g(),
+            pal.text_muted.b(),
+            110,
+        )
     } else if active {
         pal.accent
     } else if resp.hovered() {
@@ -135,7 +144,9 @@ pub fn pill_button(
     } else {
         label.to_string()
     };
-    let galley = ui.painter().layout_no_wrap(text.clone(), font, pal.text_primary);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.clone(), font, pal.text_primary);
     let width = 8.0 + 14.0 + 5.0 + galley.size().x + 9.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
 
@@ -196,22 +207,40 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
             let l = c.x - s * 0.34;
             let ri = c.x + s * 0.34;
             painter.line_segment([Pos2::new(ri, c.y), Pos2::new(l, c.y)], stroke);
-            painter.line_segment([Pos2::new(l + s * 0.28, c.y - s * 0.28), Pos2::new(l, c.y)], stroke);
-            painter.line_segment([Pos2::new(l + s * 0.28, c.y + s * 0.28), Pos2::new(l, c.y)], stroke);
+            painter.line_segment(
+                [Pos2::new(l + s * 0.28, c.y - s * 0.28), Pos2::new(l, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(l + s * 0.28, c.y + s * 0.28), Pos2::new(l, c.y)],
+                stroke,
+            );
         }
         UiIcon::Forward => {
             let l = c.x - s * 0.34;
             let ri = c.x + s * 0.34;
             painter.line_segment([Pos2::new(l, c.y), Pos2::new(ri, c.y)], stroke);
-            painter.line_segment([Pos2::new(ri - s * 0.28, c.y - s * 0.28), Pos2::new(ri, c.y)], stroke);
-            painter.line_segment([Pos2::new(ri - s * 0.28, c.y + s * 0.28), Pos2::new(ri, c.y)], stroke);
+            painter.line_segment(
+                [Pos2::new(ri - s * 0.28, c.y - s * 0.28), Pos2::new(ri, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(ri - s * 0.28, c.y + s * 0.28), Pos2::new(ri, c.y)],
+                stroke,
+            );
         }
         UiIcon::Up => {
             let t = c.y - s * 0.34;
             let b = c.y + s * 0.34;
             painter.line_segment([Pos2::new(c.x, b), Pos2::new(c.x, t)], stroke);
-            painter.line_segment([Pos2::new(c.x - s * 0.28, t + s * 0.28), Pos2::new(c.x, t)], stroke);
-            painter.line_segment([Pos2::new(c.x + s * 0.28, t + s * 0.28), Pos2::new(c.x, t)], stroke);
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.28, t + s * 0.28), Pos2::new(c.x, t)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + s * 0.28, t + s * 0.28), Pos2::new(c.x, t)],
+                stroke,
+            );
         }
         UiIcon::Refresh => {
             let rad = s * 0.32;
@@ -241,8 +270,14 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
                 Pos2::new(c.x - s * 0.08, y_b),
             ];
             painter.add(egui::Shape::line(pts, stroke));
-            painter.line_segment([Pos2::new(x_l + 3.5, y_t - 3.2), Pos2::new(x_l, y_t)], stroke);
-            painter.line_segment([Pos2::new(x_l + 3.5, y_t + 3.2), Pos2::new(x_l, y_t)], stroke);
+            painter.line_segment(
+                [Pos2::new(x_l + 3.5, y_t - 3.2), Pos2::new(x_l, y_t)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(x_l + 3.5, y_t + 3.2), Pos2::new(x_l, y_t)],
+                stroke,
+            );
         }
         UiIcon::Redo => {
             let x_l = c.x - s * 0.30;
@@ -258,8 +293,14 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
                 Pos2::new(c.x + s * 0.08, y_b),
             ];
             painter.add(egui::Shape::line(pts, stroke));
-            painter.line_segment([Pos2::new(x_r - 3.5, y_t - 3.2), Pos2::new(x_r, y_t)], stroke);
-            painter.line_segment([Pos2::new(x_r - 3.5, y_t + 3.2), Pos2::new(x_r, y_t)], stroke);
+            painter.line_segment(
+                [Pos2::new(x_r - 3.5, y_t - 3.2), Pos2::new(x_r, y_t)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(x_r - 3.5, y_t + 3.2), Pos2::new(x_r, y_t)],
+                stroke,
+            );
         }
         UiIcon::Search => {
             let center = Pos2::new(c.x - s * 0.10, c.y - s * 0.10);
@@ -272,7 +313,13 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
         UiIcon::DualPane => {
             let b = r.shrink(s * 0.12);
             painter.rect_stroke(b, CornerRadius::same(2), thin, StrokeKind::Inside);
-            painter.line_segment([Pos2::new(b.center().x, b.top()), Pos2::new(b.center().x, b.bottom())], thin);
+            painter.line_segment(
+                [
+                    Pos2::new(b.center().x, b.top()),
+                    Pos2::new(b.center().x, b.bottom()),
+                ],
+                thin,
+            );
         }
         UiIcon::Diff => {
             let x1 = c.x - s * 0.32;
@@ -293,9 +340,18 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
             let h1 = b.height() * 0.42;
             let h2 = b.height() * 0.70;
             let h3 = b.height() * 0.98;
-            let r1 = Rect::from_min_max(Pos2::new(b.left(), b.bottom() - h1), Pos2::new(b.left() + bw, b.bottom()));
-            let r2 = Rect::from_min_max(Pos2::new(b.left() + bw + 2.0, b.bottom() - h2), Pos2::new(b.left() + 2.0 * bw + 2.0, b.bottom()));
-            let r3 = Rect::from_min_max(Pos2::new(b.left() + 2.0 * bw + 4.0, b.bottom() - h3), Pos2::new(b.right(), b.bottom()));
+            let r1 = Rect::from_min_max(
+                Pos2::new(b.left(), b.bottom() - h1),
+                Pos2::new(b.left() + bw, b.bottom()),
+            );
+            let r2 = Rect::from_min_max(
+                Pos2::new(b.left() + bw + 2.0, b.bottom() - h2),
+                Pos2::new(b.left() + 2.0 * bw + 2.0, b.bottom()),
+            );
+            let r3 = Rect::from_min_max(
+                Pos2::new(b.left() + 2.0 * bw + 4.0, b.bottom() - h3),
+                Pos2::new(b.right(), b.bottom()),
+            );
             painter.rect_filled(r1, CornerRadius::same(1), color);
             painter.rect_filled(r2, CornerRadius::same(1), color);
             painter.rect_filled(r3, CornerRadius::same(1), color);
@@ -305,8 +361,14 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
             let b = r.shrink(s * 0.12);
             painter.rect_stroke(b, CornerRadius::same(2), thin, StrokeKind::Inside);
             let split_x = b.right() - b.width() * 0.36;
-            painter.line_segment([Pos2::new(split_x, b.top()), Pos2::new(split_x, b.bottom())], thin);
-            let fill = Rect::from_min_max(Pos2::new(split_x + 1.0, b.top() + 1.0), Pos2::new(b.right() - 1.0, b.bottom() - 1.0));
+            painter.line_segment(
+                [Pos2::new(split_x, b.top()), Pos2::new(split_x, b.bottom())],
+                thin,
+            );
+            let fill = Rect::from_min_max(
+                Pos2::new(split_x + 1.0, b.top() + 1.0),
+                Pos2::new(b.right() - 1.0, b.bottom() - 1.0),
+            );
             painter.rect_filled(
                 fill,
                 CornerRadius::ZERO,
@@ -333,7 +395,10 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
             painter.circle_filled(c, s * 0.11, color);
             if icon == UiIcon::EyeOff {
                 painter.line_segment(
-                    [Pos2::new(r.left() + 2.0, r.bottom() - 2.0), Pos2::new(r.right() - 2.0, r.top() + 2.0)],
+                    [
+                        Pos2::new(r.left() + 2.0, r.bottom() - 2.0),
+                        Pos2::new(r.right() - 2.0, r.top() + 2.0),
+                    ],
                     stroke,
                 );
             }
@@ -342,15 +407,24 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
             let b = r.shrink(s * 0.12);
             painter.rect_stroke(b, CornerRadius::same(2), thin, StrokeKind::Inside);
             painter.line_segment(
-                [Pos2::new(b.left() + 3.0, b.top() + 3.2), Pos2::new(b.left() + 6.0, b.center().y)],
+                [
+                    Pos2::new(b.left() + 3.0, b.top() + 3.2),
+                    Pos2::new(b.left() + 6.0, b.center().y),
+                ],
                 thin,
             );
             painter.line_segment(
-                [Pos2::new(b.left() + 3.0, b.bottom() - 3.2), Pos2::new(b.left() + 6.0, b.center().y)],
+                [
+                    Pos2::new(b.left() + 3.0, b.bottom() - 3.2),
+                    Pos2::new(b.left() + 6.0, b.center().y),
+                ],
                 thin,
             );
             painter.line_segment(
-                [Pos2::new(b.left() + 7.5, b.bottom() - 3.5), Pos2::new(b.right() - 2.5, b.bottom() - 3.5)],
+                [
+                    Pos2::new(b.left() + 7.5, b.bottom() - 3.5),
+                    Pos2::new(b.right() - 2.5, b.bottom() - 3.5),
+                ],
                 thin,
             );
         }
@@ -364,11 +438,17 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
             ];
             painter.add(egui::Shape::line(pts, stroke));
             painter.line_segment(
-                [Pos2::new(b.left() + 2.5, b.top() + 2.5), Pos2::new(b.right() - 2.5, b.top() + 2.5)],
+                [
+                    Pos2::new(b.left() + 2.5, b.top() + 2.5),
+                    Pos2::new(b.right() - 2.5, b.top() + 2.5),
+                ],
                 thin,
             );
             painter.line_segment(
-                [Pos2::new(b.left() + 2.5, b.center().y + 1.0), Pos2::new(b.right() - 2.5, b.center().y + 1.0)],
+                [
+                    Pos2::new(b.left() + 2.5, b.center().y + 1.0),
+                    Pos2::new(b.right() - 2.5, b.center().y + 1.0),
+                ],
                 thin,
             );
         }
@@ -446,7 +526,11 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
         UiIcon::ViewList => {
             // 2-column compact list
             for col in [-1.0_f32, 1.0_f32] {
-                let x0 = if col < 0.0 { c.x - s * 0.34 } else { c.x + s * 0.05 };
+                let x0 = if col < 0.0 {
+                    c.x - s * 0.34
+                } else {
+                    c.x + s * 0.05
+                };
                 let x1 = x0 + s * 0.29;
                 for dy in [-s * 0.24, 0.0, s * 0.24] {
                     painter.line_segment([Pos2::new(x0, c.y + dy), Pos2::new(x1, c.y + dy)], thin);
@@ -562,7 +646,8 @@ pub fn paint_file_icon(
                 Pos2::new(r.left() + s * 0.18, r.top() + s * 0.10),
                 Pos2::new(r.right() - s * 0.18, r.bottom() - s * 0.10),
             );
-            let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha / 5);
+            let fill =
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha / 5);
             painter.rect_filled(page, CornerRadius::same(2), fill);
             painter.rect_stroke(
                 page,
@@ -620,7 +705,8 @@ pub fn generate_app_icon() -> IconData {
             // Rounded square SDF
             let dx = (fx - 0.5).abs() - 0.34;
             let dy = (fy - 0.5).abs() - 0.34;
-            let dist = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - 0.14;
+            let dist =
+                (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - 0.14;
 
             let idx = ((y * w + x) * 4) as usize;
             if dist <= 0.0 {
@@ -633,8 +719,8 @@ pub fn generate_app_icon() -> IconData {
                 let v_left = ((fx - 0.24) * 2.15 - (fy - 0.25)).abs();
                 let v_right = (((0.76 - fx) * 2.15) - (fy - 0.25)).abs();
                 let in_v_y = (0.24..=0.77).contains(&fy);
-                let is_v = in_v_y
-                    && ((fx <= 0.51 && v_left < 0.125) || (fx >= 0.49 && v_right < 0.125));
+                let is_v =
+                    in_v_y && ((fx <= 0.51 && v_left < 0.125) || (fx >= 0.49 && v_right < 0.125));
 
                 if is_v {
                     rgba[idx] = 248;

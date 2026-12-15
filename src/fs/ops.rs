@@ -1,8 +1,8 @@
 use crate::fs::staged_output::StagedOutput;
 use crate::fs::undo::{MoveStep, UndoEntry};
-use crate::win::rename_no_replace;
 use crate::model::is_same_or_subpath;
 use crate::win::recycle::fast_recycle_batch_with_progress;
+use crate::win::rename_no_replace;
 use crate::win::{from_wide_null, to_long_win_path};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
@@ -50,9 +50,12 @@ fn same_open_file(a: &File, b: &File) -> std::io::Result<bool> {
         let mut id = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
         unsafe {
             if GetFileInformationByHandleEx(
-                file.as_raw_handle(), FileIdInfo, id.as_mut_ptr().cast(),
+                file.as_raw_handle(),
+                FileIdInfo,
+                id.as_mut_ptr().cast(),
                 std::mem::size_of::<FILE_ID_INFO>() as u32,
-            ) == 0 {
+            ) == 0
+            {
                 return None;
             }
             let id = id.assume_init();
@@ -224,10 +227,12 @@ impl FileOpsEngine {
             });
             // Keep history bounded
             if st.tasks.len() > 25 {
-                let removable = st
-                    .tasks
-                    .iter()
-                    .position(|t| matches!(t.status, OpStatus::Done | OpStatus::Cancelled | OpStatus::Failed));
+                let removable = st.tasks.iter().position(|t| {
+                    matches!(
+                        t.status,
+                        OpStatus::Done | OpStatus::Cancelled | OpStatus::Failed
+                    )
+                });
                 if let Some(idx) = removable {
                     st.tasks.remove(idx);
                 }
@@ -453,8 +458,14 @@ fn describe_op(kind: &OpKind) -> (String, Vec<PathBuf>) {
             (format!("移至資源回收筒 ({} 個項目)", paths.len()), dirs)
         }
         OpKind::RecycleDuplicates { groups, .. } => {
-            let paths: Vec<_> = groups.iter().flat_map(|g| g.copies.iter().cloned()).collect();
-            (format!("Verify and recycle {} duplicates", paths.len()), collect_unique_parents(&paths, None))
+            let paths: Vec<_> = groups
+                .iter()
+                .flat_map(|g| g.copies.iter().cloned())
+                .collect();
+            (
+                format!("Verify and recycle {} duplicates", paths.len()),
+                collect_unique_parents(&paths, None),
+            )
         }
         OpKind::FastDelete { paths } => {
             let dirs = collect_unique_parents(paths, None);
@@ -485,12 +496,24 @@ fn worker_loop(engine: Arc<FileOpsEngine>, queue_rx: Receiver<QueuedTask>, ctx: 
         );
 
         let res = match &task.kind {
-            OpKind::Copy { sources, dest_dir } => {
-                run_copy_or_move(&engine, task.id, sources, dest_dir, false, &task.control, &ctx)
-            }
-            OpKind::Move { sources, dest_dir } => {
-                run_copy_or_move(&engine, task.id, sources, dest_dir, true, &task.control, &ctx)
-            }
+            OpKind::Copy { sources, dest_dir } => run_copy_or_move(
+                &engine,
+                task.id,
+                sources,
+                dest_dir,
+                false,
+                &task.control,
+                &ctx,
+            ),
+            OpKind::Move { sources, dest_dir } => run_copy_or_move(
+                &engine,
+                task.id,
+                sources,
+                dest_dir,
+                true,
+                &task.control,
+                &ctx,
+            ),
             OpKind::RecycleBin { paths } => {
                 run_recycle_bin(&engine, task.id, paths, &task.control, &ctx)
             }
@@ -554,31 +577,47 @@ fn run_duplicate_cleanup(
     ctrl: &TaskControl,
     ctx: &egui::Context,
 ) -> Result<(), String> {
-    engine.update_task(id, |t| {
-        t.files_total = groups.iter().map(|g| g.copies.len() as u64).sum();
-        t.current_item = "Verifying SHA-256…".into();
-    }, ctx);
+    engine.update_task(
+        id,
+        |t| {
+            t.files_total = groups.iter().map(|g| g.copies.len() as u64).sum();
+            t.current_item = "Verifying SHA-256…".into();
+        },
+        ctx,
+    );
     let mut records = Vec::new();
     // Save the undo records even when a later file has changed or is locked.
     let result = (|| {
         for group in groups {
-            if wait_if_paused(ctrl) { break; }
+            if wait_if_paused(ctrl) {
+                break;
+            }
             let (_keeper, locks) = group.verify(&ctrl.cancelled)?;
             for (path, lock) in group.copies.iter().zip(locks) {
-                if wait_if_paused(ctrl) { return Ok(()); }
+                if wait_if_paused(ctrl) {
+                    return Ok(());
+                }
                 // Release only this copy for the immediate move to the recycle bin.
                 drop(lock);
                 let outcome = fast_recycle_batch_with_progress(
-                    std::slice::from_ref(path), &ctrl.cancelled, |_, p| {
+                    std::slice::from_ref(path),
+                    &ctrl.cancelled,
+                    |_, p| {
                         let _ = confirmed.send(p.to_owned());
-                        engine.update_task(id, |t| {
-                            t.files_done += 1;
-                            t.current_item = p.display().to_string();
-                        }, ctx);
+                        engine.update_task(
+                            id,
+                            |t| {
+                                t.files_done += 1;
+                                t.current_item = p.display().to_string();
+                            },
+                            ctx,
+                        );
                     },
                 );
                 records.extend(outcome.fast_records);
-                if let Some(error) = outcome.error { return Err(error); }
+                if let Some(error) = outcome.error {
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -607,8 +646,7 @@ fn run_recycle_bin(
     );
     let mut last_ui: Option<Instant> = None;
     let outcome = fast_recycle_batch_with_progress(paths, &ctrl.cancelled, |done, path| {
-        if last_ui.is_none_or(|t| t.elapsed() >= Duration::from_millis(80))
-            || done as u64 == total
+        if last_ui.is_none_or(|t| t.elapsed() >= Duration::from_millis(80)) || done as u64 == total
         {
             last_ui = Some(Instant::now());
             let name = path
@@ -667,7 +705,10 @@ fn run_fast_delete(
             return Ok(());
         }
         if root.parent().is_none() {
-            return Err(format!("安全保護：拒絕永久刪除磁碟根目錄 {}", root.display()));
+            return Err(format!(
+                "安全保護：拒絕永久刪除磁碟根目錄 {}",
+                root.display()
+            ));
         }
         collect_for_fast_delete(root, 0, &files, &dirs, ctrl);
     }
@@ -740,11 +781,7 @@ fn run_fast_delete(
         }
     }
 
-    engine.update_task(
-        id,
-        |t| t.files_done = done.load(Ordering::Relaxed),
-        ctx,
-    );
+    engine.update_task(id, |t| t.files_done = done.load(Ordering::Relaxed), ctx);
 
     if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(err);
@@ -945,15 +982,19 @@ fn run_copy_or_move(
             continue;
         }
         if resolved_dest.is_none() {
-            resolved_dest = Some(dest_dir.canonicalize().map_err(|e| format!("無法確認目標位置: {}", e))?);
+            resolved_dest = Some(
+                dest_dir
+                    .canonicalize()
+                    .map_err(|e| format!("無法確認目標位置: {}", e))?,
+            );
         }
-        let resolved_src = src.canonicalize().map_err(|e| format!("無法確認來源位置: {}", e))?;
+        let resolved_src = src
+            .canonicalize()
+            .map_err(|e| format!("無法確認來源位置: {}", e))?;
         if is_same_or_subpath(dest_dir, src)
-            || is_same_or_subpath(resolved_dest.as_ref().unwrap(), &resolved_src) {
-            return Err(format!(
-                "無法將資料夾「{}」放入自身內部",
-                src.display()
-            ));
+            || is_same_or_subpath(resolved_dest.as_ref().unwrap(), &resolved_src)
+        {
+            return Err(format!("無法將資料夾「{}」放入自身內部", src.display()));
         }
     }
 
@@ -1077,8 +1118,8 @@ fn copy_item_recursive(
         return Ok(());
     }
 
-    let meta = fs::symlink_metadata(src)
-        .map_err(|e| format!("無法讀取 {}: {}", src.display(), e))?;
+    let meta =
+        fs::symlink_metadata(src).map_err(|e| format!("無法讀取 {}: {}", src.display(), e))?;
 
     // Skip directory symlinks / NTFS junctions safely instead of failing with File::open(Access Denied)
     if meta.file_type().is_symlink() && meta.is_dir() {
@@ -1090,8 +1131,10 @@ fn copy_item_recursive(
     // This also covers aliases reached inside a directory merge.
     let mut final_dst = dst.to_path_buf();
     let mut previous = if dst.try_exists().map_err(|e| e.to_string())? {
-        let target = open_for_identity(dst).map_err(|e| format!("無法確認 {}: {}", dst.display(), e))?;
-        let same = open_for_identity(src).and_then(|source| same_open_file(&source, &target))
+        let target =
+            open_for_identity(dst).map_err(|e| format!("無法確認 {}: {}", dst.display(), e))?;
+        let same = open_for_identity(src)
+            .and_then(|source| same_open_file(&source, &target))
             .map_err(|e| format!("無法確認 {}: {}", src.display(), e))?;
         if same {
             if delete_src_after {
@@ -1122,7 +1165,10 @@ fn copy_item_recursive(
                 previous = None;
             }
             ConflictAction::Overwrite if meta.is_dir() || final_dst.is_dir() => {
-                return Err(format!("檔案與資料夾不能互相覆蓋，請選擇自動重新命名：{}", final_dst.display()));
+                return Err(format!(
+                    "檔案與資料夾不能互相覆蓋，請選擇自動重新命名：{}",
+                    final_dst.display()
+                ));
             }
             ConflictAction::Overwrite => {}
         }
@@ -1147,12 +1193,16 @@ fn copy_item_recursive(
             if delete_src_after {
                 history.record(MoveStep::CreatedDir(final_dst.clone()));
             }
-        } else if fs::symlink_metadata(&final_dst).map_err(|e| e.to_string())?.file_type().is_symlink() {
+        } else if fs::symlink_metadata(&final_dst)
+            .map_err(|e| e.to_string())?
+            .file_type()
+            .is_symlink()
+        {
             return Err(format!("無法合併至目錄連結：{}", final_dst.display()));
         }
 
-        let read_dir = fs::read_dir(src)
-            .map_err(|e| format!("無法讀取資料夾 {}: {}", src.display(), e))?;
+        let read_dir =
+            fs::read_dir(src).map_err(|e| format!("無法讀取資料夾 {}: {}", src.display(), e))?;
         for entry_res in read_dir {
             if wait_if_paused(ctrl) {
                 return Ok(());
@@ -1190,8 +1240,13 @@ fn copy_item_recursive(
         // Do not copy and delete a source that another application is writing.
         options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
     }
-    let mut reader = options.open(src).map_err(|e| format!("無法開啟 {}: {}", src.display(), e))?;
-    let modified = reader.metadata().and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+    let mut reader = options
+        .open(src)
+        .map_err(|e| format!("無法開啟 {}: {}", src.display(), e))?;
+    let modified = reader
+        .metadata()
+        .and_then(|m| m.modified())
+        .map_err(|e| e.to_string())?;
 
     let (staged, mut writer) = StagedOutput::create(&final_dst)?;
 
@@ -1205,11 +1260,15 @@ fn copy_item_recursive(
         if wait_if_paused(ctrl) {
             return Ok(());
         }
-        let n = reader.read(buf).map_err(|e| format!("讀取失敗 {}: {}", src.display(), e))?;
+        let n = reader
+            .read(buf)
+            .map_err(|e| format!("讀取失敗 {}: {}", src.display(), e))?;
         if n == 0 {
             break;
         }
-        writer.write_all(&buf[..n]).map_err(|e| format!("寫入失敗 {}: {}", final_dst.display(), e))?;
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("寫入失敗 {}: {}", final_dst.display(), e))?;
         *bytes_done += n as u64;
 
         if last_ui_update.elapsed() >= Duration::from_millis(80) {
@@ -1234,17 +1293,22 @@ fn copy_item_recursive(
 
     // Folder comparison uses last-write time. A copy must not look newer
     // than its source during the next comparison.
-    writer.set_modified(modified)
+    writer
+        .set_modified(modified)
         .map_err(|e| format!("無法保留修改時間 {}: {}", final_dst.display(), e))?;
     if delete_src_after {
-        writer.sync_all().map_err(|e| format!("寫入失敗 {}: {}", final_dst.display(), e))?;
+        writer
+            .sync_all()
+            .map_err(|e| format!("寫入失敗 {}: {}", final_dst.display(), e))?;
     }
     drop(writer);
     if wait_if_paused(ctrl) {
         return Ok(());
     }
-    let copied = delete_src_after.then(|| open_for_identity(staged.path()))
-        .transpose().map_err(|e| e.to_string())?;
+    let copied = delete_src_after
+        .then(|| open_for_identity(staged.path()))
+        .transpose()
+        .map_err(|e| e.to_string())?;
 
     if let Some(original) = previous {
         replace_after_copy(&reader, original, staged, &final_dst)
@@ -1259,8 +1323,10 @@ fn copy_item_recursive(
             return Ok(());
         }
         // Only delete when both paths still refer to the expected objects.
-        let unchanged = open_for_identity(src).and_then(|current| same_open_file(&reader, &current));
-        let published = open_for_identity(&final_dst).and_then(|current| same_open_file(&copied, &current));
+        let unchanged =
+            open_for_identity(src).and_then(|current| same_open_file(&reader, &current));
+        let published =
+            open_for_identity(&final_dst).and_then(|current| same_open_file(&copied, &current));
         if !matches!(unchanged, Ok(true)) || !matches!(published, Ok(true)) {
             return Err(format!("來源或目標已變更，沒有刪除來源：{}", src.display()));
         }
@@ -1268,14 +1334,21 @@ fn copy_item_recursive(
         win_delete_file_force(src)?;
         // A synchronous UI-thread rename cannot undo a copy/delete between
         // volumes. Block Ctrl+Z from acting on an unrelated earlier task.
-        history.barrier.get_or_insert("這批搬移使用了複製後刪除，無法復原。");
+        history
+            .barrier
+            .get_or_insert("這批搬移使用了複製後刪除，無法復原。");
     }
 
     *files_done += 1;
     Ok(())
 }
 
-fn replace_after_copy(source: &File, original: File, staged: StagedOutput, dest: &Path) -> std::io::Result<()> {
+fn replace_after_copy(
+    source: &File,
+    original: File,
+    staged: StagedOutput,
+    dest: &Path,
+) -> std::io::Result<()> {
     // The confirmation can be arbitrarily old. Refuse a replacement if the
     // destination changed identity, or now points at the source.
     let current = open_for_identity(dest)?;
@@ -1340,10 +1413,7 @@ fn count_tree(path: &Path, files: &mut u64, bytes: &mut u64, ctrl: &TaskControl)
 
 pub fn generate_unique_path(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("item");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("item");
     let ext = path.extension().and_then(|e| e.to_str());
 
     for idx in 1u32..100_000 {
@@ -1370,8 +1440,16 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_READONLY;
 
     fn workspace(test: &str) -> PathBuf {
-        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("velo_ops_{}_{}_{}", test, std::process::id(), stamp));
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "velo_ops_{}_{}_{}",
+            test,
+            std::process::id(),
+            stamp
+        ));
         fs::create_dir(&dir).unwrap();
         dir
     }
@@ -1427,9 +1505,19 @@ mod tests {
         let src = original.join("a.txt");
         fs::write(&src, "keep").unwrap();
         let alias = dir.join("résumé");
-        let alias = if alias.exists() { alias } else { original.join(".") };
+        let alias = if alias.exists() {
+            alias
+        } else {
+            original.join(".")
+        };
         assert!(same_file(&src, &alias.join("a.txt")).unwrap());
-        let history = transfer(OpKind::Move { sources: vec![src.clone()], dest_dir: alias }, None);
+        let history = transfer(
+            OpKind::Move {
+                sources: vec![src.clone()],
+                dest_dir: alias,
+            },
+            None,
+        );
         assert!(history.is_empty());
         assert_eq!(fs::read(src).unwrap(), b"keep");
         fs::remove_dir_all(dir).unwrap();
@@ -1466,11 +1554,25 @@ mod tests {
         fs::create_dir(&right).unwrap();
         let src = left.join("a");
         fs::write(&src, "yesterday").unwrap();
-        File::options().write(true).open(&src).unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(86400)).unwrap();
-        transfer(OpKind::Copy { sources: vec![src], dest_dir: right.clone() }, None);
+        File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(86400))
+            .unwrap();
+        transfer(
+            OpKind::Copy {
+                sources: vec![src],
+                dest_dir: right.clone(),
+            },
+            None,
+        );
         assert_eq!(fs::read(right.join("a")).unwrap(), b"yesterday");
-        let diff = compute_dual_diff(&scan_directory_all(&left).unwrap(), &scan_directory_all(&right).unwrap(), true);
+        let diff = compute_dual_diff(
+            &scan_directory_all(&left).unwrap(),
+            &scan_directory_all(&right).unwrap(),
+            true,
+        );
         assert!(diff.left_to_right_paths.is_empty() && diff.right_to_left_paths.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1485,7 +1587,13 @@ mod tests {
         fs::create_dir_all(&merged).unwrap();
         fs::write(src.join("a.txt"), "A").unwrap();
         fs::write(merged.join("a.txt"), "B").unwrap();
-        let mut history = transfer(OpKind::Move { sources: vec![src.clone()], dest_dir: dest }, Some(ConflictAction::AutoRename));
+        let mut history = transfer(
+            OpKind::Move {
+                sources: vec![src.clone()],
+                dest_dir: dest,
+            },
+            Some(ConflictAction::AutoRename),
+        );
         let renamed = merged.join("a (1).txt");
         assert_eq!(history.len(), 1);
         let mut stack = UndoStack::default();
@@ -1519,11 +1627,19 @@ mod tests {
         File::create_new(&earlier).unwrap();
         fs::write(&src, "new").unwrap();
         fs::write(dest.join("a"), "old").unwrap();
-        let history = transfer(OpKind::Move { sources: vec![src.clone()], dest_dir: dest.clone() }, Some(ConflictAction::Overwrite));
+        let history = transfer(
+            OpKind::Move {
+                sources: vec![src.clone()],
+                dest_dir: dest.clone(),
+            },
+            Some(ConflictAction::Overwrite),
+        );
         assert!(!src.exists());
         assert_eq!(fs::read(dest.join("a")).unwrap(), b"new");
         let mut stack = UndoStack::default();
-        stack.push(UndoEntry::CreateFile { path: earlier.clone() });
+        stack.push(UndoEntry::CreateFile {
+            path: earlier.clone(),
+        });
         for entry in history {
             stack.push(entry);
         }
@@ -1565,7 +1681,11 @@ mod tests {
         }
 
         for i in 0..300 {
-            fs::write(dir.join("a").join("b").join(format!("f_{}.tmp", i)), b"data").unwrap();
+            fs::write(
+                dir.join("a").join("b").join(format!("f_{}.tmp", i)),
+                b"data",
+            )
+            .unwrap();
         }
 
         let ctrl = TaskControl {

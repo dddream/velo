@@ -18,10 +18,10 @@ impl ShelfState {
     pub fn add_paths(&mut self, paths: &[PathBuf]) -> usize {
         let mut added = 0;
         for p in paths {
-            let exists = self
-                .items
-                .iter()
-                .any(|x| x.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()));
+            let exists = self.items.iter().any(|x| {
+                x.to_string_lossy()
+                    .eq_ignore_ascii_case(&p.to_string_lossy())
+            });
             if !exists {
                 let is_dir = p.is_dir();
                 let ext = p
@@ -88,11 +88,7 @@ pub fn show_shelf_tray(
                 .size(12.5)
                 .color(pal.accent),
         );
-        ui.label(
-            RichText::new(t.shelf_hint)
-                .size(11.0)
-                .color(pal.text_muted),
-        );
+        ui.label(RichText::new(t.shelf_hint).size(11.0).color(pal.text_muted));
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.small_button(t.collapse).clicked() {
@@ -184,9 +180,7 @@ pub fn show_shelf_tray(
                                 let resp = ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(name)
-                                                .size(12.0)
-                                                .color(pal.text_primary),
+                                            RichText::new(name).size(12.0).color(pal.text_primary),
                                         )
                                         .frame(false),
                                     )
