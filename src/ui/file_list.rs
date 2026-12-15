@@ -128,7 +128,6 @@ pub struct TabState {
     pub is_loading: bool,
     pub is_sorting: bool,
     pub from_cache: bool,
-    pub view_dirty: bool,
     pub view_rev: u64,
     pub selection_rev: u64,
     cached_view_totals: (u64, u64, u64, u64), // (view_rev, dir_size_gen, max_size, total_bytes)
@@ -168,7 +167,6 @@ impl TabState {
             is_loading: false,
             is_sorting: false,
             from_cache: false,
-            view_dirty: false,
             view_rev: 1,
             selection_rev: 1,
             cached_view_totals: (0, 0, 0, 0),
@@ -193,6 +191,25 @@ impl TabState {
 
     pub fn mark_selection_changed(&mut self) {
         self.selection_rev = self.selection_rev.wrapping_add(1).max(1);
+    }
+
+    pub fn finish_scan(&mut self) {
+        self.is_loading = false;
+        if !self.selected.is_empty() {
+            // Do this only after the last batch. A selected item can arrive late.
+            let mut remaining = HashSet::with_capacity(self.selected.len());
+            for entry in self.entries.iter() {
+                if let Some(path) = self.selected.take(&entry.path) {
+                    remaining.insert(path);
+                    if self.selected.is_empty() {
+                        break;
+                    }
+                }
+            }
+            self.selected = remaining;
+            // Recalculate totals even when only the size of a selected file changed.
+            self.mark_selection_changed();
+        }
     }
 
     pub fn selected_items_ordered(&self) -> Vec<(PathBuf, bool)> {
@@ -260,28 +277,27 @@ impl TabState {
     }
 
     pub fn apply_visible_indices(&mut self, indices: Vec<usize>) {
+        // A sort or filter reorders rows, not entries. Follow the original entries rather
+        // than leaving Enter and Shift-click attached to the previous row numbers.
+        let remap = |row: usize| {
+            let old_index = self.visible_indices.get(row)?;
+            indices.iter().position(|idx| idx == old_index)
+        };
+        self.cursor_row = self.cursor_row.and_then(remap);
+        self.anchor_row = self.anchor_row.and_then(remap);
+        self.scroll_to_row = self.scroll_to_row.and_then(remap);
         self.visible_indices = indices;
         self.is_sorting = false;
-        self.view_dirty = false;
         self.view_rev = self.view_rev.wrapping_add(1).max(1);
 
-        // Unconditionally keep cursor_row & anchor_row in bounds whenever visible list shrinks
-        let len = self.visible_indices.len();
-        if len == 0 {
-            self.cursor_row = None;
-            self.anchor_row = None;
-        } else {
-            if let Some(c) = self.cursor_row {
-                if c >= len {
-                    self.cursor_row = Some(len - 1);
-                }
-            }
-            if let Some(a) = self.anchor_row {
-                if a >= len {
-                    self.anchor_row = Some(len - 1);
-                }
-            }
+        // A fresh scan replaces the entire entries array. Only a matching path identifies
+        // the original selection across that boundary.
+        if self.cursor_row.is_none() && !self.selected.is_empty() {
+            self.cursor_row = self.visible_indices.iter().position(|&idx| {
+                self.entries.get(idx).is_some_and(|e| self.selected.contains(&e.path))
+            });
         }
+        self.anchor_row = self.anchor_row.or(self.cursor_row);
 
         if let Some(target) = self.pending_select.take() {
             if let Some(row) = self.visible_indices.iter().position(|&idx| {
@@ -304,12 +320,14 @@ impl TabState {
                     self.scroll_to_row = Some(row);
                     self.mark_selection_changed();
                 }
+            } else if self.is_loading {
+                // The requested file may be in a later batch.
+                self.pending_select = Some(target);
             }
         } else if !self.filter_query.is_empty()
             && !self.visible_indices.is_empty()
-            && self
-                .cursor_row
-                .is_none_or(|r| r >= self.visible_indices.len())
+            && self.cursor_row.is_none()
+            && (!self.is_loading || self.selected.is_empty())
         {
             self.select_row(0, false, false);
             self.scroll_to_row = Some(0);
@@ -329,6 +347,7 @@ impl TabState {
         else {
             return;
         };
+        self.pending_select = None;
         if shift {
             let anchor = self
                 .anchor_row
@@ -705,6 +724,9 @@ pub fn show_pane(
                             );
                             let row_id = ui.id().with(("detail_row", pane_id, tab.id, &entry.path));
                             let resp = ui.interact(rect, row_id, Sense::click());
+                            if diff_status == Some(DiffStatus::FolderNotCompared) {
+                                resp.clone().on_hover_text(t.diff_uncompared);
+                            }
 
                             let drop_folder_hover = drag.active
                                 && entry.is_dir
@@ -741,7 +763,7 @@ pub fn show_pane(
                                     DiffStatus::Older | DiffStatus::DifferentSize => {
                                         Color32::from_rgba_unmultiplied(240, 180, 70, 22)
                                     }
-                                    DiffStatus::Identical => {
+                                    DiffStatus::Identical | DiffStatus::FolderNotCompared => {
                                         if row % 2 == 1 {
                                             pal.row_alt
                                         } else {
@@ -871,7 +893,7 @@ pub fn show_pane(
                                                 pal.warning,
                                                 t.badge_size_diff,
                                             ),
-                                            DiffStatus::Identical => {
+                                            DiffStatus::Identical | DiffStatus::FolderNotCompared => {
                                                 (Color32::TRANSPARENT, pal.text_muted, "")
                                             }
                                         };
@@ -1667,6 +1689,9 @@ pub fn show_pane(
                                         resp.clone().on_hover_ui(|ui| {
                                             if entry.is_dir {
                                                 ui.label(&entry.name);
+                                                if diff_status == Some(DiffStatus::FolderNotCompared) {
+                                                    ui.label(t.diff_uncompared);
+                                                }
                                             } else {
                                                 ui.label(format!(
                                                     "{}\n{}  ·  {}",
@@ -2591,6 +2616,74 @@ fn show_pane_status_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_tab() -> TabState {
+        let dir = PathBuf::from(r"C:\sample");
+        let mut tab = TabState::new(1, dir.clone(), SortSpec::default());
+        tab.entries = Arc::new(
+            ["a.txt", "b.txt", "z.txt"]
+                .into_iter()
+                .map(|name| FileEntry {
+                    name: name.into(),
+                    path: dir.join(name),
+                    ext_lower: "txt".into(),
+                    is_dir: false,
+                    is_hidden: false,
+                    is_symlink: false,
+                    size: 0,
+                    modified_ft: 0,
+                    modified_str: String::new(),
+                    kind: FileKind::Document,
+                })
+                .collect(),
+        );
+        tab.apply_visible_indices(vec![0, 1, 2]);
+        tab
+    }
+
+    #[test]
+    fn sorting_keeps_enter_and_shift_selection_on_the_same_files() {
+        let mut tab = sample_tab();
+        tab.select_row(0, false, false);
+        tab.apply_visible_indices(vec![2, 1, 0]);
+        assert_eq!(tab.cursor_row, Some(2));
+        assert_eq!(tab.anchor_row, Some(2));
+        assert_eq!(tab.primary_selected_entry().unwrap().name, "a.txt");
+        tab.select_row(1, false, true);
+        assert_eq!(tab.selected.len(), 2);
+        assert!(!tab.selected.contains(&tab.entries[2].path));
+        tab.apply_visible_indices(vec![0, 2, 1]);
+        assert_eq!(tab.cursor_row, Some(2));
+        assert_eq!(tab.anchor_row, Some(0));
+    }
+
+    #[test]
+    fn a_late_scan_batch_can_still_focus_the_requested_file() {
+        let mut tab = sample_tab();
+        tab.is_loading = true;
+        tab.pending_select = Some(tab.entries[2].path.clone());
+        tab.apply_visible_indices(vec![0, 1]);
+        assert!(tab.pending_select.is_some());
+        tab.finish_scan();
+        tab.apply_visible_indices(vec![0, 1, 2]);
+        assert_eq!(tab.cursor_row, Some(2));
+        assert!(tab.pending_select.is_none());
+        assert_eq!(tab.primary_selected_entry().unwrap().name, "z.txt");
+    }
+
+    #[test]
+    fn refresh_preserves_multiple_existing_selections_and_forgets_removed_files() {
+        let mut tab = sample_tab();
+        tab.select_row(0, false, false);
+        tab.select_row(2, true, false);
+        tab.selected.insert(tab.current_dir.join("removed.txt"));
+        tab.visible_indices.clear();
+        tab.finish_scan();
+        tab.apply_visible_indices(vec![1, 0, 2]);
+        assert_eq!(tab.selected.len(), 2);
+        assert_eq!(tab.cursor_row, Some(1));
+        assert_eq!(tab.selected_paths_ordered().len(), 2);
+    }
 
     #[test]
     fn test_marquee_intersecting_rows_details_and_grid() {

@@ -89,6 +89,15 @@ Windows File Explorer is notoriously sluggish on large directories, prone to thi
 | | `Ctrl + ,` | Settings (Language, Theme, Defaults) |
 | | `Shift + /` (`?`) | Visual Hotkey Cheat Sheet Overlay |
 
+### File operation safeguards
+
+- F2 refuses an existing name. When extracting a ZIP, Velo keeps both files if names collide. If a later entry fails, files already extracted remain available.
+- The built-in ZIP engine streams data. It supports up to 1 GiB per entry, 65,534 entries, and less than 4 GiB each for the archive and total expanded data. Use 7-Zip for larger archives or ZIP64.
+- Folder comparison checks the current level. A pair of folders with the same name is marked as unexamined. Wait for both scans to finish before syncing.
+- Undo supports same-volume moves, including automatic renaming and folder merges. Overwriting a file or moving by copying and deleting clears earlier undo history. Keep a backup before these operations.
+- Duplicate cleanup keeps at least one file per group. Velo checks SHA-256 again before recycling the selected copies.
+- WebP export requires FFmpeg with libwebp. AVIF requires the AVIF muxer and libaom-av1 with still-picture support.
+
 ### Download & Verification
 
 Grab the standalone portable `velo.exe` from the [GitHub Releases](https://github.com/dddream/velo/releases) page — double-click and run, no installation required.
@@ -102,13 +111,13 @@ Get-FileHash velo.exe -Algorithm SHA256
 
 ### Build from Source
 
-Requires Rust (1.80+) on Windows (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu` with LLD):
+Use Rust 1.88 or later on Windows. CI uses `x86_64-pc-windows-msvc` with the Visual C++ build tools. A GNU toolchain with LLD and an import library tool also works.
 
 ```powershell
 git clone https://github.com/dddream/velo.git
 cd velo
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ```
 
 The standalone binary is emitted at `target\release\velo.exe`.
@@ -244,6 +253,15 @@ Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三
 | | `Ctrl + ,` | 設定（語言、主題、預設行為） |
 | | `Shift + /`（`?` / `？`） | 顯示內建視覺化快捷鍵速查圖表 |
 
+### 檔案操作注意事項
+
+- F2 改名時若有同名檔案，程式會停止改名。內置 ZIP 解壓會保留兩份同名檔案。若後續項目失敗，已解壓的檔案會保留。
+- 內置 ZIP 使用串流讀寫。單項上限為 1 GiB，最多 65,534 項。壓縮檔及解壓後的總容量均須小於 4 GiB。較大檔案或 ZIP64 請使用 7-Zip。
+- 雙窗比對只檢查目前這一層。同名子目錄會標示為未比對。兩邊完成掃描後才可同步。
+- 同一磁碟內搬移、自動改名和合併資料夾可復原。覆寫檔案或以複製後刪除的方式搬移，會清除之前的復原記錄。操作前請備份重要資料。
+- 清理重複檔案時，每組至少保留一份。回收前會再核對 SHA-256。
+- 匯出 WebP 需要支援 libwebp 的 FFmpeg。匯出 AVIF 還需要 AVIF 封裝器和支援靜態圖片的 libaom-av1。
+
 ### 下載、驗證與從原始碼編譯
 
 可直接到 [GitHub Releases](https://github.com/dddream/velo/releases) 下載單檔免安裝的 `velo.exe`（附 `SHA256SUMS.txt` 與 GitHub 建置來源證明，詳見 [SECURITY.md](SECURITY.md)）：
@@ -253,13 +271,13 @@ gh attestation verify velo.exe --owner dddream
 Get-FileHash velo.exe -Algorithm SHA256
 ```
 
-或於 Windows 安裝 Rust 後自行編譯：
+在 Windows 安裝 Rust 1.88 或以上版本及 Visual C++ 建置工具後，可自行編譯。
 
 ```powershell
 git clone https://github.com/dddream/velo.git
 cd velo
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ```
 
 編譯完成後的單一執行檔位於 `target\release\velo.exe`。

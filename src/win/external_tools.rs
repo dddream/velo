@@ -1,16 +1,14 @@
-use crate::fs::ops::generate_unique_path;
+use crate::fs::staged_output::StagedOutput;
 use crate::win::{from_wide_null, to_wide_null};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Write;
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
     KEY_READ, REG_EXPAND_SZ, REG_SZ,
 };
-
-static LISTFILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -363,6 +361,15 @@ fn format_7z_output_arg(dir: &Path) -> String {
     }
 }
 
+fn check_7zip_result(code: Option<i32>, operation: &str) -> Result<(), String> {
+    match code {
+        Some(0) => Ok(()),
+        Some(1) => Err(format!("7-Zip {operation}警告：部分項目可能未處理，請檢查檔案。")),
+        Some(255) => Err(format!("已取消{operation}")),
+        _ => Err(format!("7-Zip {operation}失敗 (code {code:?})")),
+    }
+}
+
 pub fn extract_with_7zip(
     bin: &SevenZipBin,
     archive: &Path,
@@ -392,25 +399,14 @@ pub fn extract_with_7zip(
             .creation_flags(CREATE_NO_WINDOW);
     }
 
-    let status = cmd
-        .status()
-        .map_err(|e| format!("無法啟動 7-Zip: {}", e))?;
-    // 7-Zip exit codes: 0 = OK, 1 = Warning (non-fatal), 255 = User cancelled
-    match status.code() {
-        Some(0) | Some(1) => Ok(target_dir),
-        Some(255) => {
-            if created_subdir {
-                let _ = std::fs::remove_dir(&target_dir);
-            }
-            Err("已取消解壓縮".to_string())
-        }
-        code => {
-            if created_subdir {
-                let _ = std::fs::remove_dir(&target_dir);
-            }
-            Err(format!("7-Zip 解壓縮失敗 (code {:?})", code))
-        }
+    let result = cmd.status()
+        .map_err(|e| format!("無法啟動 7-Zip: {e}"))
+        .and_then(|status| check_7zip_result(status.code(), "解壓縮"));
+    if created_subdir && result.is_err() {
+        // Only an empty new directory can be removed. Keep partial results.
+        let _ = std::fs::remove_dir(&target_dir);
     }
+    result.map(|_| target_dir)
 }
 
 pub fn compress_with_7zip(
@@ -439,36 +435,27 @@ pub fn compress_with_7zip(
             .to_string()
     };
     let raw_out = dest_dir.join(format!("{}.{}", stem, ext));
-    let out_archive = if raw_out.exists() {
-        generate_unique_path(&raw_out)
-    } else {
-        raw_out
-    };
+    let stage = StagedOutput::for_tool(&raw_out)?;
 
     // Spill large selections (> 12 KB command line) into a UTF-8 @listfile to avoid
     // Win32 CreateProcessW's 32,767-character command line limit.
     let total_arg_chars: usize = sources.iter().map(|p| p.as_os_str().len() + 3).sum();
-    let mut temp_listfile: Option<PathBuf> = None;
+    let mut temp_listfile = None;
 
     let mut cmd = Command::new(&bin.path);
     cmd.arg("a")
         .arg(if as_7z { "-t7z" } else { "-tzip" })
-        .arg(&out_archive);
+        .arg(stage.path());
     if total_arg_chars > 12_000 {
-        let seq = LISTFILE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let lf = std::env::temp_dir().join(format!(
-            "velo_7z_list_{}_{}.txt",
-            std::process::id(),
-            seq
-        ));
-        let mut body = String::with_capacity(total_arg_chars);
+        let (list, mut file) = StagedOutput::create(&std::env::temp_dir().join("velo-list.txt"))?;
         for src in sources {
-            body.push_str(&src.to_string_lossy());
-            body.push('\n');
+            let name = src.to_str().ok_or("無效的來源檔名")?;
+            writeln!(file, "{name}").map_err(|e| format!("建立清單檔失敗: {e}"))?;
         }
-        std::fs::write(&lf, body.as_bytes()).map_err(|e| format!("建立清單檔失敗: {}", e))?;
-        cmd.arg("-scsUTF-8").arg(format!("@{}", lf.to_string_lossy()));
-        temp_listfile = Some(lf);
+        file.flush().map_err(|e| e.to_string())?;
+        drop(file);
+        cmd.arg("-scsUTF-8").arg(format!("@{}", list.path().to_string_lossy()));
+        temp_listfile = Some(list);
     } else {
         for src in sources {
             cmd.arg(src);
@@ -480,18 +467,10 @@ pub fn compress_with_7zip(
             .creation_flags(CREATE_NO_WINDOW);
     }
 
-    let status_res = cmd
-        .status()
-        .map_err(|e| format!("無法啟動 7-Zip: {}", e));
-    if let Some(lf) = temp_listfile {
-        let _ = std::fs::remove_file(lf);
-    }
-    let status = status_res?;
-    match status.code() {
-        Some(0) | Some(1) => Ok(out_archive),
-        Some(255) => Err("已取消壓縮".to_string()),
-        code => Err(format!("7-Zip 壓縮失敗 (code {:?})", code)),
-    }
+    let status = cmd.status().map_err(|e| format!("無法啟動 7-Zip: {e}"))?;
+    drop(temp_listfile);
+    check_7zip_result(status.code(), "壓縮")?;
+    stage.publish(&raw_out, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -686,7 +665,7 @@ impl Default for VideoConvertOptions {
 
 pub fn build_ffmpeg_video_args(src: &Path, dst: &Path, opts: &VideoConvertOptions) -> Vec<String> {
     let mut args = vec![
-        "-y".to_string(),
+        "-n".to_string(),
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
@@ -902,13 +881,8 @@ pub fn convert_video_with_ffmpeg(
         ""
     };
     let raw_dst = out_dir.join(format!("{}{}.{}", stem, tag, opts.format.ext()));
-    let dst = if raw_dst.exists() {
-        generate_unique_path(&raw_dst)
-    } else {
-        raw_dst
-    };
-
-    let args = build_ffmpeg_video_args(src, &dst, opts);
+    let stage = StagedOutput::for_tool(&raw_dst)?;
+    let args = build_ffmpeg_video_args(src, stage.path(), opts);
     let output = Command::new(ffmpeg)
         .args(&args)
         .stdin(Stdio::null())
@@ -917,9 +891,8 @@ pub fn convert_video_with_ffmpeg(
         .map_err(|e| format!("無法執行 ffmpeg: {}", e))?;
 
     if output.status.success() {
-        Ok(dst)
+        stage.publish(&raw_dst, true)
     } else {
-        let _ = std::fs::remove_file(&dst);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let brief = stderr.lines().last().unwrap_or("FFmpeg 轉檔失敗").to_string();
         Err(brief)
@@ -934,7 +907,7 @@ pub fn encode_png_to_webp_with_ffmpeg(
 ) -> Result<(), String> {
     let q = quality.clamp(10, 100);
     let output = Command::new(ffmpeg)
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .args(["-n", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(src_png)
         .args(["-c:v", "libwebp", "-quality", &q.to_string()])
         .arg(dst_webp)
@@ -946,7 +919,6 @@ pub fn encode_png_to_webp_with_ffmpeg(
     if output.status.success() {
         Ok(())
     } else {
-        let _ = std::fs::remove_file(dst_webp);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         Err(stderr.lines().last().unwrap_or("WebP 編碼失敗").to_string())
     }
@@ -962,7 +934,7 @@ pub fn encode_png_to_avif_with_ffmpeg(
     let q = quality.clamp(40, 100) as i32;
     let crf = (42 - ((q - 40) * 30 / 60)).clamp(10, 48);
     let output = Command::new(ffmpeg)
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .args(["-n", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(src_png)
         .args([
             "-c:v",
@@ -985,15 +957,116 @@ pub fn encode_png_to_avif_with_ffmpeg(
     if output.status.success() {
         Ok(())
     } else {
-        let _ = std::fs::remove_file(dst_avif);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(stderr.lines().last().unwrap_or("AVIF 編碼失敗").to_string())
+        let reason = stderr.lines().next().unwrap_or("AVIF encoding failed");
+        Err(format!("AVIF requires FFmpeg with the AVIF muxer and libaom-av1 still-picture support. {reason}"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    // Opt in only on a workstation with these trusted command-line tools.
+    // Do not locate binaries via the working directory, the GUI or PATH.
+    #[test]
+    #[ignore = "requires the installed 7-Zip CLI"]
+    fn installed_7zip_round_trip_without_overwrite() {
+        use crate::fs::archive::{compress_paths_to_zip, extract_zip_to};
+        let bin = SevenZipBin {
+            path: PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
+            is_gui: false,
+        };
+        let dir = std::env::temp_dir().join(format!("velo-7zip-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("筆記.txt");
+        let zip = dir.join("筆記.zip");
+        let first = "Original contents\n".repeat(10_000);
+        let second = "Updated contents\n".repeat(10_000);
+        fs::write(&src, &first).unwrap();
+        compress_paths_to_zip(std::slice::from_ref(&src), &zip).unwrap();
+        let zip_bytes = fs::read(&zip).unwrap();
+        fs::write(&src, &second).unwrap();
+
+        // 7-Zip cannot update an existing ZIP, even when stems match.
+        let second_zip = compress_with_7zip(&bin, std::slice::from_ref(&src), &dir, false).unwrap();
+        assert_eq!(second_zip, dir.join("筆記 (1).zip"));
+        assert_eq!(fs::read(&zip).unwrap(), zip_bytes);
+        let output = dir.join("unzipped");
+        assert_eq!(extract_zip_to(&second_zip, &output).unwrap(), 1);
+        assert_eq!(fs::read_to_string(output.join("筆記.txt")).unwrap(), second);
+
+        // 7-Zip reads Velo's ZIP and preserves the file already in place.
+        extract_with_7zip(&bin, &zip, &dir, false).unwrap();
+        assert_eq!(fs::read_to_string(&src).unwrap(), second);
+        assert!(fs::read_dir(&dir).unwrap().flatten().any(|e| {
+            let path = e.path();
+            path != src && path.extension().is_some_and(|ext| ext == "txt")
+                && fs::read_to_string(path).unwrap() == first
+        }));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires installed FFmpeg with libx264, libwebp and libaom-av1"]
+    fn installed_ffmpeg_stages_video_and_images_and_rejects_failed_jobs() {
+        use crate::fs::media_convert::{convert_and_resize_image, ImageConvertOptions, ImageTargetFormat};
+        let binary = std::env::var_os("VELO_TEST_FFMPEG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+        assert!(binary.is_absolute());
+        let ff = binary.as_path();
+        let muxers = Command::new(ff).args(["-hide_banner", "-muxers"])
+            .creation_flags(CREATE_NO_WINDOW).output().unwrap();
+        assert!(muxers.status.success());
+        let avif = String::from_utf8_lossy(&muxers.stdout).lines()
+            .any(|line| line.split_whitespace().nth(1) == Some("avif"));
+        let dir = std::env::temp_dir().join(format!("velo-ffmpeg-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let video = dir.join("sample.mp4");
+        let status = Command::new(ff).args(["-nostdin", "-loglevel", "error", "-n", "-f", "lavfi",
+                "-i", "color=red:size=16x16:duration=0.25", "-c:v", "libx264"])
+            .arg(&video).creation_flags(CREATE_NO_WINDOW).status().unwrap();
+        assert!(status.success());
+        let verify = |path: &Path| {
+            let status = Command::new(ff).args(["-nostdin", "-loglevel", "error", "-xerror", "-i"])
+                .arg(path).args(["-f", "null", "-"])
+                .creation_flags(CREATE_NO_WINDOW).status().unwrap();
+            assert!(status.success(), "Cannot decode {}", path.display());
+        };
+        let bytes = fs::read(&video).unwrap();
+        let result = convert_video_with_ffmpeg(ff, &video, &dir, &VideoConvertOptions::default()).unwrap();
+        assert_eq!(result, dir.join("sample (1).mp4"));
+        assert_eq!(bytes, fs::read(&video).unwrap());
+        verify(&result);
+        let png = dir.join("picture.png");
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([255u8, 0, 0, 255])).save(&png).unwrap();
+        for format in [ImageTargetFormat::Webp, ImageTargetFormat::Avif] {
+            let opts = ImageConvertOptions { format, ..Default::default() };
+            let result = convert_and_resize_image(&png, &dir, opts, Some(ff));
+            if format == ImageTargetFormat::Avif && !avif {
+                assert!(result.unwrap_err().contains("AVIF muxer"));
+                assert!(!dir.join("picture.avif").exists());
+            } else {
+                verify(&result.unwrap());
+            }
+        }
+        let invalid = dir.join("broken.mp4");
+        fs::write(&invalid, b"not a video").unwrap();
+        assert!(convert_video_with_ffmpeg(ff, &invalid, &dir, &VideoConvertOptions::default()).is_err());
+        assert_eq!(fs::read(&invalid).unwrap(), b"not a video");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 5 + usize::from(avif));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seven_zip_warnings_and_cancellation_are_not_success() {
+        assert!(check_7zip_result(Some(0), "壓縮").is_ok());
+        assert!(check_7zip_result(Some(1), "解壓縮").unwrap_err().contains("警告"));
+        assert!(check_7zip_result(Some(255), "壓縮").unwrap_err().contains("取消"));
+        assert!(check_7zip_result(Some(2), "壓縮").is_err());
+    }
 
     #[test]
     fn test_archive_stem_and_extension_classifiers() {

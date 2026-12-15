@@ -15,7 +15,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use windows_sys::Win32::Storage::FileSystem::{FileTimeToLocalFileTime, MoveFileExW};
 use windows_sys::Win32::System::Time::FileTimeToSystemTime;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -29,6 +29,21 @@ pub fn enable_dpi_awareness() {
 
 pub fn to_wide_null<S: AsRef<OsStr>>(s: S) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Commit a same-volume rename without a check-then-replace race. Windows
+/// allows a case-only rename of the same directory entry with flags = 0.
+pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let from = to_long_win_path(from);
+    let to = to_long_win_path(to);
+    if [&from, &to].iter().any(|s| s[..s.len() - 1].contains(&0)) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // Both buffers are NUL terminated and live through the call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn to_long_win_path(path: &Path) -> Vec<u16> {
@@ -116,6 +131,25 @@ pub fn filetime_to_local_string(ft: FILETIME) -> (u64, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_preserves_existing_file_and_allows_case_change() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("velo-rename-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        fs::write(&a, "first").unwrap();
+        fs::write(&b, "second").unwrap();
+        assert!(rename_no_replace(&a, &b).is_err());
+        assert_eq!(fs::read(&a).unwrap(), b"first");
+        assert_eq!(fs::read(&b).unwrap(), b"second");
+        let upper = dir.join("A.txt");
+        rename_no_replace(&a, &upper).unwrap();
+        assert!(fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name() == "A.txt"));
+        assert_eq!(fs::read(&upper).unwrap(), b"first");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_strip_win_long_prefix_drive_and_unc() {

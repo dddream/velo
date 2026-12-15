@@ -167,7 +167,11 @@ pub fn sha256_file_cancellable(
     path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
-    let mut f = open_for_read_long(path).map_err(|e| e.to_string())?;
+    let f = open_for_read_long(path).map_err(|e| e.to_string())?;
+    sha256_reader(&f, cancel)
+}
+
+pub(crate) fn sha256_reader(mut f: &File, cancel: Option<&AtomicBool>) -> Result<String, String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {

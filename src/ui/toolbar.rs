@@ -13,6 +13,45 @@ pub struct ToolbarState {
     pub request_focus_path: bool,
     pub ac_matches: Vec<String>,
     pub ac_idx: usize,
+    completion: Option<crossbeam_channel::Receiver<(Vec<String>, bool)>>,
+}
+
+impl ToolbarState {
+    fn reset_completion(&mut self) {
+        self.ac_matches.clear();
+        self.completion = None;
+    }
+
+    fn complete_async(&mut self, backwards: bool, ctx: &egui::Context) {
+        if self.completion.is_some() { return; }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let input = self.path_input.clone();
+        let ctx = ctx.clone();
+        if std::thread::Builder::new().name("velo-path-completion".into()).spawn(move || {
+            if tx.send((autocomplete_path_dirs(&input), backwards)).is_ok() {
+                ctx.request_repaint();
+            }
+        }).is_ok() {
+            self.completion = Some(rx);
+        }
+    }
+
+    fn poll_completion(&mut self) -> bool {
+        let Some(rx) = &self.completion else { return false };
+        match rx.try_recv() {
+            Ok((matches, backwards)) => {
+                self.completion = None;
+                self.ac_idx = if backwards { matches.len().saturating_sub(1) } else { 0 };
+                self.ac_matches = matches;
+                !self.ac_matches.is_empty()
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.completion = None;
+                false
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => false,
+        }
+    }
 }
 
 fn autocomplete_path_dirs(raw: &str) -> Vec<String> {
@@ -54,6 +93,22 @@ fn autocomplete_path_dirs(raw: &str) -> Vec<String> {
     matches
 }
 
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    #[test]
+    fn stale_directory_completion_does_not_change_new_input() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let mut toolbar = ToolbarState { completion: Some(rx), ..Default::default() };
+        tx.send((vec!["old".into()], false)).unwrap();
+        toolbar.path_input = "new".into();
+        toolbar.reset_completion();
+        assert!(!toolbar.poll_completion());
+        assert!(toolbar.ac_matches.is_empty());
+        assert_eq!(toolbar.path_input, "new");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_toolbar(
     ui: &mut egui::Ui,
@@ -61,6 +116,7 @@ pub fn show_toolbar(
     t: &Strings,
     active_pane: PaneId,
     current_dir: &Path,
+    navigating: bool,
     can_back: bool,
     can_forward: bool,
     can_up: bool,
@@ -134,23 +190,23 @@ pub fn show_toolbar(
                     if state.request_focus_path {
                         resp.request_focus();
                         state.request_focus_path = false;
-                        state.ac_matches.clear();
+                        state.reset_completion();
                     }
                     if resp.changed() {
-                        state.ac_matches.clear();
+                        state.reset_completion();
                     }
                     if resp.has_focus() {
                         let tab_fwd =
                             ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
                         let tab_back =
                             ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab));
-                        if tab_fwd || tab_back {
+                        let arrived = state.poll_completion();
+                        if arrived || tab_fwd || tab_back {
                             if state.ac_matches.is_empty() {
-                                state.ac_matches = autocomplete_path_dirs(&state.path_input);
-                                state.ac_idx = 0;
+                                state.complete_async(tab_back, ui.ctx());
                             } else if tab_fwd {
                                 state.ac_idx = (state.ac_idx + 1) % state.ac_matches.len();
-                            } else {
+                            } else if tab_back {
                                 state.ac_idx = if state.ac_idx == 0 {
                                     state.ac_matches.len() - 1
                                 } else {
@@ -190,10 +246,10 @@ pub fn show_toolbar(
                             }
                         }
                         state.editing_path = false;
-                        state.ac_matches.clear();
+                        state.reset_completion();
                     } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         state.editing_path = false;
-                        state.ac_matches.clear();
+                        state.reset_completion();
                     }
                 } else {
                     // Calm recessed Omnibar with clickable breadcrumbs + subtle command hint
@@ -248,7 +304,7 @@ pub fn show_toolbar(
                                         ui.painter().text(
                                             egui::pos2(rect.right() - 2.0, rect.center().y),
                                             egui::Align2::RIGHT_CENTER,
-                                            t.omnibar_hint,
+                                            if navigating { t.scanning } else { t.omnibar_hint },
                                             egui::FontId::proportional(11.0),
                                             pal.text_muted,
                                         );

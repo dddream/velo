@@ -21,10 +21,15 @@ pub struct DedupModalState {
     pub checked: HashSet<PathBuf>,
     cancel: Option<Arc<AtomicBool>>,
     rx: Option<Receiver<DedupEvent>>,
+    cleanup_rx: Option<Receiver<PathBuf>>,
 }
 
 impl DedupModalState {
     pub fn open_and_scan(&mut self, root: PathBuf, ctx: &egui::Context) {
+        if self.cleanup_rx.is_some() {
+            self.open = true;
+            return;
+        }
         self.cancel_active();
         self.open = true;
         self.root = root.clone();
@@ -55,6 +60,31 @@ impl DedupModalState {
             for p in g.paths.iter().skip(1) {
                 self.checked.insert(p.clone());
             }
+        }
+    }
+
+    fn poll_cleanup(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.cleanup_rx else { return };
+        let mut confirmed = HashSet::new();
+        loop {
+            match rx.try_recv() {
+                Ok(path) => { confirmed.insert(path); }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.cleanup_rx = None;
+                    break;
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    break;
+                }
+            }
+        }
+        if !confirmed.is_empty() {
+            self.checked.retain(|p| !confirmed.contains(p));
+            for g in &mut self.groups {
+                g.paths.retain(|p| !confirmed.contains(p));
+            }
+            self.groups.retain(|g| g.paths.len() >= 2);
         }
     }
 
@@ -98,6 +128,8 @@ pub fn show_dedup_modal(
     active_pane: PaneId,
     actions: &mut Vec<AppAction>,
 ) {
+    state.poll_cleanup(ctx);
+    let busy = state.cleanup_rx.is_some();
     if !state.open {
         return;
     }
@@ -138,7 +170,9 @@ pub fn show_dedup_modal(
                         .color(pal.text_secondary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if state.scanning {
+                    if busy {
+                        ui.spinner();
+                    } else if state.scanning {
                         if ui.small_button(t.cancel).clicked() {
                             state.cancel_active();
                         }
@@ -186,7 +220,7 @@ pub fn show_dedup_modal(
                         }),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !state.groups.is_empty()
+                        if !busy && !state.groups.is_empty()
                             && ui.small_button(t.dedup_auto_select).clicked()
                         {
                             state.auto_select_copies();
@@ -234,17 +268,20 @@ pub fn show_dedup_modal(
                                         );
                                     });
                                     ui.add_space(3.0);
-                                    for (pi, path) in grp.paths.iter().enumerate() {
+                                    let mut retained = grp.paths.iter().filter(|p| !state.checked.contains(*p)).count();
+                                    for path in &grp.paths {
                                         ui.horizontal(|ui| {
                                             let mut is_chk = state.checked.contains(path);
-                                            if ui.checkbox(&mut is_chk, "").changed() {
+                                            if ui.add_enabled(!busy && (is_chk || retained > 1), egui::Checkbox::new(&mut is_chk, "")).changed() {
                                                 if is_chk {
+                                                    retained -= 1;
                                                     state.checked.insert(path.clone());
                                                 } else {
+                                                    retained += 1;
                                                     state.checked.remove(path);
                                                 }
                                             }
-                                            if pi == 0 {
+                                            if !is_chk {
                                                 ui.label(
                                                     RichText::new(t.dedup_keep_badge)
                                                         .size(10.0)
@@ -298,15 +335,13 @@ pub fn show_dedup_modal(
                         pal.text_muted
                     }),
                 );
-                if ui.add_enabled(sel_count > 0 && !state.scanning, btn).clicked() {
-                    let to_recycle: Vec<PathBuf> = state.checked.iter().cloned().collect();
-                    actions.push(AppAction::RecyclePaths(to_recycle));
-                    // Remove recycled paths from visible list immediately
-                    for g in &mut state.groups {
-                        g.paths.retain(|p| !state.checked.contains(p));
+                if ui.add_enabled(sel_count > 0 && !state.scanning && !busy, btn).clicked() {
+                    let groups: Vec<_> = state.groups.iter().filter_map(|g| g.cleanup(&state.checked)).collect();
+                    if !groups.is_empty() {
+                        let (confirmed, rx) = crossbeam_channel::unbounded();
+                        state.cleanup_rx = Some(rx);
+                        actions.push(AppAction::RecycleDuplicates { groups, confirmed });
                     }
-                    state.groups.retain(|g| g.paths.len() >= 2);
-                    state.checked.clear();
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -320,5 +355,31 @@ pub fn show_dedup_modal(
     if close_now || !is_open {
         state.cancel_active();
         state.open = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_only_removes_confirmed_entries_after_partial_failure() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut modal = DedupModalState {
+            groups: vec![DuplicateGroup {
+                size: 4,
+                sha256: "test".into(),
+                paths: vec!["keep".into(), "done".into(), "failed".into()],
+            }],
+            cleanup_rx: Some(rx),
+            ..Default::default()
+        };
+        modal.auto_select_copies();
+        tx.send(PathBuf::from("done")).unwrap();
+        drop(tx);
+        modal.poll_cleanup(&egui::Context::default());
+        assert_eq!(modal.groups[0].paths, vec![PathBuf::from("keep"), PathBuf::from("failed")]);
+        assert_eq!(modal.checked, HashSet::from([PathBuf::from("failed")]));
+        assert!(modal.cleanup_rx.is_none());
     }
 }

@@ -225,7 +225,10 @@ pub enum AppAction {
     },
     RedetectExternalTools,
     OpenDedupModal(PathBuf),
-    RecyclePaths(Vec<PathBuf>),
+    RecycleDuplicates {
+        groups: Vec<crate::fs::dedup::DuplicateCleanup>,
+        confirmed: crossbeam_channel::Sender<PathBuf>,
+    },
     DropTransfer {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,

@@ -3,7 +3,10 @@ use crate::fs::scanner::scan_directory_all;
 use crossbeam_channel::{unbounded, Receiver};
 use eframe::egui;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +23,56 @@ pub struct DuplicateGroup {
 impl DuplicateGroup {
     pub fn reclaimable_bytes(&self) -> u64 {
         self.size.saturating_mul(self.paths.len().saturating_sub(1) as u64)
+    }
+
+    pub fn cleanup(&self, checked: &HashSet<PathBuf>) -> Option<DuplicateCleanup> {
+        let keep = self.paths.iter().find(|p| !checked.contains(*p))?;
+        let copies: Vec<_> = self.paths.iter().filter(|p| checked.contains(*p)).cloned().collect();
+        if copies.is_empty() {
+            return None;
+        }
+        Some(DuplicateCleanup {
+            keep: keep.clone(), copies, sha256: self.sha256.clone(), size: self.size,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DuplicateCleanup {
+    keep: PathBuf,
+    pub copies: Vec<PathBuf>,
+    sha256: String,
+    size: u64,
+}
+
+impl DuplicateCleanup {
+    // Run on the queue worker. Do not use stale scan results as permission
+    // to delete a copy. Hold the keeper open until the group is complete.
+    pub(crate) fn verify(&self, cancel: &AtomicBool) -> Result<(File, Vec<File>), String> {
+        let verify_file = |path: &Path| -> Result<File, String> {
+            let changed = || format!("Duplicate changed or unavailable. Rescan {}", path.display());
+            let meta = std::fs::symlink_metadata(path).map_err(|_| changed())?;
+            if !meta.is_file() || meta.len() != self.size
+                || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(changed());
+            }
+            let f = File::options().read(true).share_mode(FILE_SHARE_READ).open(path)
+                .map_err(|_| changed())?;
+            if super::hash::sha256_reader(&f, Some(cancel))? != self.sha256 {
+                return Err(changed());
+            }
+            Ok(f)
+        };
+        let keeper = verify_file(&self.keep)?;
+        let mut verified = Vec::with_capacity(self.copies.len());
+        for path in &self.copies {
+            let copy = verify_file(path)?;
+            if super::ops::same_file(&self.keep, path).map_err(|e| e.to_string())? {
+                return Err(format!("Same file as retained copy: {}", path.display()));
+            }
+            verified.push(copy);
+        }
+        Ok((keeper, verified))
     }
 }
 
@@ -195,6 +248,30 @@ pub fn spawn_dedup_scan(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cleanup_keeps_one_and_rechecks_both_files_at_execution() {
+        let dir = std::env::temp_dir().join(format!("velo-dedup-check-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let (a,b) = (dir.join("a"),dir.join("b"));
+        fs::write(&a, "abc").unwrap();
+        fs::write(&b, "abc").unwrap();
+        let cancel = AtomicBool::new(false);
+        let (_, groups) = find_duplicates_sync(&dir, &cancel, |_, _| {});
+        let g = &groups[0];
+        assert!(g.cleanup(&HashSet::from([a.clone(),b.clone()])).is_none());
+        let plan = g.cleanup(&HashSet::from([b.clone()])).unwrap();
+        let guards = plan.verify(&cancel).unwrap();
+        assert!(fs::write(&a, "xyz").is_err());
+        drop(guards);
+        fs::write(&b, "xyz").unwrap();
+        assert!(plan.verify(&cancel).is_err());
+        fs::write(&b, "abc").unwrap();
+        fs::remove_file(&a).unwrap();
+        assert!(plan.verify(&cancel).is_err());
+        assert_eq!(fs::read(&b).unwrap(), b"abc");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_dedup_3stage_finds_exact_dupes_only() {

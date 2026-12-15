@@ -20,6 +20,12 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 pub enum ScanEvent {
+    GitBranch {
+        pane: PaneId,
+        tab_id: u64,
+        gen: u64,
+        branch: Option<String>,
+    },
     Batch {
         pane: PaneId,
         tab_id: u64,
@@ -72,6 +78,13 @@ pub fn spawn_dir_scan(
                         elapsed_ms,
                     });
                     ctx.request_repaint();
+                    // Remote .git probes must not delay either the UI or scan completion.
+                    if !cancel.load(Ordering::Relaxed) {
+                        if let Some(branch) = super::git_info::detect_git_branch(&dir) {
+                            let _ = tx.send(ScanEvent::GitBranch { pane, tab_id, gen, branch: Some(branch) });
+                            ctx.request_repaint();
+                        }
+                    }
                 }
             }
             Err(message) => {
@@ -132,7 +145,7 @@ where
     let mut first_batch_sent = false;
     let mut counter: u32 = 0;
 
-    loop {
+    let end_code = loop {
         if counter & 0xFF == 0 && cancel.load(Ordering::Relaxed) {
             unsafe { FindClose(handle) };
             return Ok(());
@@ -187,16 +200,30 @@ where
 
         let has_next = unsafe { FindNextFileW(handle, &mut data) };
         if has_next == 0 {
-            break;
+            // FindClose may overwrite this error. Only ERROR_NO_MORE_FILES means success.
+            break unsafe { GetLastError() };
         }
-    }
+    };
 
     unsafe { FindClose(handle) };
+    check_scan_end(dir, end_code)?;
 
     if !batch.is_empty() && !cancel.load(Ordering::Relaxed) {
         on_batch(batch);
     }
     Ok(())
+}
+
+fn check_scan_end(dir: &Path, code: u32) -> Result<(), String> {
+    if code == ERROR_NO_MORE_FILES {
+        Ok(())
+    } else {
+        Err(format!(
+            "無法完整讀取目錄 {} (錯誤碼 {})",
+            dir.display(),
+            code
+        ))
+    }
 }
 
 pub fn scan_directory_all(dir: &Path) -> Result<Vec<FileEntry>, String> {
@@ -212,6 +239,14 @@ pub fn scan_directory_all(dir: &Path) -> Result<Vec<FileEntry>, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn interrupted_enumeration_is_not_a_complete_listing() {
+        let dir = Path::new(r"\\server\share");
+        assert!(check_scan_end(dir, ERROR_NO_MORE_FILES).is_ok());
+        assert!(check_scan_end(dir, ERROR_ACCESS_DENIED).is_err());
+        assert!(check_scan_end(dir, 64).is_err()); // ERROR_NETNAME_DELETED
+    }
 
     #[test]
     fn test_win32_scanner_reads_unicode_and_batches() {
