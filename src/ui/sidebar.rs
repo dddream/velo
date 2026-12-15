@@ -46,6 +46,7 @@ pub fn show_sidebar(
     pal: &Palette,
     t: &Strings,
     active_pane: PaneId,
+    dual_pane: bool,
     current_dir: &Path,
     favorites: &[FavoriteItem],
     drives: &[DriveInfo],
@@ -340,6 +341,34 @@ pub fn show_sidebar(
                         path: Some(drive_path.clone()),
                     });
                 }
+
+                let eject_root = drive.root.clone();
+                let is_removable = drive.is_removable;
+                resp.context_menu(|ui| {
+                    if ui.button(t.open_in_new_tab).clicked() {
+                        actions.push(AppAction::NewTab {
+                            pane: active_pane,
+                            path: Some(drive_path.clone()),
+                        });
+                        ui.close_menu();
+                    }
+                    if dual_pane && ui.button(t.ctx_open_other_pane).clicked() {
+                        actions.push(AppAction::OpenInOtherPane(drive_path.clone()));
+                        ui.close_menu();
+                    }
+                    if is_removable {
+                        ui.separator();
+                        if ui.button(t.ctx_eject_drive).clicked() {
+                            actions.push(AppAction::EjectDrive(eject_root.clone()));
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button(t.ctx_properties).clicked() {
+                        actions.push(AppAction::ShowProperties(drive_path.clone()));
+                        ui.close_menu();
+                    }
+                });
 
                 ui.add_space(4.0);
             }

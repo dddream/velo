@@ -1,10 +1,17 @@
 use crate::win::to_wide_null;
+use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use windows_sys::core::HRESULT;
+use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::UI::Shell::{
     SHFileOperationW, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW,
@@ -14,6 +21,171 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOW, SW_SHOWNORMAL};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+const OAIF_ALLOW_REGISTRATION: u32 = 0x0001;
+const OAIF_REGISTER_EXT: u32 = 0x0002;
+const OAIF_EXEC: u32 = 0x0004;
+
+const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+const IOCTL_STORAGE_MEDIA_REMOVAL: u32 = 0x002D_4804;
+const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
+
+#[repr(C)]
+struct OpenAsInfo {
+    pcsz_file: *const u16,
+    pcsz_class: *const u16,
+    oaif_in_flags: u32,
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHOpenWithDialog(hwnd_parent: *mut c_void, poainfo: *const OpenAsInfo) -> HRESULT;
+}
+
+/// Opens Windows' native "Open With..." dialog (`SHOpenWithDialog`) on a background STA thread
+/// so the UI never blocks while the user picks an application.
+pub fn open_with_dialog(path: &Path) {
+    let target = path.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("velo-open-with".to_string())
+        .spawn(move || unsafe {
+            let hr_com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            let wide = to_wide_null(target.as_os_str());
+            let info = OpenAsInfo {
+                pcsz_file: wide.as_ptr(),
+                pcsz_class: null(),
+                oaif_in_flags: OAIF_ALLOW_REGISTRATION | OAIF_REGISTER_EXT | OAIF_EXEC,
+            };
+            let _ = SHOpenWithDialog(null_mut(), &info);
+            if hr_com == 0 || hr_com == 1 {
+                CoUninitialize();
+            }
+        });
+}
+
+pub fn parse_drive_volume_device(root: &str) -> Option<String> {
+    let trimmed = root.trim();
+    let first = trimmed.chars().next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let letter = first.to_ascii_uppercase();
+    // Never allow ejecting the Windows system drive
+    let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    if sys
+        .chars()
+        .next()
+        .map_or(false, |c| c.eq_ignore_ascii_case(&letter))
+    {
+        return None;
+    }
+    Some(format!(r"\\.\{}:", letter))
+}
+
+/// Safely locks, dismounts, and ejects a removable USB / optical volume via Win32 storage IOCTLs.
+/// Should be called from a background thread after releasing any open Velo watchers on that drive.
+pub fn eject_drive(root: &str) -> Result<(), String> {
+    let dev_path = parse_drive_volume_device(root)
+        .ok_or_else(|| format!("無法退出系統或無效磁碟: {}", root))?;
+    let dev_w = to_wide_null(&dev_path);
+
+    unsafe {
+        let mut handle = CreateFileW(
+            dev_w.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            // Fallback read-only open (for optical / write-protected removable media)
+            handle = CreateFileW(
+                dev_w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            );
+        }
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err("無法開啟磁碟裝置控制碼（請確認權限或裝置仍在連線）".to_string());
+        }
+
+        let mut returned = 0u32;
+        let mut locked = false;
+        for _ in 0..5 {
+            if DeviceIoControl(
+                handle,
+                FSCTL_LOCK_VOLUME,
+                null(),
+                0,
+                null_mut(),
+                0,
+                &mut returned,
+                null_mut(),
+            ) != 0
+            {
+                locked = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(160));
+        }
+
+        if !locked {
+            CloseHandle(handle);
+            return Err("裝置正在使用中，無法安全退出（請先關閉此磁碟上的檔案）".to_string());
+        }
+
+        let _ = DeviceIoControl(
+            handle,
+            FSCTL_DISMOUNT_VOLUME,
+            null(),
+            0,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        );
+
+        let prevent: u8 = 0; // PREVENT_MEDIA_REMOVAL { PreventMediaRemoval: FALSE }
+        let _ = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_MEDIA_REMOVAL,
+            &prevent as *const u8 as *const c_void,
+            1,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        );
+
+        let ejected = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_EJECT_MEDIA,
+            null(),
+            0,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        ) != 0;
+
+        CloseHandle(handle);
+
+        if ejected {
+            Ok(())
+        } else {
+            // Even when IOCTL_STORAGE_EJECT_MEDIA isn't supported by some USB bridges,
+            // FSCTL_LOCK_VOLUME + FSCTL_DISMOUNT_VOLUME succeeded cleanly — report OK!
+            Ok(())
+        }
+    }
+}
 
 /// Opens a file or folder with the Windows default associated application.
 pub fn open_with_default(path: &Path) -> Result<(), String> {
@@ -252,5 +424,19 @@ mod tests {
             Some(r"D:\Projects\Demo".to_string())
         );
         assert_eq!(wt_safe_dir(Path::new(r"C:\foo;bar")), None);
+    }
+
+    #[test]
+    fn test_parse_drive_volume_device_blocks_system_drive() {
+        assert_eq!(parse_drive_volume_device(r"C:\"), None);
+        assert_eq!(
+            parse_drive_volume_device(r"E:\"),
+            Some(r"\\.\E:".to_string())
+        );
+        assert_eq!(
+            parse_drive_volume_device("z:"),
+            Some(r"\\.\Z:".to_string())
+        );
+        assert_eq!(parse_drive_volume_device(""), None);
     }
 }

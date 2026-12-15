@@ -3,11 +3,15 @@ use crate::win::{from_wide_null, to_wide_null};
 use crossbeam_channel::Sender;
 use eframe::egui;
 use std::collections::HashSet;
-use std::ptr::null_mut;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
@@ -17,6 +21,65 @@ const DRIVE_RAMDISK: u32 = 6;
 
 const SEM_FAILCRITICALERRORS: u32 = 0x0001;
 const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
+const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+const BUS_TYPE_USB: u8 = 7;
+
+#[repr(C)]
+struct StoragePropertyQuery {
+    property_id: u32,
+    query_type: u32,
+    additional_parameters: [u8; 1],
+}
+
+fn is_system_drive(root: &str) -> bool {
+    let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    let r = root.trim_end_matches('\\');
+    r.eq_ignore_ascii_case(sys.trim_end_matches('\\'))
+}
+
+/// Checks via metadata-only Win32 IOCTL (no Admin needed) if a fixed drive is on a USB bus
+/// (e.g. external USB SSD/HDD), so users can safely eject external USB hard drives too.
+fn is_usb_storage_bus(root: &str) -> bool {
+    let letter = match root.chars().next() {
+        Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
+        _ => return false,
+    };
+    let dev = to_wide_null(format!(r"\\.\{}:", letter));
+    unsafe {
+        let handle = CreateFileW(
+            dev.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return false;
+        }
+        let query = StoragePropertyQuery {
+            property_id: 0, // StorageDeviceProperty
+            query_type: 0,  // PropertyStandardQuery
+            additional_parameters: [0],
+        };
+        let mut out_buf = [0u8; 256];
+        let mut returned = 0u32;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query as *const StoragePropertyQuery as *const c_void,
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            out_buf.as_mut_ptr() as *mut c_void,
+            out_buf.len() as u32,
+            &mut returned,
+            null_mut(),
+        );
+        CloseHandle(handle);
+        // STORAGE_DEVICE_DESCRIPTOR.BusType is at byte offset 28
+        ok != 0 && returned >= 29 && out_buf[28] == BUS_TYPE_USB
+    }
+}
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -63,10 +126,15 @@ pub fn list_drives_fast(previous: &[DriveInfo]) -> Vec<(DriveInfo, u32)> {
         let prev = previous
             .iter()
             .find(|d| d.root.eq_ignore_ascii_case(&root));
+        let is_rem = !is_system_drive(&root)
+            && (dtype == DRIVE_REMOVABLE
+                || dtype == DRIVE_CDROM
+                || prev.map_or(false, |d| d.is_removable));
         let info = DriveInfo {
             root,
             label: prev.map(|d| d.label.clone()).unwrap_or_default(),
             drive_type,
+            is_removable: is_rem,
             total_bytes: prev.map(|d| d.total_bytes).unwrap_or(0),
             free_bytes: prev.map(|d| d.free_bytes).unwrap_or(0),
         };
@@ -126,10 +194,16 @@ fn query_drive_metadata(root: &str, dtype: u32) -> DriveInfo {
         }
     }
 
+    let is_removable = !is_system_drive(root)
+        && (dtype == DRIVE_REMOVABLE
+            || dtype == DRIVE_CDROM
+            || (dtype == DRIVE_FIXED && is_usb_storage_bus(root)));
+
     DriveInfo {
         root: root.to_string(),
         label,
         drive_type: drive_type_label(dtype),
+        is_removable,
         total_bytes,
         free_bytes,
     }
@@ -226,6 +300,7 @@ mod tests {
             root: r"C:\".to_string(),
             label: "System".to_string(),
             drive_type: "本機磁碟",
+            is_removable: false,
             total_bytes: 1_000_000,
             free_bytes: 500_000,
         }];

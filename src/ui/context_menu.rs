@@ -55,6 +55,10 @@ pub fn show_file_context_menu(
                 actions.push(AppAction::OpenPath(item.to_path_buf()));
                 ui.close_menu();
             }
+            if ui.button(t.ctx_open_with).clicked() {
+                actions.push(AppAction::OpenWith(item.to_path_buf()));
+                ui.close_menu();
+            }
             if ui.button(t.ctx_quick_look).clicked() {
                 actions.push(AppAction::OpenQuickLook(pane));
                 ui.close_menu();

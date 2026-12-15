@@ -194,6 +194,7 @@ pub struct DriveInfo {
     pub root: String,
     pub label: String,
     pub drive_type: &'static str,
+    pub is_removable: bool,
     pub total_bytes: u64,
     pub free_bytes: u64,
 }

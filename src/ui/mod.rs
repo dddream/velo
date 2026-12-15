@@ -101,7 +101,9 @@ pub enum AppAction {
     },
     OpenTagModal(TagColor),
     OpenPath(PathBuf),
+    OpenWith(PathBuf),
     OpenInOtherPane(PathBuf),
+    EjectDrive(String),
     SetSort {
         pane: PaneId,
         column: SortColumn,

@@ -857,6 +857,9 @@ impl VeloApp {
 
         while let Ok((msg, is_err, refresh_dir)) = self.bg_note_rx.try_recv() {
             self.set_toast(msg, is_err);
+            if !is_err {
+                had_op_completion = true;
+            }
             if let Some(d) = refresh_dir {
                 had_op_completion = true;
                 if !immediate_refresh_dirs.iter().any(|x| x == &d) {
@@ -1704,12 +1707,51 @@ impl VeloApp {
                         self.set_toast(e, true);
                     }
                 }
+                AppAction::OpenWith(path) => {
+                    win::shell::open_with_dialog(&path);
+                }
                 AppAction::OpenInOtherPane(path) => {
                     if !self.config.dual_pane {
                         self.config.dual_pane = true;
                     }
                     let other = self.config.active_pane.other();
                     self.navigate_pane(other, path, None, true, ctx);
+                }
+                AppAction::EjectDrive(root) => {
+                    // First release any Velo watcher or active directory handles on this drive
+                    // so FSCTL_LOCK_VOLUME is never blocked by Velo itself!
+                    let root_path = PathBuf::from(&root);
+                    self.release_watchers_under(&[root_path]);
+                    let root_low = root.to_ascii_lowercase();
+                    let home = default_home_dir();
+                    for pane_id in [PaneId::Left, PaneId::Right] {
+                        let need_nav = self
+                            .pane(pane_id)
+                            .active()
+                            .current_dir
+                            .to_string_lossy()
+                            .to_ascii_lowercase()
+                            .starts_with(&root_low);
+                        if need_nav {
+                            self.navigate_pane(pane_id, home.clone(), None, true, ctx);
+                        }
+                    }
+
+                    let ok_msg = format!("{}: {}", i18n::strings(self.config.language).toast_eject_ok, root);
+                    self.set_toast(format!("Eject {}…", root), false);
+                    let tx = self.bg_note_tx.clone();
+                    let ctx_bg = ctx.clone();
+                    std::thread::spawn(move || {
+                        match win::shell::eject_drive(&root) {
+                            Ok(()) => {
+                                let _ = tx.send((ok_msg, false, None));
+                            }
+                            Err(e) => {
+                                let _ = tx.send((e, true, None));
+                            }
+                        }
+                        ctx_bg.request_repaint();
+                    });
                 }
                 AppAction::SetSort { pane, column } => {
                     {
@@ -2674,6 +2716,7 @@ impl eframe::App for VeloApp {
                     &pal,
                     t,
                     active_pane,
+                    self.config.dual_pane,
                     &cur_dir,
                     &self.config.favorites,
                     &self.drives,
