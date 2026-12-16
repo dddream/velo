@@ -6,7 +6,8 @@
 
 <p align="center">
   <a href="#english"><strong>English</strong></a> ·
-  <a href="#繁體中文"><strong>繁體中文</strong></a>
+  <a href="#繁體中文"><strong>繁體中文</strong></a> ·
+  <a href="CHANGELOG.md"><strong>Changelog / 版本紀錄</strong></a>
 </p>
 
 ---
@@ -50,7 +51,7 @@ Windows File Explorer is notoriously sluggish on large directories, prone to thi
 - **File Shelf (`Alt+S`)**: Cross-folder staging tray ("shopping cart") to collect files across multiple folders and copy, move, or recycle them in one batch.
 - **File Inspector (`Alt+I`)**: Collapsible right panel with metadata, Color Tags, async text preview, and on-demand pure-Rust SHA-256 checksum.
 - **Batch Rename**: Regex / find-replace / numbering with cached live collision preview and lossless 2-phase cycle-swap execution.
-- **Windows Essentials**: `Open With…` picker, USB **Safely Eject** & Drive Properties in sidebar, `Alt+Enter` native Properties, Run as Administrator, PowerShell (`Ctrl+\``) & CMD (`Ctrl+Shift+\``) launchers, Undo/Redo stack (`Ctrl+Z` / `Ctrl+Y`), and `.git/HEAD` branch badge.
+- **Windows Essentials**: **BitLocker USB detection & 1-click native unlock** (auto-detects USB plug/unplug via `WM_DEVICECHANGE` and auto-opens once unlocked, zero Admin needed), `Open With…` picker, USB **Safely Eject** & Drive Properties in sidebar, `Alt+Enter` native Properties, Run as Administrator, PowerShell (`Ctrl+\``) & CMD (`Ctrl+Shift+\``) launchers, Undo/Redo stack (`Ctrl+Z` / `Ctrl+Y`), and `.git/HEAD` branch badge.
 
 #### Appearance & Localization
 - **6 Curated Themes**: Velo Dark, Catppuccin Mocha, Tokyo Night, Nord, One Dark, and Clean Light (synced with native Windows dark/light title bar).
@@ -89,6 +90,15 @@ Windows File Explorer is notoriously sluggish on large directories, prone to thi
 | | `Ctrl + ,` | Settings (Language, Theme, Defaults) |
 | | `Shift + /` (`?`) | Visual Hotkey Cheat Sheet Overlay |
 
+### File operation safeguards
+
+- F2 refuses an existing name. When extracting a ZIP, Velo keeps both files if names collide. If a later entry fails, files already extracted remain available.
+- The built-in ZIP engine streams data. It supports up to 1 GiB per entry, 65,534 entries, and less than 4 GiB each for the archive and total expanded data. Use 7-Zip for larger archives or ZIP64.
+- Folder comparison checks the current level. A pair of folders with the same name is marked as unexamined. Wait for both scans to finish before syncing.
+- Undo supports same-volume moves, including automatic renaming and folder merges. Overwriting a file or moving by copying and deleting clears earlier undo history. Keep a backup before these operations.
+- Duplicate cleanup keeps at least one file per group. Velo checks SHA-256 again before recycling the selected copies.
+- WebP export requires FFmpeg with libwebp. AVIF requires the AVIF muxer and libaom-av1 with still-picture support.
+
 ### Download & Verification
 
 Grab the standalone portable `velo.exe` from the [GitHub Releases](https://github.com/dddream/velo/releases) page — double-click and run, no installation required.
@@ -102,13 +112,13 @@ Get-FileHash velo.exe -Algorithm SHA256
 
 ### Build from Source
 
-Requires Rust (1.80+) on Windows (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu` with LLD):
+Use Rust 1.88 or later on Windows. CI uses `x86_64-pc-windows-msvc` with the Visual C++ build tools. A GNU toolchain with LLD and an import library tool also works.
 
 ```powershell
 git clone https://github.com/dddream/velo.git
 cd velo
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ```
 
 The standalone binary is emitted at `target\release\velo.exe`.
@@ -205,7 +215,7 @@ Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三
 - **檔案暫存架 File Shelf（`Alt+S`）**：像跨資料夾購物車，沿路收集各地檔案後一次複製、移動或回收。
 - **屬性檢視器（`Alt+I`）**：右側面板顯示詳細中繼資料、彩色標籤、背景非同步文字快覽與按需 SHA-256 雜湊計算。
 - **批次重新命名**：支援正規表達式、尋找取代與流水號，含快取即時預覽、衝突偵測與兩階段無損安全交換。
-- **完整 Windows 操作**：右鍵「開啟檔案方式…」、側邊欄 USB **安全退出裝置（Eject）**與磁碟內容、`Alt+Enter` 原生內容視窗、以系統管理員身分執行、目前資料夾秒開 PowerShell（`Ctrl+\``）與 CMD（`Ctrl+Shift+\``）、復原／重做（`Ctrl+Z`/`Y`）與 Git 分支顯示。
+- **完整 Windows 操作**：**BitLocker 加密 USB 偵測與一鍵原生解鎖**（`WM_DEVICECHANGE` 自動偵測插拔、免管理員權限、解鎖後自動開啟）、右鍵「開啟檔案方式…」、側邊欄 USB **安全退出裝置（Eject）**與磁碟內容、`Alt+Enter` 原生內容視窗、以系統管理員身分執行、目前資料夾秒開 PowerShell（`Ctrl+\``）與 CMD（`Ctrl+Shift+\``）、復原／重做（`Ctrl+Z`/`Y`）與 Git 分支顯示。
 
 #### 外觀、多語系與內建快捷鍵圖解
 - **6 套精選主題**：Velo Dark、Catppuccin Mocha、Tokyo Night、Nord、One Dark、Clean Light（同步 Windows 原生深／淺色標題列）。
@@ -244,6 +254,15 @@ Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三
 | | `Ctrl + ,` | 設定（語言、主題、預設行為） |
 | | `Shift + /`（`?` / `？`） | 顯示內建視覺化快捷鍵速查圖表 |
 
+### 檔案操作注意事項
+
+- F2 改名時若有同名檔案，程式會停止改名。內置 ZIP 解壓會保留兩份同名檔案。若後續項目失敗，已解壓的檔案會保留。
+- 內置 ZIP 使用串流讀寫。單項上限為 1 GiB，最多 65,534 項。壓縮檔及解壓後的總容量均須小於 4 GiB。較大檔案或 ZIP64 請使用 7-Zip。
+- 雙窗比對只檢查目前這一層。同名子目錄會標示為未比對。兩邊完成掃描後才可同步。
+- 同一磁碟內搬移、自動改名和合併資料夾可復原。覆寫檔案或以複製後刪除的方式搬移，會清除之前的復原記錄。操作前請備份重要資料。
+- 清理重複檔案時，每組至少保留一份。回收前會再核對 SHA-256。
+- 匯出 WebP 需要支援 libwebp 的 FFmpeg。匯出 AVIF 還需要 AVIF 封裝器和支援靜態圖片的 libaom-av1。
+
 ### 下載、驗證與從原始碼編譯
 
 可直接到 [GitHub Releases](https://github.com/dddream/velo/releases) 下載單檔免安裝的 `velo.exe`（附 `SHA256SUMS.txt` 與 GitHub 建置來源證明，詳見 [SECURITY.md](SECURITY.md)）：
@@ -253,13 +272,13 @@ gh attestation verify velo.exe --owner dddream
 Get-FileHash velo.exe -Algorithm SHA256
 ```
 
-或於 Windows 安裝 Rust 後自行編譯：
+在 Windows 安裝 Rust 1.88 或以上版本及 Visual C++ 建置工具後，可自行編譯。
 
 ```powershell
 git clone https://github.com/dddream/velo.git
 cd velo
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ```
 
 編譯完成後的單一執行檔位於 `target\release\velo.exe`。

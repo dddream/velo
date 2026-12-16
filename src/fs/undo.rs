@@ -1,6 +1,43 @@
 use crate::win::recycle::{re_recycle, restore_recycled, RecycledRecord};
+use crate::win::rename_no_replace;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// A merged move can create or remove empty directories without moving the
+/// destination directory itself. Replay only the changes we actually made.
+#[derive(Debug, Clone)]
+pub enum MoveStep {
+    Rename(PathBuf, PathBuf),
+    CreatedDir(PathBuf),
+    RemovedDir(PathBuf),
+}
+
+impl MoveStep {
+    fn apply(&self, reverse: bool) -> Result<(), String> {
+        let (path, result) = match (self, reverse) {
+            (Self::Rename(a, b), false) => (b, rename_no_replace(a, b)),
+            (Self::Rename(a, b), true) => (a, rename_no_replace(b, a)),
+            (Self::CreatedDir(p), false) | (Self::RemovedDir(p), true) => (p, fs::create_dir(p)),
+            (Self::CreatedDir(p), true) | (Self::RemovedDir(p), false) => (p, fs::remove_dir(p)),
+        };
+        result.map_err(|err| format!("搬移失敗 ({}): {}", path.display(), err))
+    }
+}
+
+fn replay_moves(steps: &[MoveStep], reverse: bool) -> Result<(), String> {
+    let step = |i: usize| &steps[if reverse { steps.len() - 1 - i } else { i }];
+    for i in 0..steps.len() {
+        if let Err(err) = step(i).apply(reverse) {
+            for j in (0..i).rev() {
+                if let Err(rollback) = step(j).apply(!reverse) {
+                    return Err(format!("{}。無法還原所有項目。{}", err, rollback));
+                }
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub enum UndoEntry {
@@ -13,9 +50,11 @@ pub enum UndoEntry {
         pairs: Vec<(PathBuf, PathBuf)>,
     },
     Move {
-        /// (original_path, moved_dest_path)
-        pairs: Vec<(PathBuf, PathBuf)>,
+        steps: Vec<MoveStep>,
     },
+    /// An operation that cannot be safely reversed must not expose an older
+    /// item as the target of Ctrl+Z.
+    Unavailable(&'static str),
     CreateDir {
         path: PathBuf,
     },
@@ -35,7 +74,8 @@ impl UndoEntry {
                 new_path.file_name().and_then(|n| n.to_str()).unwrap_or("")
             ),
             UndoEntry::BatchRename { pairs } => format!("批次重新命名 ({} 項)", pairs.len()),
-            UndoEntry::Move { pairs } => format!("搬移 ({} 項)", pairs.len()),
+            UndoEntry::Move { steps } => format!("搬移 ({} 個步驟)", steps.len()),
+            UndoEntry::Unavailable(reason) => reason.to_string(),
             UndoEntry::CreateDir { path } => format!(
                 "新建資料夾「{}」",
                 path.file_name().and_then(|n| n.to_str()).unwrap_or("")
@@ -62,12 +102,24 @@ impl UndoEntry {
                 push_parent(old_path);
                 push_parent(new_path);
             }
-            UndoEntry::BatchRename { pairs } | UndoEntry::Move { pairs } => {
+            UndoEntry::BatchRename { pairs } => {
                 for (a, b) in pairs {
                     push_parent(a);
                     push_parent(b);
                 }
             }
+            UndoEntry::Move { steps } => {
+                for step in steps {
+                    match step {
+                        MoveStep::Rename(a, b) => {
+                            push_parent(a);
+                            push_parent(b);
+                        }
+                        MoveStep::CreatedDir(p) | MoveStep::RemovedDir(p) => push_parent(p),
+                    }
+                }
+            }
+            UndoEntry::Unavailable(_) => {}
             UndoEntry::CreateDir { path } | UndoEntry::CreateFile { path } => {
                 push_parent(path);
             }
@@ -102,9 +154,57 @@ impl Default for UndoStack {
     }
 }
 
+fn replay_recycle(records: &mut Vec<RecycledRecord>, restore: bool) -> Result<(), String> {
+    let len = records.len();
+    let order_idx = |step: usize| if restore { len - 1 - step } else { step };
+    for step in 0..len {
+        let idx = order_idx(step);
+        let res = if restore {
+            restore_recycled(&records[idx])
+        } else {
+            re_recycle(&records[idx])
+        };
+        if let Err(err) = res {
+            // Roll back already-completed steps in reverse order. If any single rollback
+            // fails, drop only the records that could NOT be rolled back so retrying
+            // this entry will only touch records still in the pending state.
+            let mut stuck_transitioned = Vec::new();
+            let mut rollback_errs = Vec::new();
+            for prev_step in (0..step).rev() {
+                let prev_idx = order_idx(prev_step);
+                let rb = if restore {
+                    re_recycle(&records[prev_idx])
+                } else {
+                    restore_recycled(&records[prev_idx])
+                };
+                if let Err(rb_err) = rb {
+                    stuck_transitioned.push(prev_idx);
+                    rollback_errs.push(rb_err);
+                }
+            }
+            if !stuck_transitioned.is_empty() {
+                stuck_transitioned.sort_unstable();
+                for &rm_idx in stuck_transitioned.iter().rev() {
+                    records.remove(rm_idx);
+                }
+                return Err(format!(
+                    "{}。部分項目無法回滾：{}",
+                    err,
+                    rollback_errs.join("；")
+                ));
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 impl UndoStack {
     pub fn push(&mut self, entry: UndoEntry) {
         self.redo.clear();
+        if matches!(entry, UndoEntry::Unavailable(_)) {
+            self.undo.clear();
+        }
         self.undo.push(entry);
         if self.undo.len() > self.max_len {
             self.undo.remove(0);
@@ -113,7 +213,7 @@ impl UndoStack {
 
     #[cfg(test)]
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        !matches!(self.undo.last(), None | Some(UndoEntry::Unavailable(_)))
     }
 
     #[cfg(test)]
@@ -130,144 +230,77 @@ impl UndoStack {
     }
 
     pub fn undo(&mut self) -> Result<UndoOutcome, String> {
-        let Some(entry) = self.undo.pop() else {
+        let Some(entry) = self.undo.last_mut() else {
             return Err("目前沒有可復原的操作".to_string());
         };
-        let label = entry.label();
-        let dirs = entry.affected_dirs();
-
-        let res = match &entry {
+        match entry {
+            UndoEntry::Unavailable(reason) => return Err(reason.to_string()),
             UndoEntry::Rename { old_path, new_path } => {
-                let same_icase = old_path
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&new_path.to_string_lossy());
-                if !same_icase && old_path.exists() {
-                    Err(format!("無法復原：目標「{}」已存在", old_path.display()))
-                } else {
-                    fs::rename(new_path, old_path).map_err(|e| format!("復原重命名失敗: {}", e))
-                }
+                rename_no_replace(new_path, old_path)
+                    .map_err(|e| format!("復原重命名失敗: {}", e))?;
             }
             UndoEntry::BatchRename { pairs } => {
-                let reverse_pairs: Vec<(PathBuf, PathBuf)> =
+                let reverse_pairs: Vec<_> =
                     pairs.iter().map(|(o, n)| (n.clone(), o.clone())).collect();
-                two_phase_rename_pairs(&reverse_pairs)
+                two_phase_rename_pairs(&reverse_pairs)?;
             }
-            UndoEntry::Move { pairs } => {
-                for (orig, moved) in pairs.iter().rev() {
-                    if !moved.exists() {
-                        return Err(format!("找不到已搬移項目：{}", moved.display()));
-                    }
-                    if orig.exists() {
-                        return Err(format!("原位置已存在同名項目：{}", orig.display()));
-                    }
-                    if let Some(parent) = orig.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    fs::rename(moved, orig).map_err(|e| format!("復原搬移失敗: {}", e))?;
-                }
-                Ok(())
-            }
+            UndoEntry::Move { steps } => replay_moves(steps, true)?,
             UndoEntry::CreateDir { path } => {
                 fs::remove_dir(path)
-                    .map_err(|_| "無法復原新建資料夾（資料夾非空或已被移除）".to_string())
+                    .map_err(|_| "無法復原新建資料夾（資料夾非空或已被移除）".to_string())?;
             }
             UndoEntry::CreateFile { path } => {
-                let meta = fs::metadata(path).map_err(|_| "檔案已不存在".to_string())?;
+                let meta = fs::metadata(&*path).map_err(|_| "檔案已不存在".to_string())?;
                 if meta.len() > 0 {
                     return Err("安全保護：新建檔案已有內容，取消自動刪除".to_string());
                 }
-                fs::remove_file(path).map_err(|e| format!("復原新建檔案失敗: {}", e))
+                fs::remove_file(&*path).map_err(|e| format!("復原新建檔案失敗: {}", e))?;
             }
             UndoEntry::FastRecycle { records } => {
-                for rec in records.iter().rev() {
-                    restore_recycled(rec)?;
-                }
-                Ok(())
-            }
-        };
-
-        match res {
-            Ok(()) => {
-                self.redo.push(entry);
-                Ok(UndoOutcome {
-                    summary: format!("已復原：{}", label),
-                    affected_dirs: dirs,
-                })
-            }
-            Err(err) => {
-                // Keep entry on stack if failed due to transient obstacle? Drop only if stale,
-                // keep it simple and return clear error.
-                Err(err)
+                replay_recycle(records, true)?;
             }
         }
+        let outcome = UndoOutcome {
+            summary: format!("已復原：{}", entry.label()),
+            affected_dirs: entry.affected_dirs(),
+        };
+        self.redo.push(self.undo.pop().unwrap());
+        Ok(outcome)
     }
 
     pub fn redo(&mut self) -> Result<UndoOutcome, String> {
-        let Some(entry) = self.redo.pop() else {
+        let Some(entry) = self.redo.last_mut() else {
             return Err("目前沒有可重做的操作".to_string());
         };
-        let label = entry.label();
-        let dirs = entry.affected_dirs();
-
-        let res = match &entry {
+        match entry {
+            UndoEntry::Unavailable(reason) => return Err(reason.to_string()),
             UndoEntry::Rename { old_path, new_path } => {
-                let same_icase = old_path
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&new_path.to_string_lossy());
-                if !same_icase && new_path.exists() {
-                    Err(format!("無法重做：目標「{}」已存在", new_path.display()))
-                } else {
-                    fs::rename(old_path, new_path).map_err(|e| format!("重做重命名失敗: {}", e))
-                }
+                rename_no_replace(old_path, new_path)
+                    .map_err(|e| format!("重做重命名失敗: {}", e))?;
             }
-            UndoEntry::BatchRename { pairs } => two_phase_rename_pairs(pairs),
-            UndoEntry::Move { pairs } => {
-                for (orig, moved) in pairs {
-                    if !orig.exists() {
-                        return Err(format!("找不到來源項目：{}", orig.display()));
-                    }
-                    if moved.exists() {
-                        return Err(format!("目標位置已存在同名項目：{}", moved.display()));
-                    }
-                    if let Some(parent) = moved.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    fs::rename(orig, moved).map_err(|e| format!("重做搬移失敗: {}", e))?;
-                }
-                Ok(())
-            }
+            UndoEntry::BatchRename { pairs } => two_phase_rename_pairs(pairs)?,
+            UndoEntry::Move { steps } => replay_moves(steps, false)?,
             UndoEntry::CreateDir { path } => {
-                fs::create_dir(path).map_err(|e| format!("重做新建資料夾失敗: {}", e))
+                fs::create_dir(path).map_err(|e| format!("重做新建資料夾失敗: {}", e))?;
             }
-            UndoEntry::CreateFile { path } => fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map(|_| ())
-                .map_err(|e| format!("重做新建檔案失敗: {}", e)),
+            UndoEntry::CreateFile { path } => {
+                fs::File::create_new(path).map_err(|e| format!("重做新建檔案失敗: {}", e))?;
+            }
             UndoEntry::FastRecycle { records } => {
-                for rec in records {
-                    re_recycle(rec)?;
-                }
-                Ok(())
+                replay_recycle(records, false)?;
             }
+        }
+        let outcome = UndoOutcome {
+            summary: format!("已重做：{}", entry.label()),
+            affected_dirs: entry.affected_dirs(),
         };
-
-        res.map(|()| {
-            self.undo.push(entry);
-            UndoOutcome {
-                summary: format!("已重做：{}", label),
-                affected_dirs: dirs,
-            }
-        })
+        self.undo.push(self.redo.pop().unwrap());
+        Ok(outcome)
     }
 }
 
-/// Safe, collision-free two-phase rename shared by Batch Rename and Undo/Redo.
-/// Phase 1 moves all sources to unique sibling temp paths; Phase 2 verifies non-existence
-/// before moving to targets. If Phase 2 fails mid-way on an overlapping cycle/chain,
-/// rollback first returns all finalized items back to their unique temp paths before
-/// restoring every temp path back to its original path (guaranteeing zero data loss).
+/// Stage all sources, then publish using non-replacing renames. On failure,
+/// return finalized items to staging before restoring the original names.
 pub fn two_phase_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -280,45 +313,49 @@ pub fn two_phase_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
 
     let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(pairs.len());
+    let restore = |staged: &[(PathBuf, PathBuf, PathBuf)], mut msg: String| {
+        for (orig, tmp, _) in staged.iter().rev() {
+            if let Err(err) = rename_no_replace(tmp, orig) {
+                msg.push_str(&format!(
+                    "。無法還原 {}，暫存檔 {} ({})",
+                    orig.display(),
+                    tmp.display(),
+                    err
+                ));
+            }
+        }
+        msg
+    };
     for (idx, (from, to)) in pairs.iter().enumerate() {
         let parent = from.parent().unwrap_or_else(|| Path::new(""));
         let tmp = parent.join(format!(".velo_tmp_ren_{}_{}_{}_{}", pid, seq, stamp, idx));
-        if let Err(e) = fs::rename(from, &tmp) {
-            for (orig, t, _) in staged.into_iter().rev() {
-                let _ = fs::rename(&t, &orig);
-            }
-            return Err(format!("操作失敗 ({}): {}", from.display(), e));
+        if let Err(e) = rename_no_replace(from, &tmp) {
+            return Err(restore(
+                &staged,
+                format!("操作失敗 ({}): {}", from.display(), e),
+            ));
         }
         staged.push((from.clone(), tmp, to.clone()));
     }
 
-    let mut finalized_indices: Vec<usize> = Vec::with_capacity(staged.len());
     for (i, (_, tmp, target)) in staged.iter().enumerate() {
-        // Refuse silent overwrite if an external process created `target` concurrently
-        let err_msg = if fs::symlink_metadata(target).is_ok() {
-            Some(format!("目標檔案已存在 ({})", target.display()))
-        } else {
-            fs::rename(tmp, target)
-                .err()
-                .map(|e| format!("寫入目標名稱失敗 ({}): {}", target.display(), e))
-        };
-
-        if let Some(msg) = err_msg {
-            // Step 1: Move all already-finalized targets back to their unique temp names
-            // so overlapping chains (1->2, 2->3) never overwrite each other during rollback!
-            for &fi in finalized_indices.iter().rev() {
-                let (_, ref f_tmp, ref f_target) = staged[fi];
-                let _ = fs::rename(f_target, f_tmp);
-            }
-            // Step 2: Restore all temp names back to original paths
-            for (orig, t, _) in staged.iter().rev() {
-                if fs::symlink_metadata(t).is_ok() {
-                    let _ = fs::rename(t, orig);
+        if let Err(e) = rename_no_replace(tmp, target) {
+            let mut msg = format!("寫入目標名稱失敗 ({}): {}", target.display(), e);
+            let mut rollback = staged.clone();
+            for fi in (0..i).rev() {
+                let (_, f_tmp, f_target) = &staged[fi];
+                if let Err(error) = rename_no_replace(f_target, f_tmp) {
+                    msg.push_str(&format!(
+                        "。無法移回暫存檔 {} ({})",
+                        f_target.display(),
+                        error
+                    ));
+                    // Do not restore an unrelated file occupying this staging path.
+                    rollback.remove(fi);
                 }
             }
-            return Err(msg);
+            return Err(restore(&rollback, msg));
         }
-        finalized_indices.push(i);
     }
     Ok(())
 }
@@ -414,6 +451,66 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".__velo_tmp_"))
             .collect();
         assert!(leftovers.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_fast_recycle_partial_undo_rolls_back_and_retries_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("velo_test_undo_recycle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("fake_bin");
+        fs::create_dir_all(&bin).unwrap();
+
+        let orig1 = dir.join("one.txt");
+        let orig2 = dir.join("two.txt");
+        let r1 = bin.join("$R111111.txt");
+        let i1 = bin.join("$I111111.txt");
+        let r2 = bin.join("$R222222.txt");
+        let i2 = bin.join("$I222222.txt");
+        fs::write(&r1, b"ONE").unwrap();
+        fs::write(&i1, b"meta1").unwrap();
+        fs::write(&r2, b"TWO").unwrap();
+        fs::write(&i2, b"meta2").unwrap();
+
+        // Obstruct orig1 so restoring record[1] (two.txt) succeeds first, then record[0] (one.txt) fails!
+        fs::write(&orig1, b"BLOCKER").unwrap();
+
+        let mut stack = UndoStack::default();
+        stack.push(UndoEntry::FastRecycle {
+            records: vec![
+                RecycledRecord {
+                    original_path: orig1.clone(),
+                    r_path: r1.clone(),
+                    i_path: i1.clone(),
+                    i_bytes: b"meta1".to_vec(),
+                },
+                RecycledRecord {
+                    original_path: orig2.clone(),
+                    r_path: r2.clone(),
+                    i_path: i2.clone(),
+                    i_bytes: b"meta2".to_vec(),
+                },
+            ],
+        });
+
+        assert!(stack.undo().is_err());
+        // two.txt MUST have been rolled back into fake_bin so a retry succeeds cleanly
+        assert!(!orig2.exists());
+        assert!(r2.exists());
+        assert_eq!(fs::read(&orig1).unwrap(), b"BLOCKER");
+
+        // Remove obstruction and retry undo -> both restore cleanly, then redo works too!
+        fs::remove_file(&orig1).unwrap();
+        stack.undo().expect("retry undo should succeed");
+        assert_eq!(fs::read(&orig1).unwrap(), b"ONE");
+        assert_eq!(fs::read(&orig2).unwrap(), b"TWO");
+        assert!(!r1.exists() && !r2.exists());
+
+        stack.redo().expect("redo after retry should succeed");
+        assert!(!orig1.exists() && !orig2.exists());
+        assert!(r1.exists() && r2.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

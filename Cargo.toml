@@ -1,7 +1,8 @@
 [package]
 name = "velo"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
+rust-version = "1.88"
 description = "Velo — Ultra-fast single-file portable Windows file manager built with Rust and egui"
 
 [dependencies]

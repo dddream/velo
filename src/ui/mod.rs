@@ -145,6 +145,10 @@ pub enum AppAction {
     OpenWith(PathBuf),
     OpenInOtherPane(PathBuf),
     EjectDrive(String),
+    UnlockBitLockerDrive {
+        pane: PaneId,
+        root: String,
+    },
     SetSort {
         pane: PaneId,
         column: SortColumn,
@@ -225,7 +229,10 @@ pub enum AppAction {
     },
     RedetectExternalTools,
     OpenDedupModal(PathBuf),
-    RecyclePaths(Vec<PathBuf>),
+    RecycleDuplicates {
+        groups: Vec<crate::fs::dedup::DuplicateCleanup>,
+        confirmed: crossbeam_channel::Sender<PathBuf>,
+    },
     DropTransfer {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,

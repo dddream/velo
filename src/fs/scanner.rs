@@ -1,4 +1,7 @@
 use crate::model::{split_extension, FileEntry, FileKind, PaneId};
+use crate::win::drives::{
+    drive_root_for_path, is_bitlocker_locked_win32_error, is_drive_bitlocker_locked,
+};
 use crate::win::{filetime_to_local_string, from_wide_null, to_long_win_path};
 use crossbeam_channel::Sender;
 use eframe::egui;
@@ -20,6 +23,12 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 pub enum ScanEvent {
+    GitBranch {
+        pane: PaneId,
+        tab_id: u64,
+        gen: u64,
+        branch: Option<String>,
+    },
     Batch {
         pane: PaneId,
         tab_id: u64,
@@ -32,6 +41,12 @@ pub enum ScanEvent {
         gen: u64,
         elapsed_ms: f64,
     },
+    BitLockerLocked {
+        pane: PaneId,
+        tab_id: u64,
+        gen: u64,
+        drive_root: String,
+    },
     Error {
         pane: PaneId,
         tab_id: u64,
@@ -39,6 +54,8 @@ pub enum ScanEvent {
         message: String,
     },
 }
+
+const BITLOCKER_LOCKED_SENTINEL: &str = "__VELO_BITLOCKER_LOCKED__:";
 
 /// Spawns a background scan of `dir` using Win32 `FindFirstFileExW` with `FindExInfoBasic`
 /// and `FIND_FIRST_EX_LARGE_FETCH` for maximum throughput and minimal kernel overhead.
@@ -72,16 +89,37 @@ pub fn spawn_dir_scan(
                         elapsed_ms,
                     });
                     ctx.request_repaint();
+                    // Remote .git probes must not delay either the UI or scan completion.
+                    if !cancel.load(Ordering::Relaxed) {
+                        if let Some(branch) = super::git_info::detect_git_branch(&dir) {
+                            let _ = tx.send(ScanEvent::GitBranch {
+                                pane,
+                                tab_id,
+                                gen,
+                                branch: Some(branch),
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
                 }
             }
             Err(message) => {
                 if !cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(ScanEvent::Error {
-                        pane,
-                        tab_id,
-                        gen,
-                        message,
-                    });
+                    if let Some(drive_root) = message.strip_prefix(BITLOCKER_LOCKED_SENTINEL) {
+                        let _ = tx.send(ScanEvent::BitLockerLocked {
+                            pane,
+                            tab_id,
+                            gen,
+                            drive_root: drive_root.to_string(),
+                        });
+                    } else {
+                        let _ = tx.send(ScanEvent::Error {
+                            pane,
+                            tab_id,
+                            gen,
+                            message,
+                        });
+                    }
                     ctx.request_repaint();
                 }
             }
@@ -118,21 +156,22 @@ where
         if err == ERROR_NO_MORE_FILES {
             return Ok(());
         }
+        if let Some(root) = drive_root_for_path(dir) {
+            if is_bitlocker_locked_win32_error(err) || is_drive_bitlocker_locked(&root) {
+                return Err(format!("{}{}", BITLOCKER_LOCKED_SENTINEL, root));
+            }
+        }
         if err == ERROR_ACCESS_DENIED {
             return Err(format!("存取被拒: {}", dir.display()));
         }
-        return Err(format!(
-            "無法讀取目錄 {} (錯誤碼 {})",
-            dir.display(),
-            err
-        ));
+        return Err(format!("無法讀取目錄 {} (錯誤碼 {})", dir.display(), err));
     }
 
     let mut batch = Vec::with_capacity(256);
     let mut first_batch_sent = false;
     let mut counter: u32 = 0;
 
-    loop {
+    let end_code = loop {
         if counter & 0xFF == 0 && cancel.load(Ordering::Relaxed) {
             unsafe { FindClose(handle) };
             return Ok(());
@@ -187,16 +226,30 @@ where
 
         let has_next = unsafe { FindNextFileW(handle, &mut data) };
         if has_next == 0 {
-            break;
+            // FindClose may overwrite this error. Only ERROR_NO_MORE_FILES means success.
+            break unsafe { GetLastError() };
         }
-    }
+    };
 
     unsafe { FindClose(handle) };
+    check_scan_end(dir, end_code)?;
 
     if !batch.is_empty() && !cancel.load(Ordering::Relaxed) {
         on_batch(batch);
     }
     Ok(())
+}
+
+fn check_scan_end(dir: &Path, code: u32) -> Result<(), String> {
+    if code == ERROR_NO_MORE_FILES {
+        Ok(())
+    } else {
+        Err(format!(
+            "無法完整讀取目錄 {} (錯誤碼 {})",
+            dir.display(),
+            code
+        ))
+    }
 }
 
 pub fn scan_directory_all(dir: &Path) -> Result<Vec<FileEntry>, String> {
@@ -212,6 +265,14 @@ pub fn scan_directory_all(dir: &Path) -> Result<Vec<FileEntry>, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn interrupted_enumeration_is_not_a_complete_listing() {
+        let dir = Path::new(r"\\server\share");
+        assert!(check_scan_end(dir, ERROR_NO_MORE_FILES).is_ok());
+        assert!(check_scan_end(dir, ERROR_ACCESS_DENIED).is_err());
+        assert!(check_scan_end(dir, 64).is_err()); // ERROR_NETNAME_DELETED
+    }
 
     #[test]
     fn test_win32_scanner_reads_unicode_and_batches() {

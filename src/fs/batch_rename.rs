@@ -162,7 +162,11 @@ pub fn preview_batch_rename(
         let num_val = rules
             .number_start
             .saturating_add((idx as u32).saturating_mul(rules.number_step.max(1)));
-        let num_str = format!("{:0width$}", num_val, width = rules.number_padding.clamp(1, 8));
+        let num_str = format!(
+            "{:0width$}",
+            num_val,
+            width = rules.number_padding.clamp(1, 8)
+        );
         match rules.numbering {
             NumberingMode::None => {}
             NumberingMode::Prefix => {
@@ -238,10 +242,7 @@ pub fn execute_batch_rename(plan: &BatchRenamePlan) -> Result<Vec<(PathBuf, Path
         .iter()
         .filter(|i| i.changed)
         .map(|item| {
-            let parent = item
-                .original_path
-                .parent()
-                .unwrap_or_else(|| Path::new(""));
+            let parent = item.original_path.parent().unwrap_or_else(|| Path::new(""));
             (item.original_path.clone(), parent.join(&item.new_name))
         })
         .collect();
@@ -361,7 +362,10 @@ mod tests {
 
     #[test]
     fn test_detects_collision_and_invalid_chars() {
-        let paths = vec![PathBuf::from(r"C:\tmp\a.txt"), PathBuf::from(r"C:\tmp\b.txt")];
+        let paths = vec![
+            PathBuf::from(r"C:\tmp\a.txt"),
+            PathBuf::from(r"C:\tmp\b.txt"),
+        ];
         let rules = BatchRenameRules {
             find: "a".to_string(),
             replace: "b".to_string(),
@@ -408,7 +412,10 @@ mod tests {
         let pairs = execute_batch_rename(&plan).unwrap();
         assert_eq!(pairs.len(), 2);
         assert_eq!(std::fs::read_to_string(dir.join("2.txt")).unwrap(), "first");
-        assert_eq!(std::fs::read_to_string(dir.join("3.txt")).unwrap(), "second");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("3.txt")).unwrap(),
+            "second"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

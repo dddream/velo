@@ -12,11 +12,13 @@ pub enum DiffStatus {
     Older,
     DifferentSize,
     Identical,
+    /// This comparison only inspects the entries immediately inside each pane.
+    FolderNotCompared,
 }
 
 impl DiffStatus {
     pub fn is_different(self) -> bool {
-        self != DiffStatus::Identical
+        !matches!(self, DiffStatus::Identical | DiffStatus::FolderNotCompared)
     }
 }
 
@@ -26,6 +28,7 @@ pub struct DiffSummary {
     pub right_only: usize,
     pub modified: usize,
     pub identical: usize,
+    pub uncompared_folders: usize,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -74,7 +77,9 @@ pub fn compute_dual_diff(
                 let (ls, rs) = compare_pair(le, re);
                 res.left_status.insert(key.clone(), ls);
                 res.right_status.insert(key.clone(), rs);
-                if ls == DiffStatus::Identical {
+                if ls == DiffStatus::FolderNotCompared {
+                    res.summary.uncompared_folders += 1;
+                } else if ls == DiffStatus::Identical {
                     res.summary.identical += 1;
                 } else {
                     res.left_diff_names.insert(key.clone());
@@ -108,7 +113,7 @@ fn compare_pair(le: &FileEntry, re: &FileEntry) -> (DiffStatus, DiffStatus) {
         return (DiffStatus::DifferentSize, DiffStatus::DifferentSize);
     }
     if le.is_dir && re.is_dir {
-        return (DiffStatus::Identical, DiffStatus::Identical);
+        return (DiffStatus::FolderNotCompared, DiffStatus::FolderNotCompared);
     }
 
     let time_diff = le.modified_ft.abs_diff(re.modified_ft);
@@ -146,6 +151,23 @@ mod tests {
     }
 
     #[test]
+    fn matching_folder_names_do_not_imply_matching_contents() {
+        let mut folder = mk_file("photos", 0, 0);
+        folder.is_dir = true;
+        let entries = [folder];
+        let diff = compute_dual_diff(&entries, &entries, false);
+        assert_eq!(diff.summary.uncompared_folders, 1);
+        assert_eq!(diff.summary.identical, 0);
+        assert_eq!(diff.summary.modified, 0);
+        assert_eq!(diff.left_status["photos"], DiffStatus::FolderNotCompared);
+        assert!(!diff.right_status["photos"].is_different());
+        assert!(diff.left_to_right_paths.is_empty());
+        assert!(diff.right_to_left_paths.is_empty());
+        assert!(diff.left_diff_names.is_empty());
+        assert!(diff.right_diff_names.is_empty());
+    }
+
+    #[test]
     fn test_dual_diff_classifies_only_newer_older_and_identical() {
         let left = vec![
             mk_file("same.txt", 100, 1_000_000_000),
@@ -163,9 +185,18 @@ mod tests {
         assert_eq!(diff.summary.left_only, 1);
         assert_eq!(diff.summary.right_only, 1);
         assert_eq!(diff.summary.modified, 1);
-        assert_eq!(diff.left_status.get("same.txt"), Some(&DiffStatus::Identical));
-        assert_eq!(diff.left_status.get("updated.txt"), Some(&DiffStatus::Newer));
-        assert_eq!(diff.right_status.get("updated.txt"), Some(&DiffStatus::Older));
+        assert_eq!(
+            diff.left_status.get("same.txt"),
+            Some(&DiffStatus::Identical)
+        );
+        assert_eq!(
+            diff.left_status.get("updated.txt"),
+            Some(&DiffStatus::Newer)
+        );
+        assert_eq!(
+            diff.right_status.get("updated.txt"),
+            Some(&DiffStatus::Older)
+        );
         assert_eq!(diff.left_to_right_paths.len(), 2);
         assert_eq!(diff.right_to_left_paths.len(), 1);
     }

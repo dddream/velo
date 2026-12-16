@@ -7,7 +7,9 @@ use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use windows_sys::core::HRESULT;
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -209,7 +211,10 @@ pub fn open_with_default(path: &Path) -> Result<(), String> {
         )
     };
     if (res as usize) <= 32 {
-        Err(format!("無法開啟項目 (ShellExecute 錯誤碼 {})", res as usize))
+        Err(format!(
+            "無法開啟項目 (ShellExecute 錯誤碼 {})",
+            res as usize
+        ))
     } else {
         Ok(())
     }
@@ -379,8 +384,9 @@ pub fn open_cmd_in(dir: &Path) -> Result<(), String> {
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     let clean = strip_win_long_prefix(path);
     let trimmed = clean.trim_end_matches('\\');
-    let is_drive_root =
-        trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':';
+    let is_drive_root = trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':';
 
     let mut cmd = Command::new("explorer.exe");
     if is_drive_root {
@@ -460,10 +466,7 @@ mod tests {
             parse_drive_volume_device(r"E:\"),
             Some(r"\\.\E:".to_string())
         );
-        assert_eq!(
-            parse_drive_volume_device("z:"),
-            Some(r"\\.\Z:".to_string())
-        );
+        assert_eq!(parse_drive_volume_device("z:"), Some(r"\\.\Z:".to_string()));
         assert_eq!(parse_drive_volume_device(""), None);
     }
 }

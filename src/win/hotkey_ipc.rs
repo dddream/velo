@@ -18,7 +18,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindowAsync, TranslateMessage, GWLP_USERDATA, HWND_MESSAGE, HWND_NOTOPMOST,
     HWND_TOPMOST, MSG, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
-    SW_SHOW, WM_CLOSE, WM_COPYDATA, WM_HOTKEY, WM_NCDESTROY, WNDCLASSW,
+    SW_SHOW, WM_CLOSE, WM_COPYDATA, WM_DEVICECHANGE, WM_HOTKEY, WM_NCDESTROY, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 const HOTKEY_ID_SUMMON: i32 = 0x5645; // 'VE'
@@ -26,6 +27,9 @@ const COPYDATA_OPEN_TARGET: usize = 0x5645_4C4F; // 'VELO'
 const WM_VELO_UPDATE_HOTKEY: u32 = 0x0401; // WM_USER + 1
 const SMTO_ABORTIFHUNG: u32 = 0x0002;
 const MAX_COPYDATA_BYTES: usize = 65_536;
+const DBT_DEVNODES_CHANGED: usize = 0x0007;
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 
 const IPC_CLASS_NAME: &str = "VeloIpcMessageWindowClass";
 const IPC_WINDOW_NAME: &str = "VeloIpcMessageWindow";
@@ -67,6 +71,9 @@ pub enum SystemIpcEvent {
         preset: GlobalHotkeyPreset,
         registered: bool,
     },
+    /// Broadcast by Windows `WM_DEVICECHANGE` whenever a USB/removable/BitLocker volume
+    /// is plugged in, unplugged, or unlocked.
+    DrivesChanged,
 }
 
 /// Parses CLI arguments when Velo is launched as Windows default file manager (or from terminal).
@@ -137,6 +144,19 @@ pub fn normalize_launch_path(raw: &str, force_select: bool) -> Option<LaunchTarg
     }
     let path = PathBuf::from(&cleaned);
     if !path.exists() {
+        // Locked BitLocker volumes (e.g. `E:\`) fail `GetFileAttributesW` with FVE_E_LOCKED_VOLUME,
+        // so still accept mounted drive roots to let Velo prompt for BitLocker unlock.
+        if cleaned.len() == 3
+            && cleaned.as_bytes()[0].is_ascii_alphabetic()
+            && cleaned.as_bytes()[1] == b':'
+            && cleaned.as_bytes()[2] == b'\\'
+            && crate::win::drives::is_logical_drive_present(&cleaned)
+        {
+            return Some(LaunchTarget {
+                dir: path,
+                select: None,
+            });
+        }
         return None;
     }
     if path.is_dir() && !force_select {
@@ -194,7 +214,11 @@ pub fn try_forward_to_existing_instance(target: &LaunchTarget) -> bool {
     let class_w = to_wide_null(IPC_CLASS_NAME);
     let title_w = to_wide_null(IPC_WINDOW_NAME);
     unsafe {
-        let ipc_hwnd = FindWindowExW(HWND_MESSAGE, null_mut(), class_w.as_ptr(), title_w.as_ptr());
+        let mut ipc_hwnd =
+            FindWindowExW(null_mut(), null_mut(), class_w.as_ptr(), title_w.as_ptr());
+        if ipc_hwnd.is_null() {
+            ipc_hwnd = FindWindowExW(HWND_MESSAGE, null_mut(), class_w.as_ptr(), title_w.as_ptr());
+        }
         if ipc_hwnd.is_null() {
             return false;
         }
@@ -307,7 +331,9 @@ unsafe fn apply_hotkey(ipc_hwnd: HWND, state: &mut IpcWindowState, preset: Globa
     } else {
         true
     };
-    let _ = state.tx.send(SystemIpcEvent::HotkeyUpdated { preset, registered });
+    let _ = state
+        .tx
+        .send(SystemIpcEvent::HotkeyUpdated { preset, registered });
     state.ctx.request_repaint();
 }
 
@@ -348,6 +374,19 @@ unsafe extern "system" fn ipc_wnd_proc(
                 }
             }
             return 0;
+        }
+        WM_DEVICECHANGE => {
+            if !ptr.is_null()
+                && matches!(
+                    wparam,
+                    DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED
+                )
+            {
+                let st = &*ptr;
+                let _ = st.tx.send(SystemIpcEvent::DrivesChanged);
+                st.ctx.request_repaint();
+            }
+            return 1;
         }
         WM_VELO_UPDATE_HOTKEY => {
             if !ptr.is_null() {
@@ -457,16 +496,18 @@ impl HotkeyIpcHost {
                 };
                 let _ = RegisterClassW(&wc);
 
+                // Hidden top-level tool window (never shown, 0x0) so Windows delivers broadcast
+                // `WM_DEVICECHANGE` USB plug/unplug/BitLocker events in addition to WM_HOTKEY/WM_COPYDATA.
                 let hwnd = CreateWindowExW(
-                    0,
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     class_w.as_ptr(),
                     title_w.as_ptr(),
+                    WS_OVERLAPPED,
                     0,
                     0,
                     0,
                     0,
-                    0,
-                    HWND_MESSAGE,
+                    null_mut(),
                     null_mut(),
                     hinst,
                     null(),

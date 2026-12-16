@@ -94,9 +94,8 @@ pub fn show_sidebar(
                 let (rect, resp) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
 
-                let drop_hover = drag.active
-                    && ui.rect_contains_pointer(rect)
-                    && !drag.contains_path(&fav_path);
+                let drop_hover =
+                    drag.active && ui.rect_contains_pointer(rect) && !drag.contains_path(&fav_path);
 
                 let bg = if drop_hover || is_current {
                     pal.accent_soft
@@ -229,14 +228,20 @@ pub fn show_sidebar(
             for drive in drives {
                 let drive_path = PathBuf::from(&drive.root);
                 let is_active_drive = cur_dir_upper.starts_with(&drive.root.to_ascii_uppercase());
+                let is_locked = drive.bitlocker_locked;
 
-                let card_height = if drive.total_bytes > 0 { 52.0 } else { 30.0 };
+                let card_height = if drive.total_bytes > 0 || is_locked {
+                    52.0
+                } else {
+                    30.0
+                };
                 let (rect, resp) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), card_height),
                     Sense::click(),
                 );
 
-                let (bg, border) = if drag.active
+                let (bg, border) = if !is_locked
+                    && drag.active
                     && ui.rect_contains_pointer(rect)
                     && !drag.contains_path(&drive_path)
                 {
@@ -289,8 +294,14 @@ pub fn show_sidebar(
                 paint_ui_icon(
                     ui.painter(),
                     icon_rect,
-                    UiIcon::Drive,
-                    if is_active_drive {
+                    if is_locked {
+                        UiIcon::Lock
+                    } else {
+                        UiIcon::Drive
+                    },
+                    if is_locked {
+                        pal.warning
+                    } else if is_active_drive {
                         pal.accent
                     } else {
                         pal.text_secondary
@@ -309,7 +320,19 @@ pub fn show_sidebar(
                     pal.text_primary,
                 );
 
-                if drive.total_bytes > 0 {
+                if is_locked {
+                    let hint_rect = Rect::from_min_max(
+                        Pos2::new(rect.left() + 9.0, rect.top() + 28.0),
+                        Pos2::new(rect.right() - 8.0, rect.bottom() - 4.0),
+                    );
+                    ui.painter().with_clip_rect(hint_rect).text(
+                        Pos2::new(hint_rect.left(), hint_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        t.bitlocker_locked_hint,
+                        FontId::proportional(10.5),
+                        pal.warning,
+                    );
+                } else if drive.total_bytes > 0 {
                     let frac = drive.used_fraction().clamp(0.0, 1.0);
                     let bar_rect = Rect::from_min_size(
                         rect.min + Vec2::new(9.0, 28.0),
@@ -347,34 +370,61 @@ pub fn show_sidebar(
                 }
 
                 if resp.clicked() {
-                    actions.push(AppAction::Navigate {
-                        pane: active_pane,
-                        path: drive_path.clone(),
-                        select_item: None,
-                    });
+                    if is_locked {
+                        actions.push(AppAction::UnlockBitLockerDrive {
+                            pane: active_pane,
+                            root: drive.root.clone(),
+                        });
+                    } else {
+                        actions.push(AppAction::Navigate {
+                            pane: active_pane,
+                            path: drive_path.clone(),
+                            select_item: None,
+                        });
+                    }
                 } else if resp.middle_clicked() {
-                    actions.push(AppAction::NewTab {
-                        pane: active_pane,
-                        path: Some(drive_path.clone()),
-                    });
+                    if is_locked {
+                        actions.push(AppAction::UnlockBitLockerDrive {
+                            pane: active_pane,
+                            root: drive.root.clone(),
+                        });
+                    } else {
+                        actions.push(AppAction::NewTab {
+                            pane: active_pane,
+                            path: Some(drive_path.clone()),
+                        });
+                    }
                 }
 
                 let eject_root = drive.root.clone();
                 let is_removable = drive.is_removable;
                 resp.context_menu(|ui| {
-                    if ui.button(t.open_in_new_tab).clicked() {
-                        actions.push(AppAction::NewTab {
-                            pane: active_pane,
-                            path: Some(drive_path.clone()),
-                        });
-                        ui.close_menu();
-                    }
-                    if dual_pane && ui.button(t.ctx_open_other_pane).clicked() {
-                        actions.push(AppAction::OpenInOtherPane(drive_path.clone()));
-                        ui.close_menu();
+                    if is_locked {
+                        if ui.button(t.ctx_unlock_bitlocker).clicked() {
+                            actions.push(AppAction::UnlockBitLockerDrive {
+                                pane: active_pane,
+                                root: eject_root.clone(),
+                            });
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                    } else {
+                        if ui.button(t.open_in_new_tab).clicked() {
+                            actions.push(AppAction::NewTab {
+                                pane: active_pane,
+                                path: Some(drive_path.clone()),
+                            });
+                            ui.close_menu();
+                        }
+                        if dual_pane && ui.button(t.ctx_open_other_pane).clicked() {
+                            actions.push(AppAction::OpenInOtherPane(drive_path.clone()));
+                            ui.close_menu();
+                        }
                     }
                     if is_removable {
-                        ui.separator();
+                        if !is_locked {
+                            ui.separator();
+                        }
                         if ui.button(t.ctx_eject_drive).clicked() {
                             actions.push(AppAction::EjectDrive(eject_root.clone()));
                             ui.close_menu();
@@ -415,8 +465,11 @@ pub fn show_sidebar(
                         .rect_filled(rect, CornerRadius::same(5), pal.row_hover);
                 }
 
-                ui.painter()
-                    .circle_filled(Pos2::new(rect.left() + 12.0, rect.center().y), 4.5, dot);
+                ui.painter().circle_filled(
+                    Pos2::new(rect.left() + 12.0, rect.center().y),
+                    4.5,
+                    dot,
+                );
                 ui.painter().text(
                     Pos2::new(rect.left() + 26.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,

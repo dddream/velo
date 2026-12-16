@@ -422,10 +422,8 @@ fn decode_wic_rgba_inner(
         }
 
         let mut conv_raw: *mut IWICFormatConverter = null_mut();
-        let hr = ((*(*factory.as_ptr()).vtbl).create_format_converter)(
-            factory.as_ptr(),
-            &mut conv_raw,
-        );
+        let hr =
+            ((*(*factory.as_ptr()).vtbl).create_format_converter)(factory.as_ptr(), &mut conv_raw);
         if !succeeded(hr) || conv_raw.is_null() {
             return None;
         }
@@ -528,13 +526,16 @@ mod tests {
 
         // Valid 28-byte 1x1 lossless VP8L WebP
         let webp_bytes: [u8; 28] = [
-            b'R', b'I', b'F', b'F', 20, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'L',
-            8, 0, 0, 0, 0x2F, 0x00, 0x00, 0x00, 0x00, 0x88, 0x88, 0x08,
+            b'R', b'I', b'F', b'F', 20, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'L', 8,
+            0, 0, 0, 0x2F, 0x00, 0x00, 0x00, 0x00, 0x88, 0x88, 0x08,
         ];
         std::fs::write(&webp_path, webp_bytes).unwrap();
 
         let res = decode_thumbnail_wic(&webp_path, 256);
-        println!("WIC WebP decode result: {:?}", res.as_ref().map(|(w, h, _)| (*w, *h)));
+        println!(
+            "WIC WebP decode result: {:?}",
+            res.as_ref().map(|(w, h, _)| (*w, *h))
+        );
         // On Windows 10/11 with WebP Image Extension installed, this returns Some((1, 1, _))
         if let Some((w, h, rgba)) = res {
             assert_eq!((w, h), (1, 1));

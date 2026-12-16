@@ -493,9 +493,6 @@ mod tests {
     #[test]
     fn test_portable_config_path_uses_velo_toml() {
         let p = portable_config_path();
-        assert_eq!(
-            p.file_name().and_then(|n| n.to_str()),
-            Some("velo.toml")
-        );
+        assert_eq!(p.file_name().and_then(|n| n.to_str()), Some("velo.toml"));
     }
 }

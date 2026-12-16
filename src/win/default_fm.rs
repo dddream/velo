@@ -19,7 +19,12 @@ const SHCNF_IDLIST: u32 = 0x0000;
 
 #[link(name = "shell32")]
 extern "system" {
-    fn SHChangeNotify(w_event_id: i32, u_flags: u32, dw_item1: *const c_void, dw_item2: *const c_void);
+    fn SHChangeNotify(
+        w_event_id: i32,
+        u_flags: u32,
+        dw_item1: *const c_void,
+        dw_item2: *const c_void,
+    );
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

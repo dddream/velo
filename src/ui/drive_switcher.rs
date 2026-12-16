@@ -1,5 +1,6 @@
 use crate::i18n::Strings;
 use crate::model::{format_size, DriveInfo, PaneId};
+use crate::ui::icons::{paint_ui_icon, UiIcon};
 use crate::ui::theme::Palette;
 use crate::ui::AppAction;
 use eframe::egui::{
@@ -216,9 +217,7 @@ pub fn show_drive_switcher(
                             Sense::click(),
                         );
 
-                        if resp.hovered()
-                            && ui.input(|i| i.pointer.delta() != Vec2::ZERO)
-                        {
+                        if resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
                             state.selected_idx = idx;
                         }
 
@@ -299,10 +298,24 @@ pub fn show_drive_switcher(
                             },
                         );
 
-                        // Free / Total right-aligned
-                        if drv.total_bytes > 0 {
+                        // Free / Total right-aligned, or BitLocker Locked status
+                        if drv.bitlocker_locked {
+                            let lock_rect = Rect::from_min_size(
+                                Pos2::new(info_left, rect.bottom() - 21.0),
+                                Vec2::splat(13.0),
+                            );
+                            paint_ui_icon(painter, lock_rect, UiIcon::Lock, pal.warning);
+                            painter.text(
+                                Pos2::new(lock_rect.right() + 6.0, lock_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                t.bitlocker_locked_hint,
+                                FontId::proportional(11.0),
+                                pal.warning,
+                            );
+                        } else if drv.total_bytes > 0 {
                             let used = drv.total_bytes.saturating_sub(drv.free_bytes);
-                            let ratio = (used as f64 / drv.total_bytes as f64).clamp(0.0, 1.0) as f32;
+                            let ratio =
+                                (used as f64 / drv.total_bytes as f64).clamp(0.0, 1.0) as f32;
 
                             painter.text(
                                 Pos2::new(rect.right() - 12.0, title_y),
@@ -351,7 +364,12 @@ pub fn show_drive_switcher(
 
     if let Some((idx, open_new_tab)) = chosen {
         if let Some(drv) = drives.get(idx) {
-            if open_new_tab {
+            if drv.bitlocker_locked {
+                actions.push(AppAction::UnlockBitLockerDrive {
+                    pane: active_pane,
+                    root: drv.root.clone(),
+                });
+            } else if open_new_tab {
                 actions.push(AppAction::NewTab {
                     pane: active_pane,
                     path: Some(PathBuf::from(&drv.root)),

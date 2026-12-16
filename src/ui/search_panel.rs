@@ -127,7 +127,8 @@ impl SearchPanelState {
                         self.elapsed_ms = elapsed_ms;
                         self.truncated = truncated;
                         self.is_searching = false;
-                        self.hits.sort_unstable_by_key(|a| std::cmp::Reverse(a.score));
+                        self.hits
+                            .sort_unstable_by_key(|a| std::cmp::Reverse(a.score));
                     }
                 }
             }
@@ -196,8 +197,10 @@ pub fn show_search_panel(
                         if state.is_searching {
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new(t.search_stop).color(pal.danger))
-                                        .min_size(egui::vec2(76.0, 26.0)),
+                                    egui::Button::new(
+                                        RichText::new(t.search_stop).color(pal.danger),
+                                    )
+                                    .min_size(egui::vec2(76.0, 26.0)),
                                 )
                                 .clicked()
                             {
@@ -239,7 +242,12 @@ pub fn show_search_panel(
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let status = if state.is_searching {
-                    format!("{} {} / {}", t.scanning, state.scanned_count, state.hits.len())
+                    format!(
+                        "{} {} / {}",
+                        t.scanning,
+                        state.scanned_count,
+                        state.hits.len()
+                    )
                 } else {
                     let trunc = if state.truncated { " (5,000+)" } else { "" };
                     format!(

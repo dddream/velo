@@ -10,12 +10,7 @@ pub enum Language {
 }
 
 impl Language {
-    pub const ALL: [Language; 4] = [
-        Language::ZhTw,
-        Language::En,
-        Language::ZhCn,
-        Language::Ja,
-    ];
+    pub const ALL: [Language; 4] = [Language::ZhTw, Language::En, Language::ZhCn, Language::Ja];
 
     pub fn native_name(self) -> &'static str {
         match self {
@@ -92,6 +87,7 @@ pub struct Strings {
     pub diff_right_only: &'static str,
     pub diff_modified: &'static str,
     pub diff_identical: &'static str,
+    pub diff_uncompared: &'static str,
     pub diff_only_toggle: &'static str,
     pub diff_copy_l2r: &'static str,
     pub diff_copy_r2l: &'static str,
@@ -376,6 +372,14 @@ pub struct Strings {
     pub media_start_convert: &'static str,
     pub hk_power_quicklook: &'static str,
     pub hk_search_dedup: &'static str,
+    // BitLocker USB / encrypted drive support
+    pub bitlocker_locked_hint: &'static str,
+    pub ctx_unlock_bitlocker: &'static str,
+    pub bitlocker_pane_title: &'static str,
+    pub bitlocker_pane_desc: &'static str,
+    pub bitlocker_unlock_btn: &'static str,
+    pub toast_bitlocker_prompt: &'static str,
+    pub toast_bitlocker_unlocked: &'static str,
 }
 
 pub fn strings(lang: Language) -> &'static Strings {
@@ -445,6 +449,7 @@ static ZH_TW: Strings = Strings {
     diff_right_only: "右獨有",
     diff_modified: "差異",
     diff_identical: "相同",
+    diff_uncompared: "未比對子目錄",
     diff_only_toggle: "僅顯示差異",
     diff_copy_l2r: "複製 左→右",
     diff_copy_r2l: "複製 右→左",
@@ -717,6 +722,13 @@ static ZH_TW: Strings = Strings {
     media_start_convert: "開始轉換",
     hk_power_quicklook: "瞬時快覽（圖／3D／文字）",
     hk_search_dedup: "重複檔案清理",
+    bitlocker_locked_hint: "BitLocker 已鎖定 · 點擊解鎖",
+    ctx_unlock_bitlocker: "解鎖 BitLocker 磁碟機…",
+    bitlocker_pane_title: "此磁碟機受 BitLocker 加密保護",
+    bitlocker_pane_desc: "請使用 Windows 原生 BitLocker 解鎖視窗輸入密碼或復原金鑰，解鎖後 Velo 將自動開啟。",
+    bitlocker_unlock_btn: "解鎖磁碟機 (BitLocker)",
+    toast_bitlocker_prompt: "已開啟 BitLocker 解鎖視窗，完成後將自動開啟",
+    toast_bitlocker_unlocked: "BitLocker 磁碟機已解鎖",
 };
 
 static EN: Strings = Strings {
@@ -777,6 +789,7 @@ static EN: Strings = Strings {
     diff_right_only: "Right only",
     diff_modified: "Changed",
     diff_identical: "Same",
+    diff_uncompared: "Folders not compared",
     diff_only_toggle: "Differences only",
     diff_copy_l2r: "Copy L → R",
     diff_copy_r2l: "Copy R → L",
@@ -1049,6 +1062,13 @@ static EN: Strings = Strings {
     media_start_convert: "Convert",
     hk_power_quicklook: "Quick Look (Img / 3D / Text)",
     hk_search_dedup: "Duplicate File Finder",
+    bitlocker_locked_hint: "BitLocker Locked · Click to unlock",
+    ctx_unlock_bitlocker: "Unlock BitLocker Drive…",
+    bitlocker_pane_title: "This drive is locked by BitLocker",
+    bitlocker_pane_desc: "Enter your password or recovery key in the native Windows BitLocker dialog — Velo will open it automatically once unlocked.",
+    bitlocker_unlock_btn: "Unlock Drive (BitLocker)",
+    toast_bitlocker_prompt: "Opened BitLocker unlock prompt — will open automatically once unlocked",
+    toast_bitlocker_unlocked: "BitLocker drive unlocked",
 };
 
 static ZH_CN: Strings = Strings {
@@ -1109,6 +1129,7 @@ static ZH_CN: Strings = Strings {
     diff_right_only: "右独有",
     diff_modified: "差异",
     diff_identical: "相同",
+    diff_uncompared: "未比较子目录",
     diff_only_toggle: "仅显示差异",
     diff_copy_l2r: "复制 左→右",
     diff_copy_r2l: "复制 右→左",
@@ -1381,6 +1402,13 @@ static ZH_CN: Strings = Strings {
     media_start_convert: "开始转换",
     hk_power_quicklook: "瞬时快览（图／3D／文本）",
     hk_search_dedup: "重复文件清理",
+    bitlocker_locked_hint: "BitLocker 已锁定 · 点击解锁",
+    ctx_unlock_bitlocker: "解锁 BitLocker 驱动器…",
+    bitlocker_pane_title: "此驱动器受 BitLocker 加密保护",
+    bitlocker_pane_desc: "请在 Windows 原生 BitLocker 窗口中输入密码或恢复密钥，解锁后 Velo 将自动打开。",
+    bitlocker_unlock_btn: "解锁驱动器 (BitLocker)",
+    toast_bitlocker_prompt: "已打开 BitLocker 解锁窗口，完成后将自动打开",
+    toast_bitlocker_unlocked: "BitLocker 驱动器已解锁",
 };
 
 static JA: Strings = Strings {
@@ -1441,6 +1469,7 @@ static JA: Strings = Strings {
     diff_right_only: "右のみ",
     diff_modified: "差異",
     diff_identical: "一致",
+    diff_uncompared: "未比較のフォルダー",
     diff_only_toggle: "差分のみ表示",
     diff_copy_l2r: "左→右 コピー",
     diff_copy_r2l: "右→左 コピー",
@@ -1713,4 +1742,11 @@ static JA: Strings = Strings {
     media_start_convert: "変換開始",
     hk_power_quicklook: "クイックルック (画像/3D/文字)",
     hk_search_dedup: "重複ファイル検索",
+    bitlocker_locked_hint: "BitLocker ロック中 · クリックで解除",
+    ctx_unlock_bitlocker: "BitLocker ドライブのロック解除…",
+    bitlocker_pane_title: "このドライブは BitLocker でロックされています",
+    bitlocker_pane_desc: "Windows の BitLocker ロック解除画面でパスワードまたは回復キーを入力すると、解除後に自動で開きます。",
+    bitlocker_unlock_btn: "ドライブのロックを解除 (BitLocker)",
+    toast_bitlocker_prompt: "BitLocker ロック解除画面を開きました（解除後に自動で開きます）",
+    toast_bitlocker_unlocked: "BitLocker ドライブのロックを解除しました",
 };

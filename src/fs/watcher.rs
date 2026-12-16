@@ -1,6 +1,7 @@
 use crate::win::to_long_win_path;
 use crossbeam_channel::Sender;
 use eframe::egui;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,10 +18,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 #[derive(Debug, Clone)]
 pub struct WatchEvent {
@@ -28,12 +29,11 @@ pub struct WatchEvent {
 }
 
 /// Handle to a running overlapped `ReadDirectoryChangesW` watcher.
-/// Dropping signals its Win32 cancel event, joins the worker thread so `dir_handle` is
-/// guaranteed closed before `drop()` returns (preventing folder-in-use / USB eject races),
-/// and closes `cancel_event` exactly once.
+/// The worker owns a reference to the cancellation event so ordinary navigation
+/// never has to join a thread blocked in CreateFileW on a disconnected share.
 pub struct DirWatcher {
     stop_flag: Arc<AtomicBool>,
-    cancel_event_raw: usize, // HANDLE stored as usize so struct is Send
+    cancel_event: Arc<OwnedHandle>,
     watched_dir: PathBuf,
     join: Option<JoinHandle<()>>,
 }
@@ -47,23 +47,27 @@ impl DirWatcher {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop_flag);
         let thread_dir = dir.clone();
-        let cancel_raw = cancel_event as usize;
+        // CreateEventW returned a fresh non-null handle. Arc closes it exactly
+        // once, after both the UI and watcher have finished using it.
+        let cancel_event = Arc::new(unsafe { OwnedHandle::from_raw_handle(cancel_event) });
+        let worker_event = Arc::clone(&cancel_event);
 
-        let join = match std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("velo-dir-watcher".to_string())
             .spawn(move || {
-                watch_loop(thread_dir, cancel_raw as HANDLE, thread_stop, tx, ctx);
-            }) {
-            Ok(h) => h,
-            Err(_) => {
-                unsafe { CloseHandle(cancel_event) };
-                return None;
-            }
-        };
+                watch_loop(
+                    thread_dir,
+                    worker_event.as_raw_handle(),
+                    thread_stop,
+                    tx,
+                    ctx,
+                );
+            })
+            .ok()?;
 
         Some(Self {
             stop_flag,
-            cancel_event_raw: cancel_raw,
+            cancel_event,
             watched_dir: dir,
             join: Some(join),
         })
@@ -73,10 +77,24 @@ impl DirWatcher {
         &self.watched_dir
     }
 
-    pub fn stop(&self) {
+    pub fn is_running(&self) -> bool {
+        self.join
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
+    }
+
+    /// Explicitly wait before an eject or an operation requiring a closed handle.
+    pub fn stop_and_join(mut self) {
+        self.stop();
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn stop(&self) {
         if !self.stop_flag.swap(true, Ordering::SeqCst) {
             unsafe {
-                SetEvent(self.cancel_event_raw as HANDLE);
+                SetEvent(self.cancel_event.as_raw_handle());
             }
         }
     }
@@ -85,15 +103,6 @@ impl DirWatcher {
 impl Drop for DirWatcher {
     fn drop(&mut self) {
         self.stop();
-        if let Some(handle) = self.join.take() {
-            let _ = handle.join();
-        }
-        if self.cancel_event_raw != 0 {
-            unsafe {
-                CloseHandle(self.cancel_event_raw as HANDLE);
-            }
-            self.cancel_event_raw = 0;
-        }
     }
 }
 
@@ -104,6 +113,9 @@ fn watch_loop(
     tx: Sender<WatchEvent>,
     ctx: egui::Context,
 ) {
+    if stop_flag.load(Ordering::Acquire) {
+        return;
+    }
     let dir_w = to_long_win_path(&dir);
     let dir_handle = unsafe {
         CreateFileW(

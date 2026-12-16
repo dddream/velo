@@ -452,8 +452,11 @@ pub fn show_command_palette(
                             rect.min + egui::vec2(8.0, 9.0),
                             egui::vec2(42.0, 18.0),
                         );
-                        ui.painter()
-                            .rect_filled(badge_rect, CornerRadius::same(4), pal.accent_soft);
+                        ui.painter().rect_filled(
+                            badge_rect,
+                            CornerRadius::same(4),
+                            pal.accent_soft,
+                        );
                         ui.painter().text(
                             badge_rect.center(),
                             egui::Align2::CENTER_CENTER,

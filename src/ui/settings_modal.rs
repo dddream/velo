@@ -61,310 +61,328 @@ pub fn show_settings_modal(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
 
-            // 1. Language selector
-            ui.label(
-                RichText::new(t.settings_language)
-                    .strong()
-                    .size(13.0)
-                    .color(pal.text_primary),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for lang in Language::ALL {
-                    let selected = lang == current_lang;
-                    let btn = egui::Button::new(
-                        RichText::new(lang.native_name())
-                            .color(if selected { pal.accent } else { pal.text_primary })
-                            .size(12.5),
-                    )
-                    .fill(if selected {
-                        pal.accent_soft
-                    } else {
-                        pal.bg_sidebar
-                    })
-                    .stroke(Stroke::new(
-                        if selected { 1.3_f32 } else { 1.0_f32 },
-                        if selected { pal.accent } else { pal.border },
-                    ))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(egui::vec2(108.0, 30.0));
-                    if ui.add(btn).clicked() && !selected {
-                        actions.push(AppAction::SetLanguage(lang));
-                    }
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.separator();
-
-            // 2. 6 Curated Color-Swatch Theme Cards (inspired by Superfile)
-            ui.label(
-                RichText::new(t.settings_appearance)
-                    .strong()
-                    .size(13.0)
-                    .color(pal.text_primary),
-            );
-            egui::Grid::new("theme_cards_grid")
-                .num_columns(3)
-                .spacing([8.0, 8.0])
-                .show(ui, |ui| {
-                    for (i, mode) in ThemeMode::ALL.iter().enumerate() {
-                        let selected = *mode == current_theme;
-                        let preview_pal = Palette::for_mode(*mode);
-                        let swatch = preview_pal.swatch();
-
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(148.0, 46.0), Sense::click());
-                        let fill = if selected {
-                            pal.accent_soft
-                        } else if resp.hovered() {
-                            pal.row_hover
-                        } else {
-                            pal.bg_sidebar
-                        };
-                        let border = if selected { pal.accent } else { pal.border };
-                        ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(7),
-                            Stroke::new(if selected { 1.5_f32 } else { 1.0_f32 }, border),
-                            StrokeKind::Inside,
-                        );
-
-                        // 3 miniature theme color dots
-                        for (j, c) in swatch.iter().enumerate() {
-                            let cx = rect.left() + 14.0 + (j as f32) * 14.0;
-                            let cy = rect.top() + 15.0;
-                            ui.painter().circle_filled(Pos2::new(cx, cy), 4.8, *c);
-                            ui.painter().circle_stroke(
-                                Pos2::new(cx, cy),
-                                4.8,
-                                Stroke::new(0.8_f32, pal.border),
-                            );
-                        }
-
-                        ui.painter().text(
-                            Pos2::new(rect.left() + 10.0, rect.bottom() - 12.0),
-                            egui::Align2::LEFT_CENTER,
-                            mode.display_name(),
-                            FontId::proportional(11.5),
-                            if selected {
-                                pal.accent
-                            } else {
-                                pal.text_primary
-                            },
-                        );
-
-                        if resp.clicked() && !selected {
-                            actions.push(AppAction::SetTheme(*mode));
-                        }
-
-                        if (i + 1) % 3 == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
-
-            ui.add_space(4.0);
-            ui.separator();
-
-            // 3. View Mode selector (Ctrl+1..4)
-            ui.label(
-                RichText::new(t.view_menu)
-                    .strong()
-                    .size(13.0)
-                    .color(pal.text_primary),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let view_opts = [
-                    (ViewMode::Details, t.view_details, "Ctrl+1"),
-                    (ViewMode::CompactList, t.view_list, "Ctrl+2"),
-                    (ViewMode::MediumThumbs, t.view_medium, "Ctrl+3"),
-                    (ViewMode::LargeThumbs, t.view_large, "Ctrl+4"),
-                ];
-                for (vm, lbl, sc) in view_opts {
-                    let selected = vm == current_view;
-                    let btn = egui::Button::new(
-                        RichText::new(format!("{} ({})", lbl, sc))
-                            .color(if selected { pal.accent } else { pal.text_primary })
-                            .size(11.5),
-                    )
-                    .fill(if selected {
-                        pal.accent_soft
-                    } else {
-                        pal.bg_sidebar
-                    })
-                    .stroke(Stroke::new(
-                        if selected { 1.3_f32 } else { 1.0_f32 },
-                        if selected { pal.accent } else { pal.border },
-                    ))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(egui::vec2(108.0, 28.0));
-                    if ui.add(btn).clicked() && !selected {
-                        actions.push(AppAction::SetViewMode(vm));
-                    }
-                }
-            });
-
-            ui.add_space(4.0);
-            ui.separator();
-
-            // 4. Browsing behavior checkboxes
-            ui.label(
-                RichText::new(t.settings_behavior)
-                    .strong()
-                    .size(13.0)
-                    .color(pal.text_primary),
-            );
-
-            let mut sh = show_hidden;
-            if ui.checkbox(&mut sh, t.settings_show_hidden).changed() {
-                actions.push(AppAction::ToggleShowHidden);
-            }
-
-            let mut df = dirs_first;
-            if ui.checkbox(&mut df, t.settings_dirs_first).changed() {
-                actions.push(AppAction::ToggleDirsFirst);
-            }
-
-            let mut dp = dual_pane;
-            if ui.checkbox(&mut dp, t.settings_dual_pane).changed() {
-                actions.push(AppAction::ToggleDualPane);
-            }
-
-            ui.add_space(4.0);
-            ui.separator();
-
-            // 5. System Integration (Global Summon Hotkey + Windows Default File Manager)
-            ui.label(
-                RichText::new(t.settings_system)
-                    .strong()
-                    .size(13.0)
-                    .color(pal.text_primary),
-            );
-
-            ui.label(
-                RichText::new(t.settings_global_hotkey)
-                    .size(11.5)
-                    .color(pal.text_secondary),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for preset in GlobalHotkeyPreset::ALL {
-                    let selected = preset == global_hotkey;
-                    let label = preset.shortcut_label().unwrap_or(t.settings_hotkey_off);
-                    let btn = egui::Button::new(
-                        RichText::new(label)
-                            .monospace()
-                            .color(if selected { pal.accent } else { pal.text_primary })
-                            .size(11.5),
-                    )
-                    .fill(if selected {
-                        pal.accent_soft
-                    } else {
-                        pal.bg_sidebar
-                    })
-                    .stroke(Stroke::new(
-                        if selected { 1.3_f32 } else { 1.0_f32 },
-                        if selected { pal.accent } else { pal.border },
-                    ))
-                    .corner_radius(CornerRadius::same(6))
-                    .min_size(egui::vec2(82.0, 26.0));
-                    if ui.add(btn).clicked() && !selected {
-                        actions.push(AppAction::SetGlobalHotkey(preset));
-                    }
-                }
-            });
-            if hotkey_conflict {
-                ui.label(
-                    RichText::new(t.settings_hotkey_conflict)
-                        .size(11.0)
-                        .color(pal.danger),
-                );
-            }
-
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(t.settings_default_fm)
-                    .strong()
-                    .size(12.0)
-                    .color(pal.text_primary),
-            );
-            ui.label(
-                RichText::new(t.settings_default_fm_desc)
-                    .size(11.0)
-                    .color(pal.text_muted),
-            );
-
-            let (status_text, status_color) = match default_fm_status {
-                DefaultFmStatus::EnabledCurrentExe => (t.settings_default_fm_on, pal.success),
-                DefaultFmStatus::EnabledOtherExe(_) => (t.settings_default_fm_moved, pal.warning),
-                DefaultFmStatus::Disabled => (t.settings_default_fm_off, pal.text_secondary),
-            };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(status_text).size(11.5).color(status_color));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    match default_fm_status {
-                        DefaultFmStatus::EnabledCurrentExe => {
-                            if ui.button(t.settings_btn_restore_explorer).clicked() {
-                                actions.push(AppAction::SetDefaultFileManager(false));
-                            }
-                        }
-                        DefaultFmStatus::EnabledOtherExe(_) => {
-                            if ui.button(t.settings_btn_restore_explorer).clicked() {
-                                actions.push(AppAction::SetDefaultFileManager(false));
-                            }
-                            if ui
-                                .button(
-                                    RichText::new(t.settings_btn_update_default)
-                                        .strong()
-                                        .color(pal.accent),
-                                )
-                                .clicked()
-                            {
-                                actions.push(AppAction::SetDefaultFileManager(true));
-                            }
-                        }
-                        DefaultFmStatus::Disabled => {
-                            if ui
-                                .button(
-                                    RichText::new(t.settings_btn_set_default)
-                                        .strong()
-                                        .color(pal.accent),
-                                )
-                                .clicked()
-                            {
-                                actions.push(AppAction::SetDefaultFileManager(true));
-                            }
-                        }
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.separator();
-
-            // 6. Portable config path
-            ui.label(
-                RichText::new(t.settings_portable)
-                    .strong()
-                    .size(12.0)
-                    .color(pal.text_secondary),
-            );
-            egui::Frame::new()
-                .fill(pal.bg_input)
-                .stroke(Stroke::new(1.0_f32, pal.border_subtle))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
+                    // 1. Language selector
                     ui.label(
-                        RichText::new(config_path.to_string_lossy())
-                            .monospace()
-                            .size(11.0)
+                        RichText::new(t.settings_language)
+                            .strong()
+                            .size(13.0)
+                            .color(pal.text_primary),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for lang in Language::ALL {
+                            let selected = lang == current_lang;
+                            let btn = egui::Button::new(
+                                RichText::new(lang.native_name())
+                                    .color(if selected {
+                                        pal.accent
+                                    } else {
+                                        pal.text_primary
+                                    })
+                                    .size(12.5),
+                            )
+                            .fill(if selected {
+                                pal.accent_soft
+                            } else {
+                                pal.bg_sidebar
+                            })
+                            .stroke(Stroke::new(
+                                if selected { 1.3_f32 } else { 1.0_f32 },
+                                if selected { pal.accent } else { pal.border },
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(egui::vec2(108.0, 30.0));
+                            if ui.add(btn).clicked() && !selected {
+                                actions.push(AppAction::SetLanguage(lang));
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.separator();
+
+                    // 2. 6 Curated Color-Swatch Theme Cards (inspired by Superfile)
+                    ui.label(
+                        RichText::new(t.settings_appearance)
+                            .strong()
+                            .size(13.0)
+                            .color(pal.text_primary),
+                    );
+                    egui::Grid::new("theme_cards_grid")
+                        .num_columns(3)
+                        .spacing([8.0, 8.0])
+                        .show(ui, |ui| {
+                            for (i, mode) in ThemeMode::ALL.iter().enumerate() {
+                                let selected = *mode == current_theme;
+                                let preview_pal = Palette::for_mode(*mode);
+                                let swatch = preview_pal.swatch();
+
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(148.0, 46.0), Sense::click());
+                                let fill = if selected {
+                                    pal.accent_soft
+                                } else if resp.hovered() {
+                                    pal.row_hover
+                                } else {
+                                    pal.bg_sidebar
+                                };
+                                let border = if selected { pal.accent } else { pal.border };
+                                ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(7),
+                                    Stroke::new(if selected { 1.5_f32 } else { 1.0_f32 }, border),
+                                    StrokeKind::Inside,
+                                );
+
+                                // 3 miniature theme color dots
+                                for (j, c) in swatch.iter().enumerate() {
+                                    let cx = rect.left() + 14.0 + (j as f32) * 14.0;
+                                    let cy = rect.top() + 15.0;
+                                    ui.painter().circle_filled(Pos2::new(cx, cy), 4.8, *c);
+                                    ui.painter().circle_stroke(
+                                        Pos2::new(cx, cy),
+                                        4.8,
+                                        Stroke::new(0.8_f32, pal.border),
+                                    );
+                                }
+
+                                ui.painter().text(
+                                    Pos2::new(rect.left() + 10.0, rect.bottom() - 12.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    mode.display_name(),
+                                    FontId::proportional(11.5),
+                                    if selected {
+                                        pal.accent
+                                    } else {
+                                        pal.text_primary
+                                    },
+                                );
+
+                                if resp.clicked() && !selected {
+                                    actions.push(AppAction::SetTheme(*mode));
+                                }
+
+                                if (i + 1) % 3 == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+
+                    ui.add_space(4.0);
+                    ui.separator();
+
+                    // 3. View Mode selector (Ctrl+1..4)
+                    ui.label(
+                        RichText::new(t.view_menu)
+                            .strong()
+                            .size(13.0)
+                            .color(pal.text_primary),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let view_opts = [
+                            (ViewMode::Details, t.view_details, "Ctrl+1"),
+                            (ViewMode::CompactList, t.view_list, "Ctrl+2"),
+                            (ViewMode::MediumThumbs, t.view_medium, "Ctrl+3"),
+                            (ViewMode::LargeThumbs, t.view_large, "Ctrl+4"),
+                        ];
+                        for (vm, lbl, sc) in view_opts {
+                            let selected = vm == current_view;
+                            let btn = egui::Button::new(
+                                RichText::new(format!("{} ({})", lbl, sc))
+                                    .color(if selected {
+                                        pal.accent
+                                    } else {
+                                        pal.text_primary
+                                    })
+                                    .size(11.5),
+                            )
+                            .fill(if selected {
+                                pal.accent_soft
+                            } else {
+                                pal.bg_sidebar
+                            })
+                            .stroke(Stroke::new(
+                                if selected { 1.3_f32 } else { 1.0_f32 },
+                                if selected { pal.accent } else { pal.border },
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(egui::vec2(108.0, 28.0));
+                            if ui.add(btn).clicked() && !selected {
+                                actions.push(AppAction::SetViewMode(vm));
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+                    ui.separator();
+
+                    // 4. Browsing behavior checkboxes
+                    ui.label(
+                        RichText::new(t.settings_behavior)
+                            .strong()
+                            .size(13.0)
+                            .color(pal.text_primary),
+                    );
+
+                    let mut sh = show_hidden;
+                    if ui.checkbox(&mut sh, t.settings_show_hidden).changed() {
+                        actions.push(AppAction::ToggleShowHidden);
+                    }
+
+                    let mut df = dirs_first;
+                    if ui.checkbox(&mut df, t.settings_dirs_first).changed() {
+                        actions.push(AppAction::ToggleDirsFirst);
+                    }
+
+                    let mut dp = dual_pane;
+                    if ui.checkbox(&mut dp, t.settings_dual_pane).changed() {
+                        actions.push(AppAction::ToggleDualPane);
+                    }
+
+                    ui.add_space(4.0);
+                    ui.separator();
+
+                    // 5. System Integration (Global Summon Hotkey + Windows Default File Manager)
+                    ui.label(
+                        RichText::new(t.settings_system)
+                            .strong()
+                            .size(13.0)
+                            .color(pal.text_primary),
+                    );
+
+                    ui.label(
+                        RichText::new(t.settings_global_hotkey)
+                            .size(11.5)
                             .color(pal.text_secondary),
                     );
-                });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for preset in GlobalHotkeyPreset::ALL {
+                            let selected = preset == global_hotkey;
+                            let label = preset.shortcut_label().unwrap_or(t.settings_hotkey_off);
+                            let btn = egui::Button::new(
+                                RichText::new(label)
+                                    .monospace()
+                                    .color(if selected {
+                                        pal.accent
+                                    } else {
+                                        pal.text_primary
+                                    })
+                                    .size(11.5),
+                            )
+                            .fill(if selected {
+                                pal.accent_soft
+                            } else {
+                                pal.bg_sidebar
+                            })
+                            .stroke(Stroke::new(
+                                if selected { 1.3_f32 } else { 1.0_f32 },
+                                if selected { pal.accent } else { pal.border },
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(egui::vec2(82.0, 26.0));
+                            if ui.add(btn).clicked() && !selected {
+                                actions.push(AppAction::SetGlobalHotkey(preset));
+                            }
+                        }
+                    });
+                    if hotkey_conflict {
+                        ui.label(
+                            RichText::new(t.settings_hotkey_conflict)
+                                .size(11.0)
+                                .color(pal.danger),
+                        );
+                    }
+
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(t.settings_default_fm)
+                            .strong()
+                            .size(12.0)
+                            .color(pal.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(t.settings_default_fm_desc)
+                            .size(11.0)
+                            .color(pal.text_muted),
+                    );
+
+                    let (status_text, status_color) = match default_fm_status {
+                        DefaultFmStatus::EnabledCurrentExe => {
+                            (t.settings_default_fm_on, pal.success)
+                        }
+                        DefaultFmStatus::EnabledOtherExe(_) => {
+                            (t.settings_default_fm_moved, pal.warning)
+                        }
+                        DefaultFmStatus::Disabled => {
+                            (t.settings_default_fm_off, pal.text_secondary)
+                        }
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(status_text).size(11.5).color(status_color));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            match default_fm_status {
+                                DefaultFmStatus::EnabledCurrentExe => {
+                                    if ui.button(t.settings_btn_restore_explorer).clicked() {
+                                        actions.push(AppAction::SetDefaultFileManager(false));
+                                    }
+                                }
+                                DefaultFmStatus::EnabledOtherExe(_) => {
+                                    if ui.button(t.settings_btn_restore_explorer).clicked() {
+                                        actions.push(AppAction::SetDefaultFileManager(false));
+                                    }
+                                    if ui
+                                        .button(
+                                            RichText::new(t.settings_btn_update_default)
+                                                .strong()
+                                                .color(pal.accent),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(AppAction::SetDefaultFileManager(true));
+                                    }
+                                }
+                                DefaultFmStatus::Disabled => {
+                                    if ui
+                                        .button(
+                                            RichText::new(t.settings_btn_set_default)
+                                                .strong()
+                                                .color(pal.accent),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(AppAction::SetDefaultFileManager(true));
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.separator();
+
+                    // 6. Portable config path
+                    ui.label(
+                        RichText::new(t.settings_portable)
+                            .strong()
+                            .size(12.0)
+                            .color(pal.text_secondary),
+                    );
+                    egui::Frame::new()
+                        .fill(pal.bg_input)
+                        .stroke(Stroke::new(1.0_f32, pal.border_subtle))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(config_path.to_string_lossy())
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(pal.text_secondary),
+                            );
+                        });
                 });
 
             ui.separator();

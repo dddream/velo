@@ -12,6 +12,7 @@ pub mod model3d;
 pub mod ops;
 pub mod scanner;
 pub mod search;
+pub(crate) mod staged_output;
 pub mod thumbnails;
 pub mod undo;
 pub mod view_worker;

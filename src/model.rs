@@ -118,13 +118,14 @@ impl FileKind {
             }
             "stl" | "obj" | "glb" | "gltf" | "ply" | "3mf" | "fbx" | "blend" | "dae" | "3ds"
             | "step" | "stp" | "iges" | "igs" => FileKind::Model3D,
-            "rs" | "c" | "h" | "cpp" | "hpp" | "cc" | "py" | "js" | "jsx" | "ts" | "tsx"
-            | "go" | "java" | "kt" | "cs" | "swift" | "rb" | "php" | "lua" | "zig" | "sh"
-            | "sql" | "html" | "htm" | "css" | "scss" | "vue" | "svelte" => FileKind::Code,
+            "rs" | "c" | "h" | "cpp" | "hpp" | "cc" | "py" | "js" | "jsx" | "ts" | "tsx" | "go"
+            | "java" | "kt" | "cs" | "swift" | "rb" | "php" | "lua" | "zig" | "sh" | "sql"
+            | "html" | "htm" | "css" | "scss" | "vue" | "svelte" => FileKind::Code,
             "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "rtf"
             | "csv" | "epub" | "log" => FileKind::Document,
-            "toml" | "json" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "xml" | "env"
-            | "lock" => FileKind::Config,
+            "toml" | "json" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "xml" | "env" | "lock" => {
+                FileKind::Config
+            }
             _ => FileKind::Other,
         }
     }
@@ -190,6 +191,7 @@ pub struct DriveInfo {
     pub label: String,
     pub drive_type: &'static str,
     pub is_removable: bool,
+    pub bitlocker_locked: bool,
     pub total_bytes: u64,
     pub free_bytes: u64,
 }
@@ -351,7 +353,10 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 }
 
 fn trim_leading_zeros(digits: &[u8]) -> &[u8] {
-    let first_nonzero = digits.iter().position(|&c| c != b'0').unwrap_or(digits.len());
+    let first_nonzero = digits
+        .iter()
+        .position(|&c| c != b'0')
+        .unwrap_or(digits.len());
     &digits[first_nonzero..]
 }
 
@@ -381,8 +386,16 @@ pub fn compare_entries(
             .cmp(&b.ext_lower)
             .then_with(|| natural_cmp(&a.name, &b.name)),
         SortColumn::Size => {
-            let sa = if a.is_dir { dir_size_a.unwrap_or(0) } else { a.size };
-            let sb = if b.is_dir { dir_size_b.unwrap_or(0) } else { b.size };
+            let sa = if a.is_dir {
+                dir_size_a.unwrap_or(0)
+            } else {
+                a.size
+            };
+            let sb = if b.is_dir {
+                dir_size_b.unwrap_or(0)
+            } else {
+                b.size
+            };
             sa.cmp(&sb).then_with(|| natural_cmp(&a.name, &b.name))
         }
     };
@@ -427,7 +440,10 @@ mod tests {
 
     #[test]
     fn test_is_same_or_subpath_handles_drive_roots_and_prefixes() {
-        assert!(is_same_or_subpath(Path::new(r"E:\Photos"), Path::new(r"E:\")));
+        assert!(is_same_or_subpath(
+            Path::new(r"E:\Photos"),
+            Path::new(r"E:\")
+        ));
         assert!(is_same_or_subpath(Path::new(r"e:\"), Path::new(r"E:\")));
         assert!(is_same_or_subpath(
             Path::new(r"C:\Users\Test\Sub\"),
@@ -437,6 +453,9 @@ mod tests {
             Path::new(r"C:\Users\Test2"),
             Path::new(r"C:\Users\Test")
         ));
-        assert!(!is_same_or_subpath(Path::new(r"D:\Photos"), Path::new(r"E:\")));
+        assert!(!is_same_or_subpath(
+            Path::new(r"D:\Photos"),
+            Path::new(r"E:\")
+        ));
     }
 }

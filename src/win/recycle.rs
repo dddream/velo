@@ -1,8 +1,9 @@
 use crate::win::shell::move_to_recycle_bin as shell_recycle_fallback;
 use crate::win::{strip_win_long_prefix, to_long_win_path, to_wide_null};
-use std::fs;
-use std::mem::size_of;
+use std::fs::{self, File};
+use std::mem::{offset_of, size_of, MaybeUninit};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,8 +12,10 @@ use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LocalFree, HANDL
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDriveTypeW, GetFileAttributesW, GetVolumeInformationW, MoveFileExW, SetFileAttributesW,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, INVALID_FILE_ATTRIBUTES,
+    FileBasicInfo, FileDispositionInfo, FileRenameInfo, GetDriveTypeW, GetFileAttributesW,
+    GetFileInformationByHandleEx, GetVolumeInformationW, MoveFileExW, SetFileAttributesW,
+    SetFileInformationByHandle, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO,
+    FILE_DISPOSITION_INFO, FILE_RENAME_INFO, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -37,9 +40,7 @@ pub struct FastRecycleResult {
 
 /// Retrieves and caches the current Windows user's SID string (e.g. "S-1-5-21-...").
 pub fn current_user_sid() -> Option<&'static str> {
-    CACHED_SID
-        .get_or_init(query_current_user_sid)
-        .as_deref()
+    CACHED_SID.get_or_init(query_current_user_sid).as_deref()
 }
 
 fn query_current_user_sid() -> Option<String> {
@@ -227,6 +228,226 @@ fn win_move_long(src: &Path, dst: &Path) -> Result<(), String> {
     Err(format!("MoveFileExW 失敗 (Win32 錯誤碼 {})", code))
 }
 
+fn query_basic_attrs_by_handle(handle: HANDLE) -> Option<u32> {
+    let mut info = MaybeUninit::<FILE_BASIC_INFO>::uninit();
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            info.as_mut_ptr().cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        Some(unsafe { info.assume_init().FileAttributes })
+    }
+}
+
+fn set_basic_attrs_by_handle(handle: HANDLE, attrs: u32) -> bool {
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: attrs,
+    };
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileBasicInfo,
+            (&info as *const FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        ) != 0
+    }
+}
+
+fn set_rename_info_by_handle(handle: HANDLE, dst: &Path) -> Result<(), u32> {
+    // Strip any \\?\ prefix for short paths; keep \\?\ only when needed for >240-char paths.
+    let target_buf = win_long_path_buf(dst);
+    let wide: Vec<u16> = target_buf.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err(87); // ERROR_INVALID_PARAMETER
+    }
+    let name_bytes = wide
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(87u32)?;
+    let header_len = offset_of!(FILE_RENAME_INFO, FileName);
+    let total_bytes = (header_len + (wide.len() + 1) * 2).max(size_of::<FILE_RENAME_INFO>());
+    // 8-byte aligned backing storage for FILE_RENAME_INFO
+    let mut storage = vec![0u64; total_bytes.div_ceil(size_of::<u64>())];
+    unsafe {
+        let info_ptr = storage.as_mut_ptr() as *mut FILE_RENAME_INFO;
+        (*info_ptr).Anonymous.ReplaceIfExists = 0;
+        (*info_ptr).RootDirectory = null_mut();
+        (*info_ptr).FileNameLength = name_bytes;
+        let name_dst = (storage.as_mut_ptr() as *mut u8).add(header_len) as *mut u16;
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), name_dst, wide.len());
+        *name_dst.add(wide.len()) = 0;
+
+        if SetFileInformationByHandle(
+            handle,
+            FileRenameInfo,
+            storage.as_ptr().cast(),
+            total_bytes as u32,
+        ) != 0
+        {
+            Ok(())
+        } else {
+            Err(GetLastError())
+        }
+    }
+}
+
+fn rename_open_handle_no_replace(file: &File, dst: &Path) -> Result<(), String> {
+    let handle = file.as_raw_handle() as HANDLE;
+    match set_rename_info_by_handle(handle, dst) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if let Some(attrs) = query_basic_attrs_by_handle(handle) {
+                if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+                    let cleared = attrs & !FILE_ATTRIBUTE_READONLY;
+                    let next = if cleared == 0 {
+                        FILE_ATTRIBUTE_NORMAL
+                    } else {
+                        cleared
+                    };
+                    if set_basic_attrs_by_handle(handle, next) {
+                        match set_rename_info_by_handle(handle, dst) {
+                            Ok(()) => return Ok(()),
+                            Err(err2) => {
+                                let _ = set_basic_attrs_by_handle(handle, attrs);
+                                return Err(format!(
+                                    "重新命名檔案控制代碼失敗 (Win32 錯誤碼 {})",
+                                    err2
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(format!(
+                "重新命名檔案控制代碼失敗 (Win32 錯誤碼 {})",
+                first_err
+            ))
+        }
+    }
+}
+
+/// Marks an already-open verified file handle for deletion on close without reopening by path.
+/// Clears `FILE_ATTRIBUTE_READONLY` via the same open handle when needed.
+pub fn delete_open_file_handle(file: &File) -> Result<(), String> {
+    let handle = file.as_raw_handle() as HANDLE;
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&disp as *const FILE_DISPOSITION_INFO).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(());
+    }
+    let first_err = unsafe { GetLastError() };
+    if let Some(attrs) = query_basic_attrs_by_handle(handle) {
+        if (attrs & FILE_ATTRIBUTE_READONLY) != 0 {
+            let cleared = attrs & !FILE_ATTRIBUTE_READONLY;
+            let next = if cleared == 0 {
+                FILE_ATTRIBUTE_NORMAL
+            } else {
+                cleared
+            };
+            if set_basic_attrs_by_handle(handle, next) {
+                let ok2 = unsafe {
+                    SetFileInformationByHandle(
+                        handle,
+                        FileDispositionInfo,
+                        (&disp as *const FILE_DISPOSITION_INFO).cast(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                };
+                if ok2 != 0 {
+                    return Ok(());
+                }
+                let err2 = unsafe { GetLastError() };
+                let _ = set_basic_attrs_by_handle(handle, attrs);
+                return Err(format!("刪除開啟中的檔案失敗 (Win32 錯誤碼 {})", err2));
+            }
+        }
+    }
+    Err(format!("刪除開啟中的檔案失敗 (Win32 錯誤碼 {})", first_err))
+}
+
+/// Moves an already-verified open file handle directly into `<Drive>:\$Recycle.Bin\<UserSID>`
+/// via `SetFileInformationByHandle(FileRenameInfo)` without releasing the handle first.
+/// Refuses to fall back to path-based Shell deletion so no TOCTOU replacement can occur.
+pub fn recycle_open_file_handle(path: &Path, file: File) -> Result<RecycledRecord, String> {
+    let sid = current_user_sid().ok_or_else(|| "無法取得目前使用者 SID".to_string())?;
+    let drive_root = local_drive_root(path)
+        .ok_or_else(|| "此路徑不在本機磁碟，無法在不釋放鎖定的情況下安全移至回收筒".to_string())?;
+
+    let drive_w = to_wide_null(drive_root.as_os_str());
+    let dtype = unsafe { GetDriveTypeW(drive_w.as_ptr()) };
+    if dtype != DRIVE_FIXED || !is_ntfs_or_refs_volume(&drive_w) {
+        return Err("僅支援在本機固定 NTFS/ReFS 磁碟上安全鎖定移至資源回收筒".to_string());
+    }
+
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    if lower.contains(r"\$recycle.bin") || path.parent().is_none() {
+        return Err("不適用於此路徑".to_string());
+    }
+
+    let user_bin = drive_root.join("$Recycle.Bin").join(sid);
+    if !user_bin.is_dir() {
+        return Err("此磁碟機尚未初始化使用者回收筒，請先透過一般回收筒初始化後再試".to_string());
+    }
+
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let original_size = meta.len();
+    let ext_suffix = match path.extension().and_then(|e| e.to_str()) {
+        Some(e) if !e.is_empty() && e.len() <= 32 => format!(".{}", e),
+        _ => String::new(),
+    };
+
+    let mut chosen: Option<(PathBuf, PathBuf)> = None;
+    for attempt in 0..64u64 {
+        let tok = generate_recycle_token(attempt);
+        let r_path = user_bin.join(format!("$R{}{}", tok, ext_suffix));
+        let i_path = user_bin.join(format!("$I{}{}", tok, ext_suffix));
+        let r_long = win_long_path_buf(&r_path);
+        let i_long = win_long_path_buf(&i_path);
+        if fs::symlink_metadata(&r_long).is_err() && fs::symlink_metadata(&i_long).is_err() {
+            chosen = Some((r_path, i_path));
+            break;
+        }
+    }
+    let (r_path, i_path) = chosen.ok_or_else(|| "無法產生唯一回收筒 ID".to_string())?;
+
+    let i_bytes = encode_recycle_i_v2(path, original_size, current_utc_filetime());
+
+    // Rename the verified open handle directly into $Recycle.Bin while still holding FILE_SHARE_READ.
+    rename_open_handle_no_replace(&file, &r_path)?;
+
+    let i_long = win_long_path_buf(&i_path);
+    if let Err(e) = fs::write(&i_long, &i_bytes) {
+        let _ = rename_open_handle_no_replace(&file, path);
+        return Err(format!("寫入回收筒 $I 資訊檔失敗: {}", e));
+    }
+
+    drop(file);
+    Ok(RecycledRecord {
+        original_path: path.to_path_buf(),
+        r_path,
+        i_path,
+        i_bytes,
+    })
+}
+
 /// Attempts an O(1) one-step atomic rename into `<Drive>:\$Recycle.Bin\<UserSID>`
 /// with standard Windows 10/11 `$I` v2 metadata and `\\?\` long-path support.
 /// Moving even multi-GB files or 20,000-file folders takes < 1 ms instead of stalling SHFileOperationW.
@@ -362,8 +583,7 @@ pub fn restore_recycled(record: &RecycledRecord) -> Result<(), String> {
     if let Some(parent) = orig_long.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    win_move_long(&record.r_path, &record.original_path)
-        .map_err(|e| format!("還原失敗: {}", e))?;
+    win_move_long(&record.r_path, &record.original_path).map_err(|e| format!("還原失敗: {}", e))?;
     let _ = fs::remove_file(win_long_path_buf(&record.i_path));
     Ok(())
 }
@@ -416,5 +636,50 @@ mod tests {
     fn test_current_user_sid_is_valid() {
         let sid = current_user_sid().expect("should read current Windows user SID");
         assert!(sid.starts_with("S-1-"), "unexpected SID format: {}", sid);
+    }
+
+    #[test]
+    fn test_handle_rename_and_delete_work_on_readonly_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES,
+        };
+
+        let dir = std::env::temp_dir().join(format!("velo_handle_ops_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("readonly_src.txt");
+        let moved = dir.join("moved_dst.txt");
+        fs::write(&src, b"secret-data").unwrap();
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&src, perms).unwrap();
+
+        // Rename through verified open handle (with FILE_SHARE_READ only)
+        let f = File::options()
+            .access_mode(FILE_GENERIC_READ | DELETE | FILE_WRITE_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .open(&src)
+            .unwrap();
+        rename_open_handle_no_replace(&f, &moved).expect("handle rename should succeed");
+        drop(f);
+        assert!(!src.exists());
+        assert_eq!(fs::read(&moved).unwrap(), b"secret-data");
+
+        // Re-apply read-only and delete through verified open handle
+        let mut perms = fs::metadata(&moved).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&moved, perms).unwrap();
+        let f2 = File::options()
+            .access_mode(FILE_GENERIC_READ | DELETE | FILE_WRITE_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ)
+            .open(&moved)
+            .unwrap();
+        delete_open_file_handle(&f2).expect("handle delete should succeed");
+        drop(f2);
+        assert!(!moved.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

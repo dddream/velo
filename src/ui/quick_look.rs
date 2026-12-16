@@ -150,11 +150,7 @@ impl QuickLookState {
                 && rgba.len() == w.saturating_mul(h).saturating_mul(4)
             {
                 let ci = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                let tex = ctx.load_texture(
-                    format!("velo_ql_{}", gen),
-                    ci,
-                    TextureOptions::LINEAR,
-                );
+                let tex = ctx.load_texture(format!("velo_ql_{}", gen), ci, TextureOptions::LINEAR);
                 self.content = QuickContent::Image {
                     texture: tex,
                     size: [w, h],
@@ -298,7 +294,17 @@ fn is_text_preview_ext(ext: &str, kind: FileKind) -> bool {
     matches!(kind, FileKind::Code | FileKind::Config)
         || matches!(
             ext,
-            "txt" | "md" | "log" | "csv" | "tsv" | "ini" | "cfg" | "bat" | "ps1" | "cmd" | "gitignore"
+            "txt"
+                | "md"
+                | "log"
+                | "csv"
+                | "tsv"
+                | "ini"
+                | "cfg"
+                | "bat"
+                | "ps1"
+                | "cmd"
+                | "gitignore"
         )
 }
 
@@ -678,7 +684,8 @@ pub fn show_quick_look(
                     }
 
                     let side = rect.width().min(rect.height()) - 12.0;
-                    let draw_rect = Rect::from_center_size(rect.center(), Vec2::splat(side.max(64.0)));
+                    let draw_rect =
+                        Rect::from_center_size(rect.center(), Vec2::splat(side.max(64.0)));
                     ui.painter().image(
                         texture.id(),
                         draw_rect,
