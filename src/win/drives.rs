@@ -221,17 +221,18 @@ pub fn is_logical_drive_present(root: &str) -> bool {
 pub fn is_drive_accessible(root: &str) -> bool {
     let mut prev_mode = 0u32;
     let root_w = to_wide_null(root);
-    let mut vol_buf = [0u16; 4];
+    let mut serial = 0u32;
     unsafe {
         let _ = SetThreadErrorMode(
             SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
             &mut prev_mode,
         );
+        // Pass NULL for lpVolumeNameBuffer so volumes with any label length succeed.
         let ok = GetVolumeInformationW(
             root_w.as_ptr(),
-            vol_buf.as_mut_ptr(),
-            vol_buf.len() as u32,
             null_mut(),
+            0,
+            &mut serial,
             null_mut(),
             null_mut(),
             null_mut(),
@@ -249,7 +250,7 @@ pub fn is_drive_bitlocker_locked(root: &str) -> bool {
     }
     let mut prev_mode = 0u32;
     let root_w = to_wide_null(root);
-    let mut vol_buf = [0u16; 4];
+    let mut serial = 0u32;
     let (ok, err) = unsafe {
         let _ = SetThreadErrorMode(
             SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
@@ -257,9 +258,9 @@ pub fn is_drive_bitlocker_locked(root: &str) -> bool {
         );
         let ok = GetVolumeInformationW(
             root_w.as_ptr(),
-            vol_buf.as_mut_ptr(),
-            vol_buf.len() as u32,
             null_mut(),
+            0,
+            &mut serial,
             null_mut(),
             null_mut(),
             null_mut(),
