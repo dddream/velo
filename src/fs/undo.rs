@@ -211,7 +211,6 @@ impl UndoStack {
         }
     }
 
-    #[cfg(test)]
     pub fn can_undo(&self) -> bool {
         !matches!(self.undo.last(), None | Some(UndoEntry::Unavailable(_)))
     }

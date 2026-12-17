@@ -189,6 +189,7 @@ fn scan(path: &Path, progress: &Progress) -> Result<Snapshot, ScanError> {
 #[derive(Default)]
 pub struct Treemap {
     pub open: bool,
+    list_only: bool,
     root: PathBuf,
     current: PathBuf,
     job: Option<Job>,
@@ -296,6 +297,7 @@ fn partition(weights: &[u64], rect: Rect, result: &mut Vec<Rect>) {
 impl Treemap {
     pub fn start(&mut self, root: PathBuf, ctx: &egui::Context) {
         self.root = root.clone();
+        self.list_only = false;
         self.load(root, None, ctx);
     }
 
@@ -372,6 +374,10 @@ impl Treemap {
             return;
         }
         self.poll();
+        let list_title = tr(
+            lang,
+            ["Size list", "大小清單", "大小清单", "サイズ順の一覧"],
+        );
         let width = (ctx.screen_rect().width() - 68.0).clamp(490.0, 1150.0);
         let height = (ctx.screen_rect().height() - 68.0).clamp(320.0, 750.0);
         let can_back = self.current != self.root;
@@ -401,10 +407,14 @@ impl Treemap {
                         ui.painter().rect_filled(rect.shrink(0.7), 2.0, color(i));
                     }
                     ui.label(
-                        RichText::new(t.treemap)
-                            .size(17.0)
-                            .strong()
-                            .color(pal.text_primary),
+                        RichText::new(if self.list_only {
+                            list_title
+                        } else {
+                            t.treemap
+                        })
+                        .size(17.0)
+                        .strong()
+                        .color(pal.text_primary),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         close = ui
@@ -445,6 +455,19 @@ impl Treemap {
                     });
                 });
                 ui.horizontal(|ui| {
+                    // Both views use the same ranked snapshot of self.current.
+                    // Never change the active file pane's directory or sort order.
+                    if ui
+                        .button(if self.list_only {
+                            t.treemap
+                        } else {
+                            list_title
+                        })
+                        .clicked()
+                    {
+                        self.list_only = !self.list_only;
+                        self.reveal = self.selected.is_some();
+                    }
                     back |=
                         icon_button(ui, pal, UiIcon::Back, can_back, false, t.tip_back).clicked();
                     let path = self.current.to_string_lossy();
@@ -528,13 +551,21 @@ impl Treemap {
                         drill = self.selected.filter(|&id| self.data.rows[id].directory);
                     }
                 }
-                let list_width = (width * 0.38).clamp(235.0, 420.0);
+                let list_width = if self.list_only {
+                    width
+                } else {
+                    (width * 0.38).clamp(235.0, 420.0)
+                };
                 let body_height = (ui.available_height() - 70.0).max(102.0);
-                let map_width = width - list_width - ui.spacing().item_spacing.x;
                 ui.horizontal_top(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(vec2(map_width, body_height), Sense::hover());
-                    let hovered = self.paint_map(ui, rect, pal, lang, &mut drill);
+                    let hovered = if self.list_only {
+                        None
+                    } else {
+                        let map_width = width - list_width - ui.spacing().item_spacing.x;
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(map_width, body_height), Sense::hover());
+                        self.paint_map(ui, rect, pal, lang, &mut drill)
+                    };
                     ui.allocate_ui_with_layout(
                         vec2(list_width, body_height),
                         Layout::top_down(Align::Min),
@@ -545,15 +576,25 @@ impl Treemap {
                     );
                 });
                 ui.horizontal(|ui| {
-                    let text = tr(
-                        lang,
-                        [
-                            "Click a folder on the map to explore it.",
-                            "按圖中的資料夾以查看內容。",
-                            "点击图中的文件夹查看内容。",
-                            "マップのフォルダーをクリックして移動します。",
-                        ],
-                    );
+                    let text =
+                        if self.list_only {
+                            tr(lang, [
+                            "Largest first. Double-click a folder to explore it.",
+                            "由大至小排列。按兩下資料夾可查看內容。",
+                            "从大到小排列。双击文件夹可查看内容。",
+                            "サイズの大きい順です。フォルダーをダブルクリックして開きます。",
+                        ])
+                        } else {
+                            tr(
+                                lang,
+                                [
+                                    "Click a folder on the map to explore it.",
+                                    "按圖中的資料夾以查看內容。",
+                                    "点击图中的文件夹查看内容。",
+                                    "マップのフォルダーをクリックして移動します。",
+                                ],
+                            )
+                        };
                     ui.label(RichText::new(text).color(pal.text_muted).size(11.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let count = if count < self.data.items {
@@ -795,6 +836,20 @@ impl Treemap {
         const ROW: f32 = 39.0;
         ui.spacing_mut().item_spacing.y = 0.0;
         let height = ui.available_height();
+        if self.list_only && self.data.rows.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(tr(
+                    lang,
+                    [
+                        "No items to display",
+                        "沒有可顯示的項目",
+                        "没有可显示的项目",
+                        "表示する項目がありません",
+                    ],
+                ));
+            });
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt("usage_rank")
             .auto_shrink([false, false])
@@ -843,6 +898,22 @@ impl Treemap {
                     );
                     let mut clip = rect;
                     clip.set_right(right.x - 75.0);
+                    if self.list_only {
+                        let share = percentage(row.counts.bytes, self.data.totals.bytes);
+                        let details = if row.directory && rect.width() > 660.0 {
+                            format!("{}   ·   {share}", file_count(lang, row.counts.files))
+                        } else {
+                            share
+                        };
+                        let bounds = painter.text(
+                            right - vec2(86.0, 0.0),
+                            Align2::RIGHT_CENTER,
+                            details,
+                            FontId::proportional(12.0),
+                            pal.text_muted,
+                        );
+                        clip.set_right(bounds.left() - 12.0);
+                    }
                     painter.with_clip_rect(clip).text(
                         left + vec2(22.0, 0.0),
                         Align2::LEFT_CENTER,
@@ -982,6 +1053,71 @@ mod tests {
     }
 
     #[test]
+    fn size_list_button_reuses_the_current_subfolder_and_selection() {
+        let ctx = egui::Context::default();
+        let root = PathBuf::from(r"C:\photos");
+        let subfolder = root.join("2026");
+        let mut map = Treemap {
+            open: true,
+            root,
+            current: subfolder.clone(),
+            selected: Some(1),
+            ..Default::default()
+        };
+        for bytes in [9, 1, 12] {
+            map.data.record(row(bytes));
+            map.data.totals.bytes += bytes;
+        }
+        map.data.retain_largest();
+        let mut actions = Vec::new();
+        let mut render = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(820.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                map.ui(
+                    ctx,
+                    &Palette::for_mode(ThemeMode::VeloDark),
+                    crate::i18n::strings(Language::En),
+                    Language::En,
+                    PaneId::Right,
+                    &mut actions,
+                );
+            })
+        };
+        // The modal measures its size on the first frame.
+        let _ = render(vec![]);
+        let output = render(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|item| {
+                if let egui::Shape::Text(text) = &item.shape {
+                    if text.galley.text() == "Size list" {
+                        return Some(Rect::from_min_size(text.pos, text.galley.size()).center());
+                    }
+                }
+                None
+            })
+            .expect("size list button");
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = render(vec![egui::Event::PointerMoved(pos), click(true)]);
+        let _ = render(vec![click(false)]);
+        assert!(map.list_only && map.job.is_none() && actions.is_empty());
+        assert_eq!(map.data.rows[0].counts.bytes, 12);
+        assert!(matches!(map.navigate(PaneId::Right),
+            AppAction::Navigate { path, select_item: Some(file), .. }
+            if path == subfolder && file == subfolder.join("file-9")));
+    }
+
+    #[test]
     fn map_renders_in_small_windows_and_all_languages() {
         let ctx = egui::Context::default();
         let mut map = Treemap {
@@ -996,7 +1132,11 @@ mod tests {
         map.data.retain_largest();
         map.data.totals.errors = 1;
         let mut actions = Vec::new();
-        for lang in Language::ALL {
+        for (lang, list_only) in Language::ALL
+            .into_iter()
+            .flat_map(|lang| [(lang, false), (lang, true)])
+        {
+            map.list_only = list_only;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(820.0, 500.0))),
                 ..Default::default()

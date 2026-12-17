@@ -379,7 +379,9 @@ pub fn show_quick_look(
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::ArrowLeft),
                 i.key_pressed(egui::Key::ArrowRight),
-                i.key_pressed(egui::Key::Enter),
+                i.events.iter().any(|e| matches!(e,
+                    egui::Event::Key {key: egui::Key::Enter, pressed:true, repeat:false, modifiers, ..} if modifiers.is_none()
+                )),
                 i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
                 i.key_pressed(egui::Key::Minus),
                 i.key_pressed(egui::Key::Num0),

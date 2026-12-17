@@ -255,12 +255,19 @@ impl FrecencyEntry {
     }
 }
 
+// Only existing configuration files from before 0.7 lack this key.
+fn legacy_shortcuts() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub language: Language,
     pub theme: ThemeMode,
     pub view_mode: ViewMode,
+    #[serde(default = "legacy_shortcuts")]
+    pub classic_shortcuts: bool,
     pub global_hotkey: GlobalHotkeyPreset,
     pub close_to_tray: bool,
     pub show_hidden: bool,
@@ -320,6 +327,7 @@ impl Default for AppConfig {
             language: Language::ZhTw,
             theme: ThemeMode::VeloDark,
             view_mode: ViewMode::Details,
+            classic_shortcuts: false,
             global_hotkey: GlobalHotkeyPreset::AltShiftE,
             close_to_tray: true,
             show_hidden: false,

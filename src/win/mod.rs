@@ -2,6 +2,7 @@ pub mod clipboard;
 pub mod default_fm;
 pub mod drives;
 pub mod external_tools;
+pub mod file_keys;
 pub mod fonts;
 pub mod hotkey_ipc;
 pub(crate) mod network;

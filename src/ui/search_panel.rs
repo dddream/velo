@@ -148,12 +148,29 @@ impl SearchPanelState {
         }
     }
 
+    fn search_root(&mut self) -> Option<PathBuf> {
+        // normalize_windows_path treats empty input as the system drive.
+        // Never start either scan there unless the user chose that root.
+        if self.root_input.trim().trim_matches('"').trim().is_empty() {
+            self.problem = Some(Problem::EmptyRoot);
+            return None;
+        }
+        Some(normalize_windows_path(&self.root_input))
+    }
+
+    fn open_duplicates(&mut self) -> Option<AppAction> {
+        let root = self.search_root()?;
+        self.stop();
+        self.open = false;
+        self.request_focus = false;
+        Some(AppAction::OpenDedupModal(root))
+    }
+
     pub fn start_search(&mut self, ctx: &egui::Context) {
         self.reset_results();
-        if self.root_input.trim().trim_matches('"').is_empty() {
-            self.problem = Some(Problem::EmptyRoot);
+        let Some(root) = self.search_root() else {
             return;
-        }
+        };
         let min_size_kb = match self.min_size_kb_text.trim() {
             "" => None,
             s => match s.parse::<u64>() {
@@ -165,7 +182,7 @@ impl SearchPanelState {
             },
         };
         let query = SearchQuery {
-            root: normalize_windows_path(&self.root_input),
+            root,
             text: self.query_text.clone(),
             ext_filter: self.ext_filter.clone(),
             min_size_kb,
@@ -276,6 +293,7 @@ impl SearchPanelState {
 struct IndexLabels {
     live: &'static str,
     memory: &'static str,
+    duplicates_hint: &'static str,
     build: &'static str,
     building: &'static str,
     refresh: &'static str,
@@ -298,6 +316,7 @@ fn labels(lang: Language) -> IndexLabels {
         Language::En => IndexLabels {
             live: "Live search",
             memory: "Memory index",
+            duplicates_hint: "Scan the root folder for duplicates. Search filters do not apply.",
             build: "Build & search",
             building: "Indexing",
             refresh: "Refresh index",
@@ -317,6 +336,7 @@ fn labels(lang: Language) -> IndexLabels {
         Language::ZhTw => IndexLabels {
             live: "即時搜尋",
             memory: "記憶體索引",
+            duplicates_hint: "在指定的根目錄搜尋重複檔案。掃描會略過搜尋篩選條件。",
             build: "建立並搜尋",
             building: "正在建立索引",
             refresh: "更新索引",
@@ -336,6 +356,7 @@ fn labels(lang: Language) -> IndexLabels {
         Language::ZhCn => IndexLabels {
             live: "实时搜索",
             memory: "内存索引",
+            duplicates_hint: "在指定的根目录搜索重复文件。扫描会忽略搜索筛选条件。",
             build: "建立并搜索",
             building: "正在建立索引",
             refresh: "更新索引",
@@ -355,6 +376,8 @@ fn labels(lang: Language) -> IndexLabels {
         Language::Ja => IndexLabels {
             live: "通常検索",
             memory: "メモリ索引",
+            duplicates_hint:
+                "指定したルートで重複ファイルを検索します。検索フィルターは適用されません。",
             build: "作成して検索",
             building: "索引を作成中",
             refresh: "索引を更新",
@@ -398,6 +421,7 @@ pub fn show_search_panel(
     let mut is_open = state.open;
     let mut trigger_start = false;
     let mut trigger_stop = false;
+    let mut trigger_duplicates = false;
 
     egui::Window::new(t.search_title)
         .id(egui::Id::new("velo_search_panel"))
@@ -414,6 +438,11 @@ pub fn show_search_panel(
                 if state.indexed != old {
                     state.clear_scope();
                 }
+                ui.separator();
+                trigger_duplicates = ui
+                    .button(t.dedup_title)
+                    .on_hover_text(l.duplicates_hint)
+                    .clicked();
                 if state.indexed {
                     ui.separator();
                     if let Some(index) = &state.index {
@@ -716,6 +745,12 @@ pub fn show_search_panel(
                 });
         });
 
+    if trigger_duplicates && is_open {
+        if let Some(action) = state.open_duplicates() {
+            actions.push(action);
+        }
+        return;
+    }
     if trigger_start && !state.building && is_open {
         state.start_search(ctx);
     }
@@ -752,6 +787,42 @@ mod tests {
                 "search timed out"
             );
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn duplicates_use_the_edited_root_and_stop_the_search() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut panel = SearchPanelState {
+            root_input: r#" "D:/圖庫/2026/" "#.into(),
+            open: true,
+            is_searching: true,
+            building: true,
+            cancel_token: Some(cancel.clone()),
+            refine_at: Some(Instant::now()),
+            min_size_kb_text: "ignored".into(),
+            ..Default::default()
+        };
+        let id = panel.search_id;
+        assert!(matches!(
+            panel.open_duplicates(),
+            Some(AppAction::OpenDedupModal(root)) if root == Path::new(r"D:\圖庫\2026")
+        ));
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(!panel.open && !panel.is_searching && !panel.building);
+        assert!(panel.refine_at.is_none() && panel.search_id != id);
+    }
+
+    #[test]
+    fn duplicates_reject_empty_roots_instead_of_scanning_a_drive() {
+        let mut panel = SearchPanelState {
+            open: true,
+            ..Default::default()
+        };
+        for input in ["", "  ", r#""""#, r#""   ""#] {
+            panel.root_input = input.into();
+            assert!(panel.open_duplicates().is_none());
+            assert!(panel.open && matches!(panel.problem, Some(Problem::EmptyRoot)));
         }
     }
 

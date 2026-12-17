@@ -119,12 +119,13 @@ pub(super) fn build_tabs(saved: &[SavedTab], next_id: &mut u64, dirs_first: bool
 }
 
 pub(super) fn shortcut(
-    input: &egui::InputState,
+    key: egui::Key,
     shift: bool,
+    classic: bool,
     pane: &PaneState,
 ) -> Option<AppAction> {
     use egui::Key;
-    if input.key_pressed(Key::T) {
+    if key == Key::T {
         return Some(if shift {
             AppAction::ReopenTab
         } else {
@@ -134,20 +135,20 @@ pub(super) fn shortcut(
             }
         });
     }
-    if shift && input.key_pressed(Key::S) {
+    if classic && shift && key == Key::S {
         return Some(AppAction::OpenWorkspaces);
     }
-    if shift && input.key_pressed(Key::A) {
+    if classic && shift && key == Key::A {
         return Some(AppAction::FindTab);
     }
-    if input.key_pressed(Key::P) {
+    if key == Key::P && (!shift || classic) {
         return Some(if shift {
             AppAction::OpenCommandPalette
         } else {
             AppAction::FindFolder
         });
     }
-    if input.key_pressed(Key::Tab) {
+    if key == Key::Tab {
         let count = pane.tabs.len();
         let step = if shift { count - 1 } else { 1 };
         return Some(AppAction::SwitchTab {
@@ -299,7 +300,6 @@ mod tests {
 
     #[test]
     fn shortcuts_do_not_confuse_reopen_with_new_or_finder_with_select_all() {
-        let ctx = egui::Context::default();
         let p = pane();
         for (key, shift, expected) in [
             (egui::Key::T, true, "reopen"),
@@ -311,36 +311,21 @@ mod tests {
             (egui::Key::Tab, false, "next"),
             (egui::Key::Tab, true, "back"),
         ] {
-            let modifiers = egui::Modifiers {
-                ctrl: true,
-                shift,
-                ..Default::default()
+            let actual = match shortcut(key, shift, true, &p) {
+                Some(AppAction::ReopenTab) => "reopen",
+                Some(AppAction::NewTab { .. }) => "new",
+                Some(AppAction::FindTab) => "tabs",
+                Some(AppAction::FindFolder) => "folders",
+                Some(AppAction::OpenWorkspaces) => "workspaces",
+                Some(AppAction::SwitchTab { index: 2, .. }) => "next",
+                Some(AppAction::SwitchTab { index: 0, .. }) => "back",
+                None => "pass",
+                other => panic!("{other:?}"),
             };
-            let input = egui::RawInput {
-                modifiers,
-                events: vec![egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                }],
-                ..Default::default()
-            };
-            let _ = ctx.run(input, |ctx| {
-                let actual = match ctx.input(|i| shortcut(i, shift, &p)) {
-                    Some(AppAction::ReopenTab) => "reopen",
-                    Some(AppAction::NewTab { .. }) => "new",
-                    Some(AppAction::FindTab) => "tabs",
-                    Some(AppAction::FindFolder) => "folders",
-                    Some(AppAction::OpenWorkspaces) => "workspaces",
-                    Some(AppAction::SwitchTab { index: 2, .. }) => "next",
-                    Some(AppAction::SwitchTab { index: 0, .. }) => "back",
-                    None => "pass",
-                    other => panic!("{other:?}"),
-                };
-                assert_eq!(actual, expected);
-            });
+            assert_eq!(actual, expected);
+            if shift && matches!(key, egui::Key::S | egui::Key::A | egui::Key::P) {
+                assert!(shortcut(key, true, false, &p).is_none());
+            }
         }
     }
 

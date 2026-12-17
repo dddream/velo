@@ -2334,7 +2334,7 @@ fn show_tab_bar(
                     UiIcon::Workspaces,
                     true,
                     false,
-                    &format!("{} (Ctrl+Shift+S)", t.workspaces),
+                    &format!("{} (Alt+W)", t.workspaces),
                 )
                 .clicked()
                 {
@@ -2346,7 +2346,7 @@ fn show_tab_bar(
                     UiIcon::FindTab,
                     true,
                     false,
-                    &format!("{} (Ctrl+Shift+A)", t.find_tab),
+                    &format!("{} (Alt+A)", t.find_tab),
                 )
                 .clicked()
                 {

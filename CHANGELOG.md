@@ -13,6 +13,20 @@ All notable changes to **Velo** are documented in this file.
 
 ## English
 
+### [v0.7.0] — 2026-12-17
+
+#### Keyboard shortcuts
+
+- New installations use **Simple**. Upgrades from 0.6 with an existing `velo.toml` use **Classic**. Press `Ctrl+,` and select a layout under **System Integration**.
+- Hold `Alt` for 0.5 seconds to see key hints. Press `F1` or `?` to open the shortcut guide. Use `Ctrl+K` to find a command by name.
+- In both layouts, press `Alt+A` to find a tab, `Alt+W` to manage workspaces, `Alt+N` to open network connections and `Ctrl+N` to create a file. Use `Ctrl+F` to reach the duplicate finder and `Alt+M` to choose the size list from the treemap.
+- In Simple, `Alt+T` offers PowerShell or CMD. `Alt+S` shows or hides the shelf, even with files selected. Right-click selected files and choose **Add to Shelf** to collect them.
+- Classic keeps all 0.6 shortcuts alongside the new keys. `Alt+T` opens PowerShell directly. `Alt+S` adds selected items to the shelf. With no selection, it shows or hides the shelf.
+
+[Compare the two layouts](README.md#keyboard-shortcuts)
+
+---
+
 ### [v0.6.0] — 2026-12-17
 
 #### New features
@@ -130,6 +144,20 @@ All notable changes to **Velo** are documented in this file.
 ## 繁體中文
 
 本文件記錄 **Velo** 每個版本的新增功能、效能優化與重要修復。
+
+### [v0.7.0] — 2026-12-17
+
+#### 快捷鍵
+
+- 新安裝預設使用**精簡版**。從 0.6 升級時，如沿用原有的 `velo.toml`，Velo 會保留**傳統版**。按 `Ctrl+,` 開啟設定，再到「系統整合」切換快捷鍵配置。
+- 按住 `Alt` 0.5 秒可顯示按鍵提示。按 `F1` 或 `?` 查看快捷鍵。按 `Ctrl+K` 開啟指令面板，按名稱搜尋指令。
+- 兩版都可按 `Alt+A` 搜尋分頁、`Alt+W` 管理工作區、`Alt+N` 開啟網絡連線及 `Ctrl+N` 新增檔案。按 `Ctrl+F` 可選取重複檔案掃描器。按 `Alt+M` 可從樹狀圖切換至大小清單。
+- 精簡版按 `Alt+T` 可選取 PowerShell 或 CMD。即使已選取檔案，`Alt+S` 也只會顯示或隱藏暫存架。如要加入檔案，請在選取項目上按右鍵，再選取「加入暫存架」。
+- 傳統版保留 0.6 的所有快捷鍵，並加入新快捷鍵。按 `Alt+T` 可直接開啟 PowerShell。按 `Alt+S` 可將選取項目加入暫存架。沒有選取項目時，按 `Alt+S` 可顯示或隱藏暫存架。
+
+[查看兩版快捷鍵對照表](README.md#常用快捷鍵速查)
+
+---
 
 ### [v0.6.0] — 2026-12-17
 

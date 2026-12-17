@@ -244,6 +244,33 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_survive_upgrade_restart_and_stale_window_saves() {
+        let d = TestDir::new();
+        let (mut fresh, mut store) = ConfigStore::open(d.path());
+        assert!(!fresh.classic_shortcuts);
+        fresh.show_hidden = !fresh.show_hidden;
+        store.save(&fresh).unwrap();
+        assert!(!AppConfig::load_from(&d.path()).classic_shortcuts);
+
+        fs::write(d.path(), "show_hidden = true\nfuture = 42\n").unwrap();
+        let (mut old, mut first) = ConfigStore::open(d.path());
+        let (mut other, mut second) = ConfigStore::open(d.path());
+        assert!(old.classic_shortcuts);
+        old.classic_shortcuts = false;
+        first.save(&old).unwrap();
+        other.show_hidden = false;
+        second.save(&other).unwrap();
+        let (mut current, mut store) = ConfigStore::open(d.path());
+        assert!(!current.classic_shortcuts && !current.show_hidden);
+        current.classic_shortcuts = true;
+        store.save(&current).unwrap();
+        assert!(AppConfig::load_from(&d.path()).classic_shortcuts);
+        assert!(fs::read_to_string(d.path())
+            .unwrap()
+            .contains("future = 42"));
+    }
+
+    #[test]
     fn stale_window_merges_preferences_metadata_and_unknown_fields() {
         let d = TestDir::new();
         fs::write(d.path(), "future = 77\n[future_table]\nname = 'test'\n").unwrap();

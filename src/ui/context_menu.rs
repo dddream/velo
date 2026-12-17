@@ -286,24 +286,12 @@ pub fn show_file_context_menu(
 
         ui.separator();
 
-        if ui.button(t.ctx_open_powershell).clicked() {
-            let term_dir = if single_is_dir {
-                item.to_path_buf()
-            } else {
-                current_dir.to_path_buf()
-            };
-            actions.push(AppAction::OpenPowerShell(term_dir));
-            ui.close_menu();
-        }
-        if ui.button(t.ctx_open_cmd).clicked() {
-            let term_dir = if single_is_dir {
-                item.to_path_buf()
-            } else {
-                current_dir.to_path_buf()
-            };
-            actions.push(AppAction::OpenCmd(term_dir));
-            ui.close_menu();
-        }
+        terminal_actions(
+            ui,
+            t,
+            if single_is_dir { item } else { current_dir },
+            actions,
+        );
         if ui.button(t.ctx_reveal_explorer).clicked() {
             actions.push(AppAction::RevealInExplorer(item.to_path_buf()));
             ui.close_menu();
@@ -361,7 +349,10 @@ pub fn show_file_context_menu(
             actions.push(AppAction::OpenNewItemModal { pane, is_dir: true });
             ui.close_menu();
         }
-        if ui.button(t.ctx_new_file).clicked() {
+        if ui
+            .add(egui::Button::new(t.ctx_new_file).shortcut_text("Ctrl+N"))
+            .clicked()
+        {
             actions.push(AppAction::OpenNewItemModal {
                 pane,
                 is_dir: false,
@@ -369,6 +360,13 @@ pub fn show_file_context_menu(
             ui.close_menu();
         }
         ui.separator();
+        if ui
+            .add(egui::Button::new(t.treemap).shortcut_text("Alt+M"))
+            .clicked()
+        {
+            actions.push(AppAction::OpenTreemap(current_dir.to_path_buf()));
+            ui.close_menu();
+        }
         if ui.button(t.ctx_calc_all_sizes).clicked() {
             actions.push(AppAction::CalculateAllDirSizes(pane));
             ui.close_menu();
@@ -382,14 +380,7 @@ pub fn show_file_context_menu(
             ui.close_menu();
         }
         ui.separator();
-        if ui.button(t.ctx_open_powershell).clicked() {
-            actions.push(AppAction::OpenPowerShell(current_dir.to_path_buf()));
-            ui.close_menu();
-        }
-        if ui.button(t.ctx_open_cmd).clicked() {
-            actions.push(AppAction::OpenCmd(current_dir.to_path_buf()));
-            ui.close_menu();
-        }
+        terminal_actions(ui, t, current_dir, actions);
         if ui.button(t.ctx_copy_cur_dir).clicked() {
             actions.push(AppAction::CopyPathsText(vec![current_dir.to_path_buf()]));
             ui.close_menu();
@@ -402,5 +393,16 @@ pub fn show_file_context_menu(
             actions.push(AppAction::Refresh(pane));
             ui.close_menu();
         }
+    }
+}
+
+fn terminal_actions(ui: &mut egui::Ui, t: &Strings, dir: &Path, actions: &mut Vec<AppAction>) {
+    if ui.button(t.ctx_open_powershell).clicked() {
+        actions.push(AppAction::OpenPowerShell(dir.to_path_buf()));
+        ui.close_menu();
+    }
+    if ui.button(t.ctx_open_cmd).clicked() {
+        actions.push(AppAction::OpenCmd(dir.to_path_buf()));
+        ui.close_menu();
     }
 }

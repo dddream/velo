@@ -3,6 +3,7 @@ use crate::i18n::Strings;
 use crate::model::{format_size, DriveInfo, PaneId, TagColor};
 use crate::ui::icons::{icon_button, paint_ui_icon, UiIcon};
 use crate::ui::theme::Palette;
+use crate::ui::toolbar::paint_keycap;
 use crate::ui::{AppAction, DragState, TransferMode};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
@@ -52,8 +53,11 @@ pub fn show_sidebar(
     drives: &[DriveInfo],
     tag_counts: [usize; 6],
     drag: &mut DragState,
+    show_alt_hints: bool,
+    classic: bool,
     actions: &mut Vec<AppAction>,
 ) {
+    let show_alt_hints = show_alt_hints && !drag.active;
     egui::ScrollArea::vertical()
         .id_salt("sidebar_scroll")
         .auto_shrink([false, false])
@@ -207,15 +211,17 @@ pub fn show_sidebar(
             ui.add_space(6.0);
 
             // 2. Drives
-            for (label, shortcut, icon, action) in [
+            for (label, key, legacy, icon, action) in [
                 (
                     t.network,
+                    "N",
                     "Ctrl+Shift+R",
                     UiIcon::Drive,
                     AppAction::OpenNetwork,
                 ),
                 (
                     t.treemap,
+                    "M",
                     "Ctrl+Shift+M",
                     UiIcon::ViewMedium,
                     AppAction::OpenTreemap(current_dir.to_path_buf()),
@@ -227,44 +233,79 @@ pub fn show_sidebar(
                     ui.painter()
                         .rect_filled(rect, CornerRadius::same(6), pal.row_hover);
                 }
-                paint_ui_icon(
-                    ui.painter(),
-                    Rect::from_center_size(
-                        rect.left_center() + Vec2::new(14.0, 0.0),
-                        Vec2::splat(15.0),
-                    ),
-                    icon,
-                    pal.accent,
-                );
-                ui.painter().with_clip_rect(rect).text(
-                    rect.left_center() + Vec2::new(28.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    label,
+                let center = rect.left_center() + Vec2::new(14.0, 0.0);
+                if show_alt_hints {
+                    paint_keycap(ui, pal, center, key);
+                } else {
+                    paint_ui_icon(
+                        ui.painter(),
+                        Rect::from_center_size(center, Vec2::splat(15.0)),
+                        icon,
+                        pal.accent,
+                    );
+                }
+                let mut text = egui::text::LayoutJob::simple_singleline(
+                    label.into(),
                     FontId::proportional(13.0),
                     pal.text_primary,
                 );
-                if response
-                    .on_hover_text(format!("{label} ({shortcut})"))
-                    .clicked()
-                {
+                text.wrap =
+                    egui::text::TextWrapping::truncate_at_width((rect.width() - 34.0).max(1.0));
+                let galley = ui.painter().layout_job(text);
+                ui.painter().galley(
+                    rect.left_center() + Vec2::new(28.0, -galley.size().y * 0.5),
+                    galley,
+                    pal.text_primary,
+                );
+                let tip = if classic {
+                    format!("{label} ({legacy} / Alt+{key})")
+                } else {
+                    format!("{label} (Alt+{key})")
+                };
+                if response.on_hover_text(tip).clicked() {
                     actions.push(action);
                 }
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(t.drives_header)
-                        .strong()
-                        .size(11.0)
-                        .color(pal.text_muted),
+                let width = (ui.available_width() - ui.spacing().item_spacing.x - 28.0).max(1.0);
+                let (rect, header) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+                if header.hovered() {
+                    ui.painter().rect_filled(rect, 6.0, pal.row_hover);
+                }
+                let center = rect.left_center() + Vec2::new(14.0, 0.0);
+                if show_alt_hints {
+                    paint_keycap(ui, pal, center, "D");
+                } else {
+                    paint_ui_icon(
+                        ui.painter(),
+                        Rect::from_center_size(center, Vec2::splat(15.0)),
+                        UiIcon::Drive,
+                        pal.text_secondary,
+                    );
+                }
+                ui.painter().with_clip_rect(rect).text(
+                    rect.left_center() + Vec2::new(28.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    t.drives_header,
+                    FontId::proportional(11.0),
+                    if header.hovered() {
+                        pal.text_primary
+                    } else {
+                        pal.text_secondary
+                    },
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, pal, UiIcon::Refresh, true, false, t.tip_refresh_drives)
-                        .clicked()
-                    {
-                        actions.push(AppAction::RefreshDrives);
-                    }
-                });
+                if header
+                    .on_hover_text(format!("{} (Alt+D)", t.drive_switcher_title))
+                    .clicked()
+                {
+                    actions.push(AppAction::OpenDriveSwitcher);
+                }
+                if icon_button(ui, pal, UiIcon::Refresh, true, false, t.tip_refresh_drives)
+                    .clicked()
+                {
+                    actions.push(AppAction::RefreshDrives);
+                }
             });
             ui.add_space(4.0);
 

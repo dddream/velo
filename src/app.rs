@@ -4,6 +4,7 @@ use crate::fs::batch_rename::validate_windows_filename;
 use crate::fs::diff::{compute_dual_diff, DualDiffResult};
 use crate::fs::dir_cache::DirCache;
 use crate::fs::dir_size::DirSizeCache;
+mod keyboard;
 mod navigation;
 mod tabs;
 use crate::fs::media_convert::convert_and_resize_image;
@@ -169,6 +170,9 @@ pub struct VeloApp {
     dedup_modal: DedupModalState,
     drag: DragState,
     right_drag_menu: Option<RightDragMenuState>,
+    file_keys: crate::win::file_keys::FileKeys,
+    alt_hints: keyboard::AltHints,
+    terminal: Option<keyboard::Terminal>,
     ole_drop: OleDropHost,
     hotkey_ipc: HotkeyIpcHost,
     allow_close: Arc<AtomicBool>,
@@ -318,6 +322,9 @@ impl VeloApp {
             dedup_modal: DedupModalState::default(),
             drag: DragState::default(),
             right_drag_menu: None,
+            file_keys: Default::default(),
+            alt_hints: Default::default(),
+            terminal: None,
             ole_drop: OleDropHost::new(initial_drop_dir),
             hotkey_ipc: HotkeyIpcHost::new(),
             allow_close: Arc::new(AtomicBool::new(false)),
@@ -1153,508 +1160,24 @@ impl VeloApp {
         self.tick_lookahead_preload(ctx);
     }
 
-    fn handle_keyboard(
-        &mut self,
-        ctx: &egui::Context,
-        has_active_conflict: bool,
-        actions: &mut Vec<AppAction>,
-    ) {
-        let active_pane = self.config.active_pane;
-        let blocking_modal_open = self.task_ui.confirm_fast_delete.is_some()
-            || self.treemap.open
-            || self.network.open
-            || self.zip_browser.open
-            || self.workspace_dialog.open
-            || self.task_ui.new_item_modal.is_some()
-            || self.batch_rename.open
-            || self.media_modal.open
-            || has_active_conflict;
-        let other_modal_open = self.command_palette.open
-            || self.drive_switcher.open
-            || self.quick_look.open
-            || self.dedup_modal.open
-            || self.search_panel.open
-            || self.settings_modal.open
-            || self.tag_modal.is_some()
-            || self.right_drag_menu.is_some()
-            || blocking_modal_open;
-
-        let (ctrl, shift, alt) = ctx.input(|i| {
-            (
-                i.modifiers.ctrl || i.modifiers.command,
-                i.modifiers.shift,
-                i.modifiers.alt,
-            )
-        });
-
-        // Toggle visual hotkey infographic on Shift + / ('?' or full-width '？' under CJK IME)
-        if !other_modal_open
-            && !ctx.wants_keyboard_input()
-            && !self.toolbar.editing_path
-            && !ctrl
-            && !alt
-        {
-            let pressed_question = ctx.input(|i| {
-                (i.modifiers.shift && i.key_pressed(egui::Key::Slash))
-                    || i.key_pressed(egui::Key::Questionmark)
-                    || i.events
-                        .iter()
-                        .any(|ev| matches!(ev, egui::Event::Text(s) if s == "?" || s == "？"))
-            });
-            if pressed_question {
-                self.hotkey_overlay.open = !self.hotkey_overlay.open;
-                return;
-            }
-        }
-
-        let modal_open = other_modal_open || self.hotkey_overlay.open;
-
-        if !blocking_modal_open && ctrl && ctx.input(|i| i.key_pressed(egui::Key::Comma)) {
-            self.hotkey_overlay.open = false;
-            self.drive_switcher.open = false;
-            self.settings_modal.open = !self.settings_modal.open;
-            return;
-        }
-
-        if !blocking_modal_open && ctrl && ctx.input(|i| i.key_pressed(egui::Key::K)) {
-            self.hotkey_overlay.open = false;
-            self.drive_switcher.open = false;
-            if self.command_palette.open {
-                self.command_palette.open = false;
-            } else {
-                actions.push(AppAction::OpenCommandPalette);
-            }
-            return;
-        }
-
-        // Quick Drive Switcher (Alt+D or Alt+F1): press drive letter to jump instantly
-        if !blocking_modal_open
-            && alt
-            && !ctrl
-            && !ctx.wants_keyboard_input()
-            && !self.toolbar.editing_path
-            && ctx.input(|i| i.key_pressed(egui::Key::D) || i.key_pressed(egui::Key::F1))
-        {
-            self.hotkey_overlay.open = false;
-            self.command_palette.open = false;
-            if self.drive_switcher.open {
-                self.drive_switcher.open = false;
-            } else {
-                actions.push(AppAction::OpenDriveSwitcher);
-            }
-            return;
-        }
-
-        if modal_open {
-            return;
-        }
-
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::L)) {
-            let dir = self.pane(active_pane).active().current_dir.clone();
-            self.toolbar.editing_path = true;
-            self.toolbar.path_input = dir.to_string_lossy().into_owned();
-            self.toolbar.request_focus_path = true;
-            return;
-        }
-
-        if ctx.wants_keyboard_input() || self.toolbar.editing_path {
-            return;
-        }
-
-        if ctrl && !alt {
-            let shortcut = ctx.input(|i| tabs::shortcut(i, shift, self.pane(active_pane)));
-            if let Some(action) = shortcut {
-                actions.push(action);
-                return;
-            }
-        }
-
-        if ctrl && shift && !alt {
-            if ctx.input(|i| i.key_pressed(egui::Key::M)) {
-                actions.push(AppAction::OpenTreemap(
-                    self.pane(active_pane).active().current_dir.clone(),
-                ));
-                return;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::R)) {
-                actions.push(AppAction::OpenNetwork);
-                return;
-            }
-        }
-        if ctrl && shift && ctx.input(|i| i.key_pressed(egui::Key::F)) {
-            let dir = self.pane(active_pane).active().current_dir.clone();
-            actions.push(AppAction::OpenDedupModal(dir));
-            return;
-        }
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::F)) {
-            let dir = self.pane(active_pane).active().current_dir.clone();
-            actions.push(AppAction::OpenSearchPanel(Some(dir)));
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::F3)) {
-            actions.push(AppAction::ToggleDualPane);
-            return;
-        }
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::D)) {
-            actions.push(AppAction::ToggleDiffMode);
-            return;
-        }
-        if ctrl && shift && ctx.input(|i| i.key_pressed(egui::Key::W)) {
-            actions.push(AppAction::ToggleWhaleMode);
-            return;
-        }
-        if alt && ctx.input(|i| i.key_pressed(egui::Key::I)) {
-            actions.push(AppAction::ToggleInspector);
-            return;
-        }
-        // Ctrl+1..5 view modes
-        if ctrl && !alt && !shift {
-            for (mode, key) in [
-                (ViewMode::Details, egui::Key::Num1),
-                (ViewMode::CompactList, egui::Key::Num2),
-                (ViewMode::MediumThumbs, egui::Key::Num3),
-                (ViewMode::LargeThumbs, egui::Key::Num4),
-                (ViewMode::Photos, egui::Key::Num5),
-            ] {
-                if ctx.input(|i| i.key_pressed(key)) {
-                    actions.push(AppAction::SetViewMode(mode));
-                    return;
-                }
-            }
-        }
-        // Ctrl + Mouse Wheel smooth View Mode zoom (Details <-> List <-> Medium <-> Large)
-        if ctrl
-            && !alt
-            && self
-                .last_wheel_view_change
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(160))
-        {
-            let wheel_dir = ctx.input(|i| {
-                for ev in &i.events {
-                    if let egui::Event::MouseWheel { delta, .. } = ev {
-                        if delta.y > 0.0 {
-                            return 1i8;
-                        } else if delta.y < 0.0 {
-                            return -1i8;
-                        }
-                    }
-                }
-                let z = i.zoom_delta();
-                if z > 1.01 {
-                    1i8
-                } else if z < 0.99 {
-                    -1i8
-                } else {
-                    0i8
-                }
-            });
-            if wheel_dir != 0 {
-                let cur_dir = self.pane(active_pane).active().current_dir.clone();
-                let cur_vm = self.config.view_mode_for(&cur_dir);
-                let next = if wheel_dir > 0 {
-                    cur_vm.zoom_in()
-                } else {
-                    cur_vm.zoom_out()
-                };
-                if next != cur_vm {
-                    self.last_wheel_view_change = Some(Instant::now());
-                    actions.push(AppAction::SetViewMode(next));
-                    return;
-                }
-            }
-        }
-        // Alt+1..4 instant tab context switch (inspired by nnn)
-        if alt {
-            for (idx, key) in [
-                egui::Key::Num1,
-                egui::Key::Num2,
-                egui::Key::Num3,
-                egui::Key::Num4,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if ctx.input(|i| i.key_pressed(key)) {
-                    if idx < self.pane(active_pane).tabs.len() {
-                        actions.push(AppAction::SwitchTab {
-                            pane: active_pane,
-                            index: idx,
-                        });
-                    }
-                    return;
-                }
-            }
-        }
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::H)) {
-            actions.push(AppAction::ToggleShowHidden);
-            return;
-        }
-        // Open PowerShell (Ctrl+` or Alt+T) / CMD (Ctrl+Shift+` or Alt+Shift+T) in current folder
-        if (ctrl && !alt && ctx.input(|i| i.key_pressed(egui::Key::Backtick)))
-            || (alt && !ctrl && ctx.input(|i| i.key_pressed(egui::Key::T)))
-        {
-            let dir = self.pane(active_pane).active().current_dir.clone();
-            if shift {
-                actions.push(AppAction::OpenCmd(dir));
-            } else {
-                actions.push(AppAction::OpenPowerShell(dir));
-            }
-            return;
-        }
-        if ctrl && !shift && ctx.input(|i| i.key_pressed(egui::Key::W)) {
-            let idx = self.pane(active_pane).active_tab;
-            if self.pane(active_pane).tabs.len() > 1 {
-                actions.push(AppAction::CloseTab {
-                    pane: active_pane,
-                    index: idx,
-                });
-            }
-            return;
-        }
-        if ctrl && shift && ctx.input(|i| i.key_pressed(egui::Key::N)) {
-            actions.push(AppAction::OpenNewItemModal {
-                pane: active_pane,
-                is_dir: true,
-            });
-            return;
-        }
-        if ctrl && alt && ctx.input(|i| i.key_pressed(egui::Key::N)) {
-            actions.push(AppAction::OpenNewItemModal {
-                pane: active_pane,
-                is_dir: false,
-            });
-            return;
-        }
-        if alt && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-            actions.push(AppAction::GoBack(active_pane));
-            return;
-        }
-        if alt && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-            actions.push(AppAction::GoForward(active_pane));
-            return;
-        }
-        if alt && ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            actions.push(AppAction::GoUp(active_pane));
-            return;
-        }
-        if alt && ctx.input(|i| i.key_pressed(egui::Key::S)) {
-            let sel = self.pane(active_pane).active().selected_paths_ordered();
-            if sel.is_empty() {
-                actions.push(AppAction::ToggleShelf);
-            } else {
-                actions.push(AppAction::AddToShelf(sel));
-            }
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
-            actions.push(AppAction::Refresh(active_pane));
-            actions.push(AppAction::RefreshDrives);
-            return;
-        }
-
-        if ctrl && !shift && ctx.input(|i| i.key_pressed(egui::Key::Z)) {
-            actions.push(AppAction::Undo);
-            return;
-        }
-        if (ctrl && ctx.input(|i| i.key_pressed(egui::Key::Y)))
-            || (ctrl && shift && ctx.input(|i| i.key_pressed(egui::Key::Z)))
-        {
-            actions.push(AppAction::Redo);
-            return;
-        }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::Tab) || i.key_pressed(egui::Key::F6))
-            && self.config.dual_pane
-        {
-            actions.push(AppAction::FocusPane(active_pane.other()));
-            return;
-        }
-
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::A)) {
-            let tab = self.pane_mut(active_pane).active_mut();
-            tab.selected.clear();
-            for &idx in &tab.visible_indices {
-                if let Some(e) = tab.entries.get(idx) {
-                    tab.selected.insert(e.path.clone());
-                }
-            }
-            tab.mark_selection_changed();
-            return;
-        }
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::C)) {
-            actions.push(AppAction::CopySelected(active_pane));
-            return;
-        }
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::X)) {
-            actions.push(AppAction::CutSelected(active_pane));
-            return;
-        }
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::V)) {
-            actions.push(AppAction::PasteInto(active_pane));
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
-            actions.push(AppAction::StartInlineRename(active_pane));
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Delete)) {
-            if shift {
-                actions.push(AppAction::RequestFastDelete(active_pane));
-            } else {
-                actions.push(AppAction::DeleteToRecycleBin(active_pane));
-            }
-            return;
-        }
-
-        let grid_cols = self.pane(active_pane).active().last_grid_cols.max(1) as isize;
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
-            self.pane_mut(active_pane)
-                .active_mut()
-                .move_vertical(1, shift);
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
-            self.pane_mut(active_pane)
-                .active_mut()
-                .move_vertical(-1, shift);
-            return;
-        }
-        if !alt && grid_cols > 1 && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
-            self.pane_mut(active_pane)
-                .active_mut()
-                .move_cursor(1, shift);
-            return;
-        }
-        if !alt && grid_cols > 1 && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
-            self.pane_mut(active_pane)
-                .active_mut()
-                .move_cursor(-1, shift);
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
-            self.pane_mut(active_pane)
-                .active_mut()
-                .move_cursor(16, shift);
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
-            self.pane_mut(active_pane)
-                .active_mut()
-                .move_cursor(-16, shift);
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Home)) {
-            let tab = self.pane_mut(active_pane).active_mut();
-            if !tab.visible_indices.is_empty() {
-                tab.select_row(0, false, shift);
-                tab.scroll_to_row = Some(0);
-            }
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::End)) {
-            let tab = self.pane_mut(active_pane).active_mut();
-            if !tab.visible_indices.is_empty() {
-                let last = tab.visible_indices.len() - 1;
-                tab.select_row(last, false, shift);
-                tab.scroll_to_row = Some(last);
-            }
-            return;
-        }
-        // Spacebar Quick Look (only when no active type-to-filter query is being typed)
-        if !ctrl
-            && !alt
-            && !shift
-            && self.pane(active_pane).active().filter_query.is_empty()
-            && ctx.input(|i| i.key_pressed(egui::Key::Space))
-        {
-            actions.push(AppAction::OpenQuickLook(active_pane));
-            return;
-        }
-        // Alt+Enter -> Windows native Properties dialog
-        if alt && !ctrl && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            let tab = self.pane(active_pane).active();
-            let target = tab
-                .primary_selected_entry()
-                .map(|e| e.path.clone())
-                .unwrap_or_else(|| tab.current_dir.clone());
-            actions.push(AppAction::ShowProperties(target));
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-            let tab = self.pane(active_pane).active();
-            if let Some(row) = tab.cursor_row {
-                if let Some(entry) = tab
-                    .visible_indices
-                    .get(row)
-                    .and_then(|&i| tab.entries.get(i))
-                {
-                    if entry.is_dir {
-                        actions.push(AppAction::Navigate {
-                            pane: active_pane,
-                            path: entry.path.clone(),
-                            select_item: None,
-                        });
-                    } else {
-                        actions.push(AppAction::OpenPath(entry.path.clone()));
-                    }
-                }
-            }
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
-            let has_filter = !self.pane(active_pane).active().filter_query.is_empty();
-            if has_filter {
-                self.pane_mut(active_pane).active_mut().filter_query.pop();
-                actions.push(AppAction::FilterChanged(active_pane));
-            } else {
-                actions.push(AppAction::GoUp(active_pane));
-            }
-            return;
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.navigation.is_pending(active_pane) {
-                self.navigation.cancel(active_pane);
-                return;
-            }
-            let has_filter = !self.pane(active_pane).active().filter_query.is_empty();
-            if has_filter {
-                self.pane_mut(active_pane).active_mut().filter_query.clear();
-                actions.push(AppAction::FilterChanged(active_pane));
-            } else {
-                let tab = self.pane_mut(active_pane).active_mut();
-                tab.selected.clear();
-                tab.mark_selection_changed();
-            }
-            return;
-        }
-
-        if !ctrl && !alt {
-            let typed: String = ctx.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|ev| match ev {
-                        egui::Event::Text(s) => Some(s.as_str()),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            let clean: String = typed.chars().filter(|c| !c.is_control()).collect();
-            if !clean.is_empty() {
-                self.pane_mut(active_pane)
-                    .active_mut()
-                    .filter_query
-                    .push_str(&clean);
-                actions.push(AppAction::FilterChanged(active_pane));
-            }
-        }
-    }
-
     fn on_active_tab_changed(&mut self, pane: PaneId, ctx: &egui::Context) {
         self.navigation.cancel(pane);
         self.pane_mut(pane).renaming_tab = None;
         self.config_dirty = true;
         // Only the active tab has a watcher. Revalidate even a previously nonempty tab.
         self.trigger_scan_active_tab(pane, true, ctx);
+    }
+
+    fn add_to_shelf(&mut self, paths: Vec<PathBuf>) {
+        let added = self.shelf.add_paths(&paths);
+        if added > 0 {
+            self.set_toast(
+                format!("Shelf +{} ({})", added, self.shelf.items.len()),
+                false,
+            );
+        } else {
+            self.shelf.open = true;
+        }
     }
 
     fn process_actions(&mut self, actions: Vec<AppAction>, ctx: &egui::Context) {
@@ -1715,13 +1238,7 @@ impl VeloApp {
                     let dir = self.pane(pane).active().current_dir.clone();
                     self.dir_sizes.invalidate_under(&dir);
                     self.trigger_scan_active_tab(pane, false, ctx);
-                }
-                AppAction::RefreshAll => {
                     self.refresh_drives_async(ctx);
-                    self.trigger_scan_active_tab(PaneId::Left, false, ctx);
-                    if self.config.dual_pane {
-                        self.trigger_scan_active_tab(PaneId::Right, false, ctx);
-                    }
                 }
                 AppAction::NewTab { pane, path } => {
                     let dir = path.unwrap_or_else(|| self.pane(pane).active().current_dir.clone());
@@ -1884,6 +1401,14 @@ impl VeloApp {
                     self.config_dirty = true;
                     self.save_config_now(ctx);
                 }
+                AppAction::SetDefaultViewMode(mode) => {
+                    self.config.view_mode = mode;
+                    self.config_dirty = true;
+                }
+                AppAction::SetClassicShortcuts(classic) => {
+                    self.config.classic_shortcuts = classic;
+                    self.config_dirty = true;
+                }
                 AppAction::SetViewMode(mode) => {
                     let cur_dir = self
                         .pane(self.config.active_pane)
@@ -1891,9 +1416,6 @@ impl VeloApp {
                         .current_dir
                         .clone();
                     self.config.set_view_mode_for(&cur_dir, mode);
-                    if self.settings_modal.open {
-                        self.config.view_mode = mode;
-                    }
                     self.config_dirty = true;
                     let t = i18n::strings(self.config.language);
                     let lbl = match mode {
@@ -2268,20 +1790,17 @@ impl VeloApp {
                     }
                     Err(e) => self.set_toast(e, true),
                 },
-                AppAction::ToggleShelf => {
-                    self.shelf.open = !self.shelf.open;
-                }
-                AppAction::AddToShelf(paths) => {
-                    let added = self.shelf.add_paths(&paths);
-                    if added > 0 {
-                        self.set_toast(
-                            format!("Shelf +{} ({})", added, self.shelf.items.len()),
-                            false,
-                        );
+                AppAction::ToggleShelf => self.shelf.open = !self.shelf.open,
+                AppAction::ShelfShortcut(pane) => {
+                    if self.config.classic_shortcuts
+                        && !self.pane(pane).active().selected.is_empty()
+                    {
+                        self.add_to_shelf(self.pane(pane).active().selected_paths_ordered());
                     } else {
-                        self.shelf.open = true;
+                        self.shelf.open = !self.shelf.open;
                     }
                 }
+                AppAction::AddToShelf(paths) => self.add_to_shelf(paths),
                 AppAction::ShelfCopyTo(pane) => {
                     if !self.shelf.items.is_empty() {
                         let dest_dir = self.pane(pane).active().current_dir.clone();
@@ -2329,6 +1848,7 @@ impl VeloApp {
                         self.dir_sizes.compute_dirs(dirs, ctx.clone());
                     }
                 }
+                AppAction::OpenTerminal(dir) => self.terminal = Some(keyboard::Terminal::new(dir)),
                 AppAction::OpenPowerShell(dir) => {
                     if let Err(e) = win::shell::open_powershell_in(&dir) {
                         self.set_toast(e, true);
@@ -2918,6 +2438,7 @@ impl eframe::App for VeloApp {
 
         self.ole_drop.ensure_registered(ctx);
         if let Some(hwnd) = self.ole_drop.hwnd() {
+            self.file_keys.ensure_installed(hwnd);
             let s = i18n::strings(self.config.language);
             self.hotkey_ipc.ensure_started(
                 hwnd,
@@ -2957,7 +2478,12 @@ impl eframe::App for VeloApp {
 
         let (active_ops_count, has_active_conflict) = self.ops.active_summary();
 
-        self.handle_keyboard(ctx, has_active_conflict, &mut actions);
+        let show_alt_hints = self.handle_keyboard(ctx, has_active_conflict, &mut actions);
+        let switched_by_tab = actions
+            .iter()
+            .any(|a| matches!(a, AppAction::SwitchTab { .. } | AppAction::FocusPane(_)))
+            && ctx.input(|i| i.key_pressed(egui::Key::Tab));
+        let classic = self.config.classic_shortcuts;
 
         let screen_rect = ctx.screen_rect();
         if screen_rect.width().is_finite()
@@ -2978,7 +2504,11 @@ impl eframe::App for VeloApp {
                 tab.can_go_up(),
             )
         };
-        let undo_label = self.undo.peek_undo_label();
+        let tab_info = (
+            self.pane(active_pane).active_tab,
+            self.pane(active_pane).tabs.len(),
+        );
+        let undo_label = self.undo.peek_undo_label().filter(|_| self.undo.can_undo());
         let redo_label = self.undo.peek_redo_label();
 
         let left_view_mode = if self.whale_mode && active_pane == PaneId::Left {
@@ -3032,6 +2562,9 @@ impl eframe::App for VeloApp {
                     self.shelf.open,
                     active_ops_count,
                     &mut self.toolbar,
+                    tab_info,
+                    show_alt_hints,
+                    classic,
                     &mut actions,
                 );
             });
@@ -3087,6 +2620,8 @@ impl eframe::App for VeloApp {
                     &self.drives,
                     tag_counts,
                     &mut self.drag,
+                    show_alt_hints,
+                    classic,
                     &mut actions,
                 );
             });
@@ -3360,6 +2895,10 @@ impl eframe::App for VeloApp {
             &self.drives,
             [&self.left_pane, &self.right_pane],
             self.previous_workspace.is_some(),
+            classic,
+            self.config.language,
+            undo_label.as_deref(),
+            redo_label.as_deref(),
             &mut actions,
         );
 
@@ -3398,7 +2937,8 @@ impl eframe::App for VeloApp {
             &mut self.settings_modal,
             self.config.language,
             self.config.theme,
-            active_view_mode,
+            self.config.view_mode,
+            classic,
             self.config.thumbnail_disk_cache,
             &self.thumbnails,
             self.config.show_hidden,
@@ -3413,7 +2953,19 @@ impl eframe::App for VeloApp {
         );
 
         self.show_tag_modal(ctx, &pal, t, &mut actions);
-        show_hotkey_overlay(ctx, &pal, t, &mut self.hotkey_overlay);
+        show_hotkey_overlay(
+            ctx,
+            &pal,
+            t,
+            &mut self.hotkey_overlay,
+            classic,
+            self.config.language,
+        );
+        if let Some(terminal) = &mut self.terminal {
+            if terminal.show(ctx, t, &mut actions) {
+                self.terminal = None;
+            }
+        }
         show_dedup_modal(
             ctx,
             &pal,
@@ -4102,6 +3654,15 @@ impl eframe::App for VeloApp {
             }
         }
 
+        if switched_by_tab {
+            // egui also moves widget focus on Tab. Keep subsequent file
+            // shortcuts with the pane that just received the keyboard.
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
         if !actions.is_empty() {
             self.process_actions(actions, ctx);
             ctx.request_repaint();

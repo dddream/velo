@@ -1,8 +1,9 @@
 use crate::config::{AppConfig, ThemeMode};
 use crate::fs::search::fuzzy_match_score;
-use crate::i18n::Strings;
+use crate::i18n::{Language, Strings};
 use crate::model::{format_size, DriveInfo, PaneId, ViewMode};
 use crate::ui::file_list::PaneState;
+use crate::ui::hotkey_overlay::tr;
 use crate::ui::theme::Palette;
 use crate::ui::AppAction;
 use eframe::egui::{self, CornerRadius, RichText};
@@ -71,257 +72,291 @@ struct PaletteEntry {
     action: AppAction,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commands(
     t: &Strings,
     active_pane: PaneId,
     current_dir: &Path,
     drives: &[DriveInfo],
     has_previous: bool,
+    classic: bool,
+    language: Language,
+    undo_label: Option<&str>,
+    redo_label: Option<&str>,
+    has_selection: bool,
 ) -> Vec<PaletteEntry> {
-    let mut entries = vec![
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.drive_switcher_title.into(),
-            subtitle: t.drive_switcher_hint.into(),
-            shortcut: "Alt+D".into(),
-            action: AppAction::OpenDriveSwitcher,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.hk_cmd_open.into(),
-            subtitle: t.hk_title.into(),
-            shortcut: "Shift+/ (?)".into(),
-            action: AppAction::ToggleHotkeyOverlay,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.settings_title.into(),
-            subtitle: t.tip_settings.into(),
-            shortcut: "Ctrl+,".into(),
-            action: AppAction::OpenSettings,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.ctx_quick_look.into(),
-            subtitle: t.hk_power_quicklook.into(),
-            shortcut: "Space".into(),
-            action: AppAction::OpenQuickLook(active_pane),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.dedup_title.into(),
-            subtitle: current_dir.to_string_lossy().into_owned(),
-            shortcut: "Ctrl+Shift+F".into(),
-            action: AppAction::OpenDedupModal(current_dir.to_path_buf()),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.search_title.into(),
-            subtitle: current_dir.to_string_lossy().into_owned(),
-            shortcut: "Ctrl+F".into(),
-            action: AppAction::OpenSearchPanel(Some(current_dir.to_path_buf())),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: format!("{}: {}", t.view_menu, t.view_details),
-            subtitle: t.tip_view_mode.into(),
-            shortcut: "Ctrl+1".into(),
-            action: AppAction::SetViewMode(ViewMode::Details),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: format!("{}: {}", t.view_menu, t.view_list),
-            subtitle: t.tip_view_mode.into(),
-            shortcut: "Ctrl+2".into(),
-            action: AppAction::SetViewMode(ViewMode::CompactList),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: format!("{}: {}", t.view_menu, t.view_medium),
-            subtitle: t.tip_view_mode.into(),
-            shortcut: "Ctrl+3".into(),
-            action: AppAction::SetViewMode(ViewMode::MediumThumbs),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: format!("{}: {}", t.view_menu, t.view_large),
-            subtitle: t.tip_view_mode.into(),
-            shortcut: "Ctrl+4".into(),
-            action: AppAction::SetViewMode(ViewMode::LargeThumbs),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.view_photos.into(),
-            subtitle: t.view_menu.into(),
-            shortcut: "Ctrl+5".into(),
-            action: AppAction::SetViewMode(ViewMode::Photos),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.network.into(),
-            subtitle: "SMB · SFTP · FTP · FTPS".into(),
-            shortcut: "Ctrl+Shift+R".into(),
-            action: AppAction::OpenNetwork,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.treemap.into(),
-            subtitle: current_dir.display().to_string(),
-            shortcut: "Ctrl+Shift+M".into(),
-            action: AppAction::OpenTreemap(current_dir.to_path_buf()),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.whale_banner.into(),
-            subtitle: t.tip_whale.into(),
-            shortcut: "Ctrl+Shift+W".into(),
-            action: AppAction::ToggleWhaleMode,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.inspector_title.into(),
-            subtitle: t.tip_inspector.into(),
-            shortcut: "Alt+I".into(),
-            action: AppAction::ToggleInspector,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.tip_dual_pane.into(),
-            subtitle: t.btn_dual_pane.into(),
-            shortcut: "F3".into(),
-            action: AppAction::ToggleDualPane,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.tip_diff.into(),
-            subtitle: t.diff_title.into(),
-            shortcut: "Ctrl+D".into(),
-            action: AppAction::ToggleDiffMode,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.shelf_title.into(),
-            subtitle: t.shelf_hint.into(),
-            shortcut: "Alt+S".into(),
-            action: AppAction::ToggleShelf,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.undo_prefix.into(),
-            subtitle: t.tip_undo_none.into(),
-            shortcut: "Ctrl+Z".into(),
-            action: AppAction::Undo,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.redo_prefix.into(),
-            subtitle: t.tip_redo_none.into(),
-            shortcut: "Ctrl+Y".into(),
-            action: AppAction::Redo,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.ctx_calc_all_sizes.into(),
-            subtitle: t.tip_calc_dir_sizes.into(),
-            shortcut: String::new(),
-            action: AppAction::CalculateAllDirSizes(active_pane),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.batch_title.into(),
-            subtitle: t.ctx_batch_rename.into(),
-            shortcut: String::new(),
-            action: AppAction::OpenBatchRename(active_pane),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.ctx_open_powershell.into(),
-            subtitle: current_dir.to_string_lossy().into_owned(),
-            shortcut: "Ctrl+`".into(),
-            action: AppAction::OpenPowerShell(current_dir.to_path_buf()),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.ctx_open_cmd.into(),
-            subtitle: current_dir.to_string_lossy().into_owned(),
-            shortcut: "Ctrl+Shift+`".into(),
-            action: AppAction::OpenCmd(current_dir.to_path_buf()),
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.new_folder_title.into(),
-            subtitle: current_dir.to_string_lossy().into_owned(),
-            shortcut: "Ctrl+Shift+N".into(),
-            action: AppAction::OpenNewItemModal {
-                pane: active_pane,
-                is_dir: true,
-            },
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.tip_hidden.into(),
-            subtitle: t.btn_hidden.into(),
-            shortcut: "Ctrl+H".into(),
-            action: AppAction::ToggleShowHidden,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.queue_title.into(),
-            subtitle: t.tip_queue.into(),
-            shortcut: String::new(),
-            action: AppAction::ToggleTaskQueueDrawer,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.tip_theme.into(),
-            subtitle: t.settings_appearance.into(),
-            shortcut: String::new(),
-            action: AppAction::ToggleTheme,
-        },
-        PaletteEntry {
-            category: t.cat_action,
-            title: t.tip_refresh.into(),
-            subtitle: t.ctx_refresh.into(),
-            shortcut: "F5".into(),
-            action: AppAction::RefreshAll,
-        },
-    ];
-
-    for (title, shortcut, action) in [
-        (t.workspaces, "Ctrl+Shift+S", AppAction::OpenWorkspaces),
-        (t.find_tab, "Ctrl+Shift+A", AppAction::FindTab),
-        (t.find_folder, "Ctrl+P", AppAction::FindFolder),
-        (t.tab_reopen, "Ctrl+Shift+T", AppAction::ReopenTab),
-    ] {
+    let mut entries = Vec::new();
+    let dir = current_dir.to_string_lossy();
+    let mut add = |title: &str, subtitle: &str, shortcut: &str, action| {
         entries.push(PaletteEntry {
             category: t.cat_action,
             title: title.into(),
-            subtitle: String::new(),
+            subtitle: subtitle.into(),
             shortcut: shortcut.into(),
             action,
         });
-    }
+    };
     if has_previous {
-        entries.insert(
-            0,
-            PaletteEntry {
-                category: t.cat_action,
-                title: t.workspace_previous.into(),
-                subtitle: String::new(),
-                shortcut: String::new(),
-                action: AppAction::PreviousWorkspace,
-            },
+        add(t.workspace_previous, "", "", AppAction::PreviousWorkspace);
+    }
+    add(
+        t.find_tab,
+        "",
+        if classic {
+            "Alt+A / Ctrl+Shift+A"
+        } else {
+            "Alt+A"
+        },
+        AppAction::FindTab,
+    );
+    add(t.find_folder, "", "Ctrl+P", AppAction::FindFolder);
+    add(t.tab_reopen, "", "Ctrl+Shift+T", AppAction::ReopenTab);
+    add(
+        t.workspaces,
+        "",
+        if classic {
+            "Alt+W / Ctrl+Shift+S"
+        } else {
+            "Alt+W"
+        },
+        AppAction::OpenWorkspaces,
+    );
+    add(
+        t.network,
+        "NAS · SMB · SFTP · FTP · FTPS",
+        if classic {
+            "Alt+N / Ctrl+Shift+R"
+        } else {
+            "Alt+N"
+        },
+        AppAction::OpenNetwork,
+    );
+    add(
+        t.treemap,
+        &dir,
+        if classic {
+            "Alt+M / Ctrl+Shift+M"
+        } else {
+            "Alt+M"
+        },
+        AppAction::OpenTreemap(current_dir.into()),
+    );
+    add(
+        t.search_title,
+        &dir,
+        "Ctrl+F",
+        AppAction::OpenSearchPanel(Some(current_dir.into())),
+    );
+    add(
+        t.dedup_title,
+        &dir,
+        if classic { "Ctrl+Shift+F" } else { "" },
+        AppAction::OpenDedupModal(current_dir.into()),
+    );
+    add(
+        t.new_file_title,
+        &dir,
+        if classic {
+            "Ctrl+N / Ctrl+Alt+N"
+        } else {
+            "Ctrl+N"
+        },
+        AppAction::OpenNewItemModal {
+            pane: active_pane,
+            is_dir: false,
+        },
+    );
+    add(
+        t.new_folder_title,
+        &dir,
+        "Ctrl+Shift+N",
+        AppAction::OpenNewItemModal {
+            pane: active_pane,
+            is_dir: true,
+        },
+    );
+    add(
+        t.drive_switcher_title,
+        t.drive_switcher_hint,
+        if classic { "Alt+D / Alt+F1" } else { "Alt+D" },
+        AppAction::OpenDriveSwitcher,
+    );
+    add(
+        t.hk_cmd_open,
+        t.hk_title,
+        "F1 / ?",
+        AppAction::ToggleHotkeyOverlay,
+    );
+    add(t.settings_title, "", "Ctrl+,", AppAction::OpenSettings);
+    add(
+        t.ctx_open_terminal,
+        &dir,
+        if classic { "" } else { "Alt+T" },
+        AppAction::OpenTerminal(current_dir.into()),
+    );
+    add(
+        t.ctx_open_powershell,
+        &dir,
+        if classic { "Alt+T / Ctrl+`" } else { "" },
+        AppAction::OpenPowerShell(current_dir.into()),
+    );
+    add(
+        t.ctx_open_cmd,
+        &dir,
+        if classic {
+            "Alt+Shift+T / Ctrl+Shift+`"
+        } else {
+            ""
+        },
+        AppAction::OpenCmd(current_dir.into()),
+    );
+    let toggle = tr(
+        language,
+        [
+            "Show or hide shelf",
+            "顯示或隱藏暫存架",
+            "显示或隐藏暂存架",
+            "シェルフの表示切替",
+        ],
+    );
+    if classic && has_selection {
+        add(
+            t.ctx_add_shelf,
+            t.shelf_hint,
+            "Alt+S",
+            AppAction::ShelfShortcut(active_pane),
+        );
+        add(toggle, t.shelf_title, "", AppAction::ToggleShelf);
+    } else {
+        add(
+            toggle,
+            t.shelf_title,
+            "Alt+S",
+            AppAction::ShelfShortcut(active_pane),
+        );
+        // Resolve the actual paths only on activation, not on every repaint.
+        add(
+            t.ctx_add_shelf,
+            t.shelf_hint,
+            "",
+            AppAction::AddToShelf(Vec::new()),
         );
     }
-
+    add(
+        t.undo_prefix,
+        undo_label.unwrap_or(t.tip_undo_none),
+        "Ctrl+Z",
+        AppAction::Undo,
+    );
+    add(
+        t.redo_prefix,
+        redo_label.unwrap_or(t.tip_redo_none),
+        if classic {
+            "Ctrl+Y / Ctrl+Shift+Z"
+        } else {
+            "Ctrl+Y"
+        },
+        AppAction::Redo,
+    );
+    add(
+        t.hk_power_quicklook,
+        &dir,
+        "Space",
+        AppAction::OpenQuickLook(active_pane),
+    );
+    add(t.hk_power_dual, "", "F3", AppAction::ToggleDualPane);
+    add(t.diff_title, "", "Ctrl+D", AppAction::ToggleDiffMode);
+    add(t.inspector_title, "", "Alt+I", AppAction::ToggleInspector);
+    add(t.hk_power_hidden, "", "Ctrl+H", AppAction::ToggleShowHidden);
+    add(
+        t.whale_banner,
+        &dir,
+        if classic { "Ctrl+Shift+W" } else { "" },
+        AppAction::ToggleWhaleMode,
+    );
+    add(
+        t.ctx_calc_all_sizes,
+        t.tip_calc_dir_sizes,
+        "",
+        AppAction::CalculateAllDirSizes(active_pane),
+    );
+    add(
+        t.batch_title,
+        &dir,
+        "",
+        AppAction::OpenBatchRename(active_pane),
+    );
+    add(
+        t.hk_ops_rename,
+        &dir,
+        "F2",
+        AppAction::StartInlineRename(active_pane),
+    );
+    add(
+        t.queue_title,
+        t.tip_queue,
+        "",
+        AppAction::ToggleTaskQueueDrawer,
+    );
+    add(
+        t.tip_theme,
+        t.settings_appearance,
+        "",
+        AppAction::ToggleTheme,
+    );
+    add(
+        tr(
+            language,
+            [
+                "Refresh current folder",
+                "重新整理目前資料夾",
+                "刷新当前文件夹",
+                "現在のフォルダーを更新",
+            ],
+        ),
+        &dir,
+        "F5",
+        AppAction::Refresh(active_pane),
+    );
+    add(t.tip_refresh_drives, "", "", AppAction::RefreshDrives);
+    add(
+        tr(
+            language,
+            ["New tab", "新增分頁", "新建标签页", "新しいタブ"],
+        ),
+        &dir,
+        "Ctrl+T",
+        AppAction::NewTab {
+            pane: active_pane,
+            path: None,
+        },
+    );
+    add(
+        t.hk_search_cmd,
+        "",
+        if classic {
+            "Ctrl+K / Ctrl+Shift+P"
+        } else {
+            "Ctrl+K"
+        },
+        AppAction::OpenCommandPalette,
+    );
+    for (title, shortcut, mode) in [
+        (t.view_details, "Ctrl+1", ViewMode::Details),
+        (t.view_list, "Ctrl+2", ViewMode::CompactList),
+        (t.view_medium, "Ctrl+3", ViewMode::MediumThumbs),
+        (t.view_large, "Ctrl+4", ViewMode::LargeThumbs),
+        (t.view_photos, "Ctrl+5", ViewMode::Photos),
+    ] {
+        add(title, t.view_menu, shortcut, AppAction::SetViewMode(mode));
+    }
     for mode in ThemeMode::ALL {
-        entries.push(PaletteEntry {
-            category: t.cat_action,
-            title: format!("Theme: {}", mode.display_name()),
-            subtitle: t.settings_appearance.into(),
-            shortcut: String::new(),
-            action: AppAction::SetTheme(mode),
-        });
+        add(
+            mode.display_name(),
+            t.settings_appearance,
+            "",
+            AppAction::SetTheme(mode),
+        );
     }
 
     // Direct Windows drives jump from Command Palette
@@ -352,13 +387,32 @@ fn commands(
     entries
 }
 
-fn tab_entries(t: &Strings, panes: [&PaneState; 2], dual: bool) -> Vec<PaletteEntry> {
+fn tab_entries(
+    t: &Strings,
+    panes: [&PaneState; 2],
+    dual: bool,
+    active: PaneId,
+) -> Vec<PaletteEntry> {
     let mut entries = Vec::new();
     for pane in panes {
         if pane.id == PaneId::Right && !dual {
             continue;
         }
         for (index, tab) in pane.tabs.iter().enumerate() {
+            let mut shortcut = if index < 4 && pane.id == active {
+                format!("Alt+{}", index + 1)
+            } else {
+                format!("#{}", index + 1)
+            };
+            let count = pane.tabs.len();
+            if pane.id == active && count > 1 {
+                if index == (pane.active_tab + 1) % count {
+                    shortcut.push_str(" / Ctrl+Tab");
+                }
+                if index == (pane.active_tab + count - 1) % count {
+                    shortcut.push_str(" / Ctrl+Shift+Tab");
+                }
+            }
             entries.push(PaletteEntry {
                 category: if pane.id == PaneId::Left {
                     t.tab_left
@@ -367,7 +421,7 @@ fn tab_entries(t: &Strings, panes: [&PaneState; 2], dual: bool) -> Vec<PaletteEn
                 },
                 title: tab.title(),
                 subtitle: tab.current_dir.to_string_lossy().into_owned(),
-                shortcut: format!("#{}", index + 1),
+                shortcut,
                 action: AppAction::SwitchTab {
                     pane: pane.id,
                     index,
@@ -413,6 +467,112 @@ fn append_folders(entries: &mut Vec<PaletteEntry>, config: &AppConfig, t: &Strin
     }
 }
 
+impl PaletteEntry {
+    fn keywords(&self) -> &'static str {
+        use AppAction::*;
+        match self.action {
+            FindTab => "tabs all tabs open tabs search tab 分頁 分页 全部分頁 标签页 タブ",
+            FindFolder => "locations recent frequent folders favorites bookmarks folders 位置 常用 常用資料夾 常用文件夹 最愛 收藏 履歴 お気に入り",
+            NewTab { .. } => "new tab 新分頁 新建标签页",
+            ReopenTab => "reopen restore closed tab undo close 重開 重开 恢復分頁 恢复标签页 閉じたタブ",
+            OpenWorkspaces => "workspace workspaces save layout session 工作區 工作区 儲存版面 布局 ワークスペース",
+            PreviousWorkspace => "previous workspace restore layout 上一個工作區 上一个工作区",
+            OpenNetwork => "nas smb unc network share server sftp ssh ftp ftps map drive connect remote 網路 網絡 網絡磁碟機 网络 伺服器 服务器 遠端 远程 共用 分享 共享 網盤 网盘 ネットワーク サーバー",
+            OpenTreemap(_) => "treemap map size list disk usage disk space storage large files 空間 空间 空間分析 磁碟 磁盘 容量 大小 排名 大檔案 大文件 ディスク",
+            OpenDedupModal(_) => "duplicate duplicates duplicate finder find duplicates dedup identical 重複 重复 重覆 重複檔案 重复文件 去重 相同檔案 重複ファイル",
+            OpenNewItemModal { is_dir: false, .. } => "new file create file text txt 新檔案 新建檔案 新增檔案 新建文件 新規ファイル",
+            OpenNewItemModal { is_dir: true, .. } => "new folder create directory mkdir 新資料夾 新增資料夾 新建文件夹 新規フォルダー",
+            OpenTerminal(_) => "terminal shell console 終端機 终端 ターミナル",
+            OpenPowerShell(_) => "powershell pwsh shell",
+            OpenCmd(_) => "cmd command prompt 命令提示字元 命令提示符 コマンドプロンプト",
+            OpenSettings => "settings preferences language shortcuts keyboard 設定 设置 語言 语言 設定",
+            ToggleHotkeyOverlay => "help shortcuts hotkeys keyboard keys simple classic 說明 帮助 快捷鍵 快捷键 熱鍵 热键 ヘルプ ショートカット",
+            OpenDriveSwitcher => "drive disk switcher 磁碟機 驱动器 ドライブ",
+            OpenSearchPanel(_) => "search find files 搜尋 搜索 尋找 查找 検索",
+            OpenCommandPalette => "commands command palette tools 指令 指令面板 命令 工具 コマンド",
+            ToggleWhaleMode => "whale largest first sort size 鯨魚 鲸鱼 大小排序",
+            ToggleInspector => "inspector details 屬性 属性 檢視器",
+            ToggleDiffMode => "diff compare folders 比對 比较 差異 差异 比較",
+            ToggleDualPane => "dual pane split 雙窗格 双窗格 分割",
+            ToggleShelf | ShelfShortcut(_) => "shelf show hide 暫存架 暂存架 シェルフ",
+            AddToShelf(_) => "add to shelf collect 加入暫存架 加入暂存架 添加到暂存架",
+            Undo => "undo 復原 撤銷 撤销 元に戻す",
+            Redo => "redo 重做 やり直し",
+            Refresh(_) => "refresh reload 重新整理 刷新 更新",
+            ToggleShowHidden => "show hidden 隱藏 隐藏",
+            ToggleTaskQueueDrawer => "queue tasks transfers 佇列 队列 傳輸 传输",
+            OpenQuickLook(_) => "quick look preview 預覽 预览 快覽 プレビュー",
+            OpenBatchRename(_) => "batch rename 批次重新命名 批量重命名",
+            StartInlineRename(_) => "rename 重新命名 重命名",
+            SetViewMode(ViewMode::Photos) => "photos pictures images gallery 相片 圖片 照片 图片 写真",
+            SetTheme(_) | ToggleTheme => "theme dark light 主題 主题 テーマ",
+            CalculateAllDirSizes(_) => "calculate folder sizes 計算大小 计算大小",
+            _ => "",
+        }
+    }
+}
+
+fn shortcut_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace() && *c != '+')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn filter_entries(
+    entries: &[PaletteEntry],
+    matcher: &mut Matcher,
+    query: &str,
+) -> Vec<(usize, u32)> {
+    let query = query.trim().to_lowercase();
+    let key = shortcut_key(&query);
+    let chord = ["ctrl+", "alt+", "shift+"]
+        .iter()
+        .any(|prefix| query.starts_with(prefix));
+    let mut found: Vec<_> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, entry)| {
+            let score = if query.is_empty() {
+                0
+            } else if !key.is_empty() && entry.shortcut.split(" / ").any(|s| shortcut_key(s) == key)
+            {
+                100_000
+            } else if chord {
+                if entry
+                    .shortcut
+                    .split(" / ")
+                    .any(|s| shortcut_key(s).starts_with(&key))
+                {
+                    95_000
+                } else {
+                    return None;
+                }
+            } else {
+                let title = entry.title.to_lowercase();
+                let words = entry.keywords();
+                if title == query {
+                    90_000
+                } else if words.split_whitespace().any(|word| word == query) {
+                    80_000
+                } else if title.contains(&query) {
+                    70_000
+                } else if words.contains(&query) {
+                    60_000
+                } else {
+                    let haystack = format!("{} {} {}", entry.category, entry.title, entry.subtitle);
+                    fuzzy_match_score(matcher, &query, &haystack)?
+                }
+            };
+            Some((i, score))
+        })
+        .collect();
+    if !query.is_empty() {
+        found.sort_by_key(|a| std::cmp::Reverse(a.1));
+    }
+    found
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_command_palette(
     ctx: &egui::Context,
@@ -424,77 +584,95 @@ pub fn show_command_palette(
     drives: &[DriveInfo],
     panes: [&PaneState; 2],
     has_previous: bool,
+    classic: bool,
+    language: Language,
+    undo_label: Option<&str>,
+    redo_label: Option<&str>,
     actions: &mut Vec<AppAction>,
 ) {
     if !state.open {
         return;
     }
+    let pane = panes.into_iter().find(|pane| pane.id == config.active_pane);
+    let active = pane.and_then(|pane| pane.tabs.get(pane.active_tab));
+    let has_selection = active.is_some_and(|tab| !tab.selected.is_empty());
     let (mut entries, hint) = match state.scope {
         Scope::Commands => (
-            commands(t, config.active_pane, current_dir, drives, has_previous),
+            commands(
+                t,
+                config.active_pane,
+                current_dir,
+                drives,
+                has_previous,
+                classic,
+                language,
+                undo_label,
+                redo_label,
+                has_selection,
+            ),
             t.cmd_hint,
         ),
-        Scope::Tabs => (tab_entries(t, panes, config.dual_pane), t.find_tab),
+        Scope::Tabs => (Vec::new(), t.find_tab),
         Scope::Folders => (Vec::new(), t.find_folder),
     };
-    if state.scope != Scope::Tabs {
-        let limit = if state.scope == Scope::Folders {
-            120
-        } else {
-            18
-        };
-        append_folders(&mut entries, config, t, limit);
-    }
-    let mut filtered: Vec<(usize, u32)> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, e)| {
-            if state.query.trim().is_empty() {
-                Some((idx, 0))
-            } else {
-                let haystack = format!("{} {} {}", e.category, e.title, e.subtitle);
-                fuzzy_match_score(&mut state.matcher, state.query.trim(), &haystack)
-                    .map(|s| (idx, s))
-            }
-        })
-        .collect();
-
-    if !state.query.trim().is_empty() {
-        filtered.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-    }
     if state.scope == Scope::Commands {
-        filtered.truncate(45);
+        if config.dual_pane {
+            entries.push(PaletteEntry {
+                category: t.cat_action,
+                title: tr(
+                    language,
+                    [
+                        "Switch pane",
+                        "切換作用中窗格",
+                        "切换活动窗格",
+                        "ペインの切替",
+                    ],
+                )
+                .into(),
+                subtitle: String::new(),
+                shortcut: if classic { "Tab / F6" } else { "Tab" }.into(),
+                action: AppAction::FocusPane(config.active_pane.other()),
+            });
+        }
+        if let Some(pane) = pane.filter(|p| p.tabs.len() > 1 && !p.active().pinned) {
+            entries.push(PaletteEntry {
+                category: t.cat_action,
+                title: tr(
+                    language,
+                    ["Close tab", "關閉分頁", "关闭标签页", "タブを閉じる"],
+                )
+                .into(),
+                subtitle: pane.active().title(),
+                shortcut: "Ctrl+W".into(),
+                action: AppAction::CloseTab {
+                    pane: pane.id,
+                    index: pane.active_tab,
+                },
+            });
+        }
     }
-
-    if state.selected_idx >= filtered.len() {
-        state.selected_idx = 0;
+    if state.scope != Scope::Folders {
+        entries.extend(tab_entries(t, panes, config.dual_pane, config.active_pane));
     }
+    if state.scope != Scope::Tabs {
+        append_folders(&mut entries, config, t, 120);
+    }
+    let enabled = |entry: &PaletteEntry| match entry.action {
+        AppAction::Undo => undo_label.is_some(),
+        AppAction::Redo => redo_label.is_some(),
+        AppAction::AddToShelf(_) => has_selection,
+        _ => true,
+    };
 
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         state.open = false;
         return;
     }
-    let mut nav_changed = false;
-    if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !filtered.is_empty() {
-        state.selected_idx = (state.selected_idx + 1) % filtered.len();
-        nav_changed = true;
-    }
-    if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !filtered.is_empty() {
-        state.selected_idx = if state.selected_idx == 0 {
-            filtered.len() - 1
-        } else {
-            state.selected_idx - 1
-        };
-        nav_changed = true;
-    }
-
-    let mut triggered_action: Option<AppAction> = None;
-    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-        if let Some(&(entry_idx, _)) = filtered.get(state.selected_idx) {
-            triggered_action = Some(entries[entry_idx].action.clone());
-        }
-    }
-
+    let enter = ctx.input(|i| i.events.iter().any(|e| matches!(e,
+        egui::Event::Key {key: egui::Key::Enter, pressed:true, repeat:false, modifiers, ..} if modifiers.is_none()
+    )));
+    let mut triggered_action = None;
+    let mut nav_changed = state.request_focus;
     let screen = ctx.screen_rect();
     egui::Area::new(egui::Id::new("cmd_palette_backdrop"))
         .order(egui::Order::Middle)
@@ -533,16 +711,37 @@ pub fn show_command_palette(
             if te_resp.changed() {
                 state.selected_idx = 0;
                 nav_changed = true;
-                // Do not execute the previous query if typing and Enter arrived together.
-                triggered_action = None;
-                ctx.request_repaint();
+            }
+            let filtered = filter_entries(&entries, &mut state.matcher, &state.query);
+            if state.selected_idx >= filtered.len() {
+                state.selected_idx = 0;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) && !filtered.is_empty() {
+                state.selected_idx = (state.selected_idx + 1) % filtered.len();
+                nav_changed = true;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !filtered.is_empty() {
+                state.selected_idx = if state.selected_idx == 0 {
+                    filtered.len() - 1
+                } else {
+                    state.selected_idx - 1
+                };
+                nav_changed = true;
+            }
+
+            if enter {
+                if let Some(&(entry_idx, _)) = filtered.get(state.selected_idx) {
+                    if enabled(&entries[entry_idx]) {
+                        triggered_action = Some(entries[entry_idx].action.clone());
+                    }
+                }
             }
 
             ui.add_space(6.0);
             ui.separator();
 
             egui::ScrollArea::vertical()
-                .max_height(350.0)
+                .max_height((screen.height() - 165.0).clamp(115.0, 430.0))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     if filtered.is_empty() {
@@ -564,17 +763,21 @@ pub fn show_command_palette(
                             resp.scroll_to_me(None);
                         }
 
+                        if !ui.is_rect_visible(rect) {
+                            continue;
+                        }
+                        let available = enabled(e);
                         if is_sel {
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::same(5), pal.row_selected);
-                        } else if resp.hovered() {
+                        } else if available && resp.hovered() {
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::same(5), pal.row_hover);
                         }
 
                         let badge_rect = egui::Rect::from_min_size(
                             rect.min + egui::vec2(8.0, 9.0),
-                            egui::vec2(42.0, 18.0),
+                            egui::vec2(64.0, 18.0),
                         );
                         ui.painter().rect_filled(
                             badge_rect,
@@ -597,20 +800,24 @@ pub fn show_command_palette(
                         let content = ui.painter().with_clip_rect(egui::Rect::from_min_max(
                             rect.min,
                             egui::pos2(
-                                rect.right() - if e.shortcut.is_empty() { 8.0 } else { 108.0 },
+                                rect.right() - 16.0 - 6.7 * e.shortcut.chars().count() as f32,
                                 rect.bottom(),
                             ),
                         ));
                         content.text(
-                            egui::pos2(rect.left() + 58.0, title_y),
+                            egui::pos2(rect.left() + 80.0, title_y),
                             egui::Align2::LEFT_CENTER,
                             &e.title,
                             egui::FontId::proportional(12.5),
-                            pal.text_primary,
+                            if available {
+                                pal.text_primary
+                            } else {
+                                pal.text_muted
+                            },
                         );
                         if !e.subtitle.is_empty() {
                             content.text(
-                                egui::pos2(rect.left() + 58.0, rect.bottom() - 9.0),
+                                egui::pos2(rect.left() + 80.0, rect.bottom() - 9.0),
                                 egui::Align2::LEFT_CENTER,
                                 &e.subtitle,
                                 egui::FontId::proportional(10.5),
@@ -628,7 +835,7 @@ pub fn show_command_palette(
                             );
                         }
 
-                        if resp.clicked() {
+                        if available && resp.clicked() {
                             triggered_action = Some(e.action.clone());
                         }
                         if !e.subtitle.is_empty() {
@@ -638,7 +845,15 @@ pub fn show_command_palette(
                 });
         });
 
-    if let Some(act) = triggered_action {
+    if let Some(mut act) = triggered_action {
+        if let AppAction::AddToShelf(paths) = &mut act {
+            if let Some(tab) = active {
+                *paths = tab.selected_paths_ordered();
+            }
+            if paths.is_empty() {
+                return;
+            }
+        }
         state.open = false;
         actions.push(act);
     }
@@ -647,9 +862,101 @@ pub fn show_command_palette(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::i18n::{strings, Language};
+    use crate::i18n::strings;
     use crate::model::SortSpec;
     use crate::ui::file_list::TabState;
+
+    #[test]
+    fn palette_matches_active_shortcuts_and_bilingual_names() {
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        for lang in Language::ALL {
+            let t = strings(lang);
+            for classic in [false, true] {
+                let entries = commands(
+                    t,
+                    PaneId::Right,
+                    Path::new("D:\\"),
+                    &[],
+                    false,
+                    classic,
+                    lang,
+                    Some("example.txt"),
+                    None,
+                    true,
+                );
+                let mut find = |q: &str| {
+                    filter_entries(&entries, &mut matcher, q)
+                        .first()
+                        .map(|(i, _)| &entries[*i])
+                };
+                for query in ["alt+n", "ALT N", "NAS", "SFTP", "網絡", "网络"] {
+                    assert!(matches!(
+                        find(query).unwrap().action,
+                        AppAction::OpenNetwork
+                    ));
+                }
+                for query in ["重複", "去重", "duplicates"] {
+                    assert!(matches!(
+                        find(query).unwrap().action,
+                        AppAction::OpenDedupModal(_)
+                    ));
+                }
+                assert_eq!(find("Ctrl+Z").unwrap().subtitle, "example.txt");
+                assert_eq!(find("Ctrl+Y").unwrap().subtitle, t.tip_redo_none);
+                assert!(matches!(
+                    find("F5").unwrap().action,
+                    AppAction::Refresh(PaneId::Right)
+                ));
+                assert!(matches!(
+                    find("Ctrl+N").unwrap().action,
+                    AppAction::OpenNewItemModal { is_dir: false, .. }
+                ));
+                assert!(matches!(
+                    find("Ctrl+5").unwrap().action,
+                    AppAction::SetViewMode(ViewMode::Photos)
+                ));
+                assert!(matches!(
+                    find("Alt+S").unwrap().action,
+                    AppAction::ShelfShortcut(PaneId::Right)
+                ));
+                if classic {
+                    assert!(matches!(
+                        find("Alt+T").unwrap().action,
+                        AppAction::OpenPowerShell(_)
+                    ));
+                    assert!(matches!(
+                        find("Ctrl+Shift+W").unwrap().action,
+                        AppAction::ToggleWhaleMode
+                    ));
+                } else {
+                    assert!(matches!(
+                        find("Alt+T").unwrap().action,
+                        AppAction::OpenTerminal(_)
+                    ));
+                    assert!(matches!(
+                        find("add to shelf").unwrap().action,
+                        AppAction::AddToShelf(_)
+                    ));
+                }
+                for key in [
+                    "Ctrl+Shift+R",
+                    "Ctrl+Shift+F",
+                    "Ctrl+Shift+A",
+                    "Ctrl+Shift+S",
+                    "Ctrl+Alt+N",
+                    "Ctrl+Shift+M",
+                    "Alt+F1",
+                    "Ctrl+`",
+                    "Ctrl+Shift+`",
+                    "Ctrl+Shift+Z",
+                    "Ctrl+Shift+P",
+                    "Alt+Shift+T",
+                ] {
+                    assert_eq!(find(key).is_some(), classic, "{key}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn tab_finder_matches_custom_titles_across_panes_past_the_command_limit() {
@@ -678,19 +985,29 @@ mod tests {
             ..Default::default()
         };
         let t = strings(Language::ZhTw);
-        assert_eq!(tab_entries(t, [&left, &right], false).len(), 52);
-        for query in ["", "產品"] {
-            state.find_tabs();
+        assert_eq!(
+            tab_entries(t, [&left, &right], false, PaneId::Left).len(),
+            52
+        );
+        for (all, query) in [(false, ""), (false, "產品"), (true, "產品相簿")] {
+            if all {
+                state.show_open();
+            } else {
+                state.find_tabs();
+            }
             state.query = query.into();
             state.selected_idx = if query.is_empty() { 102 } else { 0 };
             let raw = egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: egui::Key::Enter,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
+                events: [true, false]
+                    .into_iter()
+                    .map(|pressed| egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .collect(),
                 ..Default::default()
             };
             let _ = ctx.run(raw, |ctx| {
@@ -704,6 +1021,10 @@ mod tests {
                     &[],
                     [&left, &right],
                     false,
+                    false,
+                    Language::ZhTw,
+                    None,
+                    None,
                     &mut actions,
                 );
             });

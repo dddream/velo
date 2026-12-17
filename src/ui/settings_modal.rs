@@ -21,6 +21,7 @@ pub fn show_settings_modal(
     current_lang: Language,
     current_theme: ThemeMode,
     current_view: ViewMode,
+    classic_shortcuts: bool,
     cache_enabled: bool,
     thumbnails: &crate::fs::thumbnails::ThumbnailCache,
     show_hidden: bool,
@@ -177,7 +178,7 @@ pub fn show_settings_modal(
 
                     // 3. View Mode selector
                     ui.label(
-                        RichText::new(t.view_menu)
+                        RichText::new(t.default_view)
                             .strong()
                             .size(13.0)
                             .color(pal.text_primary),
@@ -185,16 +186,16 @@ pub fn show_settings_modal(
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let view_opts = [
-                            (ViewMode::Details, t.view_details, "Ctrl+1"),
-                            (ViewMode::CompactList, t.view_list, "Ctrl+2"),
-                            (ViewMode::MediumThumbs, t.view_medium, "Ctrl+3"),
-                            (ViewMode::LargeThumbs, t.view_large, "Ctrl+4"),
-                            (ViewMode::Photos, t.view_photos, "Ctrl+5"),
+                            (ViewMode::Details, t.view_details),
+                            (ViewMode::CompactList, t.view_list),
+                            (ViewMode::MediumThumbs, t.view_medium),
+                            (ViewMode::LargeThumbs, t.view_large),
+                            (ViewMode::Photos, t.view_photos),
                         ];
-                        for (vm, lbl, sc) in view_opts {
+                        for (vm, lbl) in view_opts {
                             let selected = vm == current_view;
                             let btn = egui::Button::new(
-                                RichText::new(format!("{} ({})", lbl, sc))
+                                RichText::new(lbl)
                                     .color(if selected {
                                         pal.accent
                                     } else {
@@ -214,7 +215,7 @@ pub fn show_settings_modal(
                             .corner_radius(CornerRadius::same(6))
                             .min_size(egui::vec2(108.0, 28.0));
                             if ui.add(btn).clicked() && !selected {
-                                actions.push(AppAction::SetViewMode(vm));
+                                actions.push(AppAction::SetDefaultViewMode(vm));
                             }
                         }
                     });
@@ -287,6 +288,21 @@ pub fn show_settings_modal(
                             .color(pal.text_primary),
                     );
 
+                    ui.horizontal_wrapped(|ui| {
+                        let [label, simple, classic] = t.shortcut_profiles;
+                        ui.label(label);
+                        for (value, name) in [(false, simple), (true, classic)] {
+                            if ui
+                                .selectable_label(classic_shortcuts == value, name)
+                                .clicked()
+                                && classic_shortcuts != value
+                            {
+                                actions.push(AppAction::SetClassicShortcuts(value));
+                            }
+                        }
+                    });
+                    ui.small(t.shortcut_hint);
+                    ui.add_space(4.0);
                     let mut ctt = close_to_tray;
                     if ui.checkbox(&mut ctt, t.settings_close_to_tray).changed() {
                         actions.push(AppAction::ToggleCloseToTray);
