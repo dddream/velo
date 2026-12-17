@@ -4,6 +4,7 @@ pub mod drives;
 pub mod external_tools;
 pub mod fonts;
 pub mod hotkey_ipc;
+pub(crate) mod network;
 pub mod ole_drag;
 pub mod ole_drop;
 pub mod recycle;

@@ -52,6 +52,10 @@ pub fn show_file_context_menu(
                 actions.push(AppAction::PinFavorite(item.to_path_buf()));
                 ui.close_menu();
             }
+            if ui.button(t.treemap).clicked() {
+                actions.push(AppAction::OpenTreemap(item.to_path_buf()));
+                ui.close_menu();
+            }
         } else if selected_items.len() == 1 {
             if ui.button(t.ctx_open_default).clicked() {
                 actions.push(AppAction::OpenPath(item.to_path_buf()));
@@ -61,7 +65,12 @@ pub fn show_file_context_menu(
                 actions.push(AppAction::OpenWith(item.to_path_buf()));
                 ui.close_menu();
             }
-            if ui.button(t.ctx_quick_look).clicked() {
+            if super::can_browse_archive(item) {
+                if ui.button(t.browse_zip).clicked() {
+                    actions.push(AppAction::BrowseZip(item.to_owned()));
+                    ui.close_menu();
+                }
+            } else if ui.button(t.ctx_quick_look).clicked() {
                 actions.push(AppAction::OpenQuickLook(pane));
                 ui.close_menu();
             }
@@ -334,6 +343,7 @@ pub fn show_file_context_menu(
                 (ViewMode::CompactList, t.view_list, "Ctrl+2"),
                 (ViewMode::MediumThumbs, t.view_medium, "Ctrl+3"),
                 (ViewMode::LargeThumbs, t.view_large, "Ctrl+4"),
+                (ViewMode::Photos, t.view_photos, "Ctrl+5"),
             ];
             for (mode, label, sc) in items {
                 let prefix = if view_mode == mode { "● " } else { "   " };

@@ -224,7 +224,7 @@ pub fn show_hotkey_overlay(
                     label: t.hk_search_settings,
                 },
                 ShortcutRow {
-                    keys: &[Cap("Ctrl"), Sep("+"), Cap("1"), Sep("–"), Cap("4")],
+                    keys: &[Cap("Ctrl"), Sep("+"), Cap("1"), Sep("–"), Cap("5")],
                     graphic: MiniGraphic::ViewGrid,
                     label: t.hk_search_view,
                 },

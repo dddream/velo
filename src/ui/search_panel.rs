@@ -1,14 +1,27 @@
-use crate::fs::search::{spawn_search, SearchEvent, SearchHit, SearchQuery};
-use crate::i18n::Strings;
-use crate::model::{format_size, normalize_windows_path, PaneId};
+use crate::fs::search::{
+    spawn_search, NameIndex, SearchEvent, SearchHit, SearchQuery, SearchSource, INDEX_LIMIT,
+    INDEX_TEXT_MIB,
+};
+use crate::i18n::{Language, Strings};
+use crate::model::{format_size, is_same_or_subpath, normalize_windows_path, PaneId};
 use crate::ui::icons::paint_file_icon;
 use crate::ui::theme::Palette;
 use crate::ui::AppAction;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, CornerRadius, FontId, RichText};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+use std::time::{Duration, Instant};
+
+const REFINE_DELAY: Duration = Duration::from_millis(90);
+
+enum Problem {
+    EmptyRoot,
+    InvalidSize,
+    Failed(String),
+}
 
 pub struct SearchPanelState {
     pub open: bool,
@@ -28,6 +41,14 @@ pub struct SearchPanelState {
     pub elapsed_ms: f64,
     pub truncated: bool,
 
+    indexed: bool,
+    building: bool,
+    index: Option<Arc<NameIndex>>,
+    stale: bool,
+    cancelled: bool,
+    unreadable: usize,
+    problem: Option<Problem>,
+    refine_at: Option<Instant>,
     tx: Sender<SearchEvent>,
     rx: Receiver<SearchEvent>,
 }
@@ -51,6 +72,14 @@ impl Default for SearchPanelState {
             scanned_count: 0,
             elapsed_ms: 0.0,
             truncated: false,
+            indexed: false,
+            building: false,
+            index: None,
+            stale: false,
+            cancelled: false,
+            unreadable: 0,
+            problem: None,
+            refine_at: None,
             tx,
             rx,
         }
@@ -59,32 +88,82 @@ impl Default for SearchPanelState {
 
 impl SearchPanelState {
     pub fn open_for(&mut self, root: PathBuf, show_hidden: bool) {
+        if normalize_windows_path(&self.root_input) != root || self.include_hidden != show_hidden {
+            self.clear_scope();
+            self.indexed = false;
+        }
         self.open = true;
         self.root_input = root.to_string_lossy().into_owned();
         self.include_hidden = show_hidden;
         self.request_focus = true;
     }
 
-    pub fn stop(&mut self) {
-        if let Some(c) = self.cancel_token.take() {
-            c.store(true, Ordering::SeqCst);
+    /// A watcher is only a hint. This is still a manual snapshot even when
+    /// no changes were observed (the full tree isn't being watched).
+    pub fn mark_changed(&mut self, dir: &Path) {
+        if !self.stale && (self.building || self.index.is_some()) {
+            let root = normalize_windows_path(&self.root_input);
+            self.stale = is_same_or_subpath(dir, &root) || is_same_or_subpath(&root, dir);
         }
-        self.is_searching = false;
     }
 
-    pub fn start_search(&mut self, ctx: &egui::Context) {
+    fn stop(&mut self) {
+        // Invalidate even messages that were queued before cancellation.
+        self.search_id = self.search_id.wrapping_add(1);
+        self.refine_at = None;
+        if let Some(c) = self.cancel_token.take() {
+            c.store(true, Ordering::SeqCst);
+            self.cancelled = true;
+        }
+        self.is_searching = false;
+        self.building = false;
+    }
+
+    fn reset_results(&mut self) {
         self.stop();
-        self.search_id += 1;
         self.hits.clear();
         self.scanned_count = 0;
         self.elapsed_ms = 0.0;
         self.truncated = false;
-        self.is_searching = true;
+        self.cancelled = false;
+        self.unreadable = 0;
+        self.problem = None;
+    }
 
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.cancel_token = Some(Arc::clone(&cancel));
+    fn clear_scope(&mut self) {
+        self.reset_results();
+        self.index = None;
+        self.stale = false;
+    }
 
-        let min_size_kb = self.min_size_kb_text.trim().parse::<u64>().ok();
+    fn refine(&mut self, ctx: &egui::Context) {
+        // A build is independent of the current filter. Once ready it will
+        // automatically use whatever the user most recently typed.
+        if !self.building {
+            self.reset_results();
+            if self.indexed && self.index.is_some() {
+                self.refine_at = Some(Instant::now() + REFINE_DELAY);
+                ctx.request_repaint_after(REFINE_DELAY);
+            }
+        }
+    }
+
+    pub fn start_search(&mut self, ctx: &egui::Context) {
+        self.reset_results();
+        if self.root_input.trim().trim_matches('"').is_empty() {
+            self.problem = Some(Problem::EmptyRoot);
+            return;
+        }
+        let min_size_kb = match self.min_size_kb_text.trim() {
+            "" => None,
+            s => match s.parse::<u64>() {
+                Ok(size) => Some(size),
+                Err(_) => {
+                    self.problem = Some(Problem::InvalidSize);
+                    return;
+                }
+            },
+        };
         let query = SearchQuery {
             root: normalize_windows_path(&self.root_input),
             text: self.query_text.clone(),
@@ -94,26 +173,79 @@ impl SearchPanelState {
             fuzzy: self.fuzzy,
             max_results: 5000,
         };
-
-        spawn_search(self.search_id, query, cancel, self.tx.clone(), ctx.clone());
+        let source = if !self.indexed {
+            SearchSource::Live
+        } else if let Some(index) = self
+            .index
+            .as_ref()
+            .filter(|i| i.covers(&query.root, query.include_hidden))
+        {
+            SearchSource::Snapshot(Arc::clone(index))
+        } else {
+            self.index = None;
+            self.stale = false;
+            self.building = true;
+            SearchSource::Build
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_token = Some(cancel.clone());
+        self.is_searching = true;
+        if let Err(err) = spawn_search(
+            self.search_id,
+            query,
+            source,
+            cancel,
+            self.tx.clone(),
+            ctx.clone(),
+        ) {
+            self.failed(err.to_string());
+        }
     }
 
-    pub fn poll_events(&mut self) {
-        while let Ok(ev) = self.rx.try_recv() {
-            match ev {
+    fn failed(&mut self, message: String) {
+        self.reset_results();
+        self.problem = Some(Problem::Failed(message));
+    }
+
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        if let Some(when) = self.refine_at {
+            if when <= Instant::now() {
+                self.start_search(ctx);
+            } else {
+                ctx.request_repaint_after(when.saturating_duration_since(Instant::now()));
+            }
+        }
+        for _ in 0..128 {
+            let Ok(event) = self.rx.try_recv() else {
+                return;
+            };
+            match event {
                 SearchEvent::Batch {
                     search_id,
                     mut hits,
                     scanned,
-                } => {
-                    if search_id == self.search_id {
-                        self.hits.append(&mut hits);
-                        self.scanned_count = scanned;
-                    }
+                } if search_id == self.search_id => {
+                    self.hits.append(&mut hits);
+                    self.scanned_count = self.scanned_count.max(scanned);
                 }
-                SearchEvent::Progress { search_id, scanned } => {
-                    if search_id == self.search_id {
-                        self.scanned_count = scanned;
+                SearchEvent::Progress { search_id, scanned } if search_id == self.search_id => {
+                    self.scanned_count = self.scanned_count.max(scanned);
+                }
+                SearchEvent::Failed { search_id, message } if search_id == self.search_id => {
+                    self.failed(message)
+                }
+                SearchEvent::Ready { search_id, index } if search_id == self.search_id => {
+                    self.cancel_token = None;
+                    if self.indexed
+                        && index.covers(
+                            &normalize_windows_path(&self.root_input),
+                            self.include_hidden,
+                        )
+                    {
+                        self.index = Some(index);
+                        self.start_search(ctx);
+                    } else {
+                        self.clear_scope();
                     }
                 }
                 SearchEvent::Finished {
@@ -121,18 +253,124 @@ impl SearchPanelState {
                     scanned,
                     elapsed_ms,
                     truncated,
-                } => {
-                    if search_id == self.search_id {
-                        self.scanned_count = scanned;
-                        self.elapsed_ms = elapsed_ms;
-                        self.truncated = truncated;
-                        self.is_searching = false;
+                    unreadable,
+                } if search_id == self.search_id => {
+                    self.scanned_count = scanned;
+                    self.elapsed_ms = elapsed_ms;
+                    self.truncated = truncated;
+                    self.unreadable = unreadable;
+                    self.is_searching = false;
+                    self.cancel_token = None;
+                    if !self.indexed {
                         self.hits
                             .sort_unstable_by_key(|a| std::cmp::Reverse(a.score));
                     }
                 }
+                _ => {}
             }
         }
+        ctx.request_repaint();
+    }
+}
+
+struct IndexLabels {
+    live: &'static str,
+    memory: &'static str,
+    build: &'static str,
+    building: &'static str,
+    refresh: &'static str,
+    clear: &'static str,
+    indexed: &'static str,
+    hint: &'static str,
+    manual: &'static str,
+    stale: &'static str,
+    limited: &'static str,
+    unreadable: &'static str,
+    cancelled: &'static str,
+    failed: &'static str,
+    root: &'static str,
+    size: &'static str,
+    matches: &'static str,
+}
+
+fn labels(lang: Language) -> IndexLabels {
+    match lang {
+        Language::En => IndexLabels {
+            live: "Live search",
+            memory: "Memory index",
+            build: "Build & search",
+            building: "Indexing",
+            refresh: "Refresh index",
+            clear: "Clear",
+            indexed: "names indexed",
+            hint: "Type to refine after building. Limit",
+            manual: "Manual refresh",
+            stale: "Changes detected. Refresh the index.",
+            limited: "Partial index. Limit reached.",
+            unreadable: "Unreadable folders",
+            cancelled: "Stopped",
+            failed: "Search failed",
+            root: "Enter a root folder.",
+            size: "Enter a whole number of KB.",
+            matches: "matches",
+        },
+        Language::ZhTw => IndexLabels {
+            live: "即時搜尋",
+            memory: "記憶體索引",
+            build: "建立並搜尋",
+            building: "正在建立索引",
+            refresh: "更新索引",
+            clear: "清除",
+            indexed: "項已收錄",
+            hint: "建立後可隨輸入篩選。上限",
+            manual: "需手動更新",
+            stale: "偵測到變更。請更新索引。",
+            limited: "已達上限。只收錄部分項目。",
+            unreadable: "無法讀取的資料夾",
+            cancelled: "已停止",
+            failed: "搜尋失敗",
+            root: "請輸入根目錄。",
+            size: "請輸入整數 KB。",
+            matches: "項相符",
+        },
+        Language::ZhCn => IndexLabels {
+            live: "实时搜索",
+            memory: "内存索引",
+            build: "建立并搜索",
+            building: "正在建立索引",
+            refresh: "更新索引",
+            clear: "清除",
+            indexed: "项已收录",
+            hint: "建立后可随输入筛选。上限",
+            manual: "需手动更新",
+            stale: "检测到更改。请更新索引。",
+            limited: "已达上限。只收录部分项目。",
+            unreadable: "无法读取的文件夹",
+            cancelled: "已停止",
+            failed: "搜索失败",
+            root: "请输入根目录。",
+            size: "请输入整数 KB。",
+            matches: "项匹配",
+        },
+        Language::Ja => IndexLabels {
+            live: "通常検索",
+            memory: "メモリ索引",
+            build: "作成して検索",
+            building: "索引を作成中",
+            refresh: "索引を更新",
+            clear: "クリア",
+            indexed: "件を登録",
+            hint: "作成後は入力で絞り込み。上限",
+            manual: "手動更新",
+            stale: "変更を検出しました。索引を更新してください。",
+            limited: "上限に達しました。一部のみ登録。",
+            unreadable: "読めないフォルダ",
+            cancelled: "停止しました",
+            failed: "検索失敗",
+            root: "検索ルートを入力してください。",
+            size: "KB を整数で入力してください。",
+            matches: "件一致",
+        },
     }
 }
 
@@ -140,11 +378,13 @@ pub fn show_search_panel(
     ctx: &egui::Context,
     pal: &Palette,
     t: &Strings,
+    lang: Language,
     state: &mut SearchPanelState,
     active_pane: PaneId,
     actions: &mut Vec<AppAction>,
 ) {
-    state.poll_events();
+    state.poll_events(ctx);
+    let l = labels(lang);
 
     if !state.open {
         return;
@@ -167,16 +407,79 @@ pub fn show_search_panel(
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let old = state.indexed;
+                ui.selectable_value(&mut state.indexed, false, l.live);
+                ui.selectable_value(&mut state.indexed, true, l.memory);
+                if state.indexed != old {
+                    state.clear_scope();
+                }
+                if state.indexed {
+                    ui.separator();
+                    if let Some(index) = &state.index {
+                        let msg = format!(
+                            "{} {} · {} s · {}",
+                            index.entry_count(),
+                            l.indexed,
+                            index.created.elapsed().as_secs(),
+                            l.manual
+                        );
+                        ui.label(RichText::new(msg).size(12.0).color(pal.text_secondary));
+                        ctx.request_repaint_after(Duration::from_secs(1));
+                        if ui.small_button(l.refresh).clicked() {
+                            state.clear_scope();
+                            trigger_start = true;
+                        }
+                        if ui.small_button(l.clear).clicked() {
+                            state.clear_scope();
+                        }
+                    } else if state.building {
+                        ui.spinner();
+                        ui.label(format!("{} · {}", l.building, state.scanned_count));
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {} / {} MiB",
+                                l.hint, INDEX_LIMIT, INDEX_TEXT_MIB
+                            ))
+                            .size(12.0)
+                            .color(pal.text_muted),
+                        );
+                    }
+                }
+            });
+            if let Some(index) = &state.index {
+                if state.stale || index.limited || index.unreadable > 0 {
+                    ui.horizontal_wrapped(|ui| {
+                        if state.stale {
+                            ui.colored_label(pal.warning, l.stale);
+                        }
+                        if index.limited {
+                            ui.colored_label(pal.warning, l.limited);
+                        }
+                        if index.unreadable > 0 {
+                            ui.colored_label(
+                                pal.warning,
+                                format!("{} {}", l.unreadable, index.unreadable),
+                            );
+                        }
+                    });
+                }
+            }
+            let mut filters_changed = false;
+            let mut scope_changed = false;
             egui::Grid::new("search_inputs_grid")
                 .num_columns(2)
                 .spacing([8.0, 6.0])
                 .show(ui, |ui| {
                     ui.label(t.search_root);
-                    ui.add_sized(
-                        egui::vec2(ui.available_width(), 26.0),
-                        egui::TextEdit::singleline(&mut state.root_input)
-                            .font(egui::TextStyle::Monospace),
-                    );
+                    scope_changed |= ui
+                        .add_sized(
+                            egui::vec2(ui.available_width(), 26.0),
+                            egui::TextEdit::singleline(&mut state.root_input)
+                                .font(egui::TextStyle::Monospace),
+                        )
+                        .changed();
                     ui.end_row();
 
                     ui.label(t.search_keyword);
@@ -186,6 +489,7 @@ pub fn show_search_panel(
                             egui::TextEdit::singleline(&mut state.query_text)
                                 .hint_text(t.search_keyword_hint),
                         );
+                        filters_changed |= resp.changed();
                         if state.request_focus {
                             resp.request_focus();
                             state.request_focus = false;
@@ -208,8 +512,15 @@ pub fn show_search_panel(
                             }
                         } else if ui
                             .add(
-                                egui::Button::new(RichText::new(t.search_start).strong())
-                                    .min_size(egui::vec2(84.0, 26.0)),
+                                egui::Button::new(
+                                    RichText::new(if state.indexed && state.index.is_none() {
+                                        l.build
+                                    } else {
+                                        t.search_start
+                                    })
+                                    .strong(),
+                                )
+                                .min_size(egui::vec2(84.0, 26.0)),
                             )
                             .clicked()
                         {
@@ -220,47 +531,81 @@ pub fn show_search_panel(
                 });
 
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(t.search_ext);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.ext_filter)
-                        .desired_width(120.0)
-                        .hint_text("rs,toml,pdf"),
-                );
+                filters_changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.ext_filter)
+                            .desired_width(120.0)
+                            .hint_text("rs,toml,pdf"),
+                    )
+                    .changed();
                 ui.separator();
                 ui.label(t.search_min_kb);
-                ui.add(
-                    egui::TextEdit::singleline(&mut state.min_size_kb_text)
-                        .desired_width(72.0)
-                        .hint_text("0"),
-                );
+                filters_changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.min_size_kb_text)
+                            .desired_width(72.0)
+                            .hint_text("0"),
+                    )
+                    .changed();
                 ui.separator();
-                ui.checkbox(&mut state.fuzzy, t.search_fuzzy);
-                ui.checkbox(&mut state.include_hidden, t.search_include_hidden);
+                filters_changed |= ui.checkbox(&mut state.fuzzy, t.search_fuzzy).changed();
+                scope_changed |= ui
+                    .checkbox(&mut state.include_hidden, t.search_include_hidden)
+                    .changed();
             });
+            if scope_changed {
+                state.clear_scope();
+            } else if filters_changed {
+                state.refine(ctx);
+            }
 
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let status = if state.is_searching {
+            if let Some(problem) = &state.problem {
+                let message = match problem {
+                    Problem::EmptyRoot => l.root.to_owned(),
+                    Problem::InvalidSize => l.size.to_owned(),
+                    Problem::Failed(err) => format!("{} · {}", l.failed, err),
+                };
+                ui.colored_label(pal.danger, message);
+            }
+            if state.unreadable > 0 {
+                ui.colored_label(
+                    pal.warning,
+                    format!("{} {}", l.unreadable, state.unreadable),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                let trunc = if state.truncated { "+" } else { "" };
+                let status = if state.cancelled {
+                    format!("{} · {} {}", l.cancelled, state.hits.len(), l.matches)
+                } else if state.building {
+                    l.building.to_owned()
+                } else if state.is_searching {
                     format!(
-                        "{} {} / {}",
+                        "{} {} · {} {}",
                         t.scanning,
                         state.scanned_count,
-                        state.hits.len()
+                        state.hits.len(),
+                        l.matches
                     )
                 } else {
-                    let trunc = if state.truncated { " (5,000+)" } else { "" };
                     format!(
-                        "{} {} · {} {}{} · {:.1} ms",
+                        "{} {} · {}{} {} · {:.1} ms",
                         state.scanned_count,
                         t.items_unit,
                         state.hits.len(),
-                        t.btn_search,
                         trunc,
+                        l.matches,
                         state.elapsed_ms
                     )
                 };
-                ui.label(RichText::new(status).size(12.0).color(pal.accent));
+                ui.label(RichText::new(status).size(12.0).color(if state.cancelled {
+                    pal.warning
+                } else {
+                    pal.accent
+                }));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(t.search_tip_click)
@@ -371,7 +716,7 @@ pub fn show_search_panel(
                 });
         });
 
-    if trigger_start {
+    if trigger_start && !state.building && is_open {
         state.start_search(ctx);
     }
     if trigger_stop {
@@ -381,4 +726,126 @@ pub fn show_search_panel(
         state.stop();
     }
     state.open = is_open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::SystemTime;
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+
+    fn test_root() -> PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("velo-index-{}-{timestamp}", std::process::id()))
+    }
+
+    fn wait(panel: &mut SearchPanelState, ctx: &egui::Context) {
+        let start = Instant::now();
+        while panel.is_searching || panel.refine_at.is_some() {
+            panel.poll_events(ctx);
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "search timed out"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn manual_refresh_reuses_scope_and_rechecks_filters() {
+        let root = test_root();
+        fs::create_dir(&root).unwrap();
+        let child = root.join("圖庫");
+        fs::create_dir(&child).unwrap();
+        let picture = child.join("Book.JPG");
+        fs::write(&picture, [0u8; 4096]).unwrap();
+        fs::write(root.join("book-small.jpg"), b"abc").unwrap();
+        fs::write(root.join("book.txt"), [0u8; 4096]).unwrap();
+        let hidden = root.join("book-hidden.jpg");
+        fs::write(&hidden, [0u8; 4096]).unwrap();
+        let path = crate::win::to_long_win_path(&hidden);
+        assert_ne!(
+            unsafe { SetFileAttributesW(path.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+            0
+        );
+
+        let mut panel = SearchPanelState::default();
+        let ctx = egui::Context::default();
+        panel.open_for(root.clone(), false);
+        assert!(!panel.indexed);
+        panel.query_text = "bk".into();
+        panel.ext_filter = ".jpg, .png".into();
+        panel.min_size_kb_text = "3".into();
+        panel.start_search(&ctx);
+        wait(&mut panel, &ctx);
+        assert_eq!(panel.hits.len(), 1);
+        assert_eq!(panel.hits[0].path, picture);
+        let live_score = panel.hits[0].score;
+
+        panel.indexed = true;
+        panel.query_text = "not-present".into();
+        panel.start_search(&ctx);
+        wait(&mut panel, &ctx);
+        assert!(panel.hits.is_empty());
+        let snapshot = panel.index.clone().unwrap();
+        assert_eq!(snapshot.entry_count(), 4);
+        fs::remove_file(&picture).unwrap();
+        panel.mark_changed(&child);
+        assert!(panel.stale);
+        panel.query_text = "bk".into();
+        panel.refine(&ctx);
+        wait(&mut panel, &ctx);
+        assert!(Arc::ptr_eq(&snapshot, panel.index.as_ref().unwrap()));
+        assert_eq!(panel.hits.len(), 1);
+        assert_eq!(panel.hits[0].path, picture);
+        assert_eq!(panel.hits[0].score, live_score);
+        assert!(panel.stale);
+
+        panel.clear_scope();
+        panel.start_search(&ctx);
+        wait(&mut panel, &ctx);
+        assert!(!panel.stale);
+        assert!(panel.hits.is_empty());
+        assert_eq!(panel.index.as_ref().unwrap().entry_count(), 3);
+        panel.open_for(root.clone(), true);
+        assert!(panel.index.is_none());
+        panel.indexed = true;
+        panel.start_search(&ctx);
+        wait(&mut panel, &ctx);
+        assert_eq!(panel.hits.len(), 1);
+        assert_eq!(panel.hits[0].path, hidden);
+        panel.open_for(child, true);
+        assert!(panel.index.is_none() && panel.hits.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancellation_discards_queued_work_and_bad_roots_never_publish_an_empty_index() {
+        let ctx = egui::Context::default();
+        let mut panel = SearchPanelState::default();
+        panel.open_for(test_root(), false);
+        panel.indexed = true;
+        panel.start_search(&ctx);
+        let id = panel.search_id;
+        panel.stop();
+        panel
+            .tx
+            .send(SearchEvent::Progress {
+                search_id: id,
+                scanned: 77,
+            })
+            .unwrap();
+        panel.poll_events(&ctx);
+        assert!(panel.cancelled);
+        assert_eq!(panel.scanned_count, 0);
+        assert!(panel.problem.is_none() && panel.index.is_none());
+        panel.start_search(&ctx);
+        wait(&mut panel, &ctx);
+        assert!(matches!(panel.problem, Some(Problem::Failed(_))));
+        assert!(panel.index.is_none());
+    }
 }

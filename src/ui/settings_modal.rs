@@ -21,6 +21,8 @@ pub fn show_settings_modal(
     current_lang: Language,
     current_theme: ThemeMode,
     current_view: ViewMode,
+    cache_enabled: bool,
+    thumbnails: &crate::fs::thumbnails::ThumbnailCache,
     show_hidden: bool,
     dirs_first: bool,
     dual_pane: bool,
@@ -172,7 +174,7 @@ pub fn show_settings_modal(
                     ui.add_space(4.0);
                     ui.separator();
 
-                    // 3. View Mode selector (Ctrl+1..4)
+                    // 3. View Mode selector
                     ui.label(
                         RichText::new(t.view_menu)
                             .strong()
@@ -186,6 +188,7 @@ pub fn show_settings_modal(
                             (ViewMode::CompactList, t.view_list, "Ctrl+2"),
                             (ViewMode::MediumThumbs, t.view_medium, "Ctrl+3"),
                             (ViewMode::LargeThumbs, t.view_large, "Ctrl+4"),
+                            (ViewMode::Photos, t.view_photos, "Ctrl+5"),
                         ];
                         for (vm, lbl, sc) in view_opts {
                             let selected = vm == current_view;
@@ -218,6 +221,37 @@ pub fn show_settings_modal(
                     ui.add_space(4.0);
                     ui.separator();
 
+                    let stats = thumbnails.disk_stats();
+                    ui.horizontal_wrapped(|ui| {
+                        let mut enabled = cache_enabled;
+                        if ui.checkbox(&mut enabled, t.cache_label).changed() {
+                            actions.push(AppAction::SetDiskCache(enabled));
+                        }
+                        if ui
+                            .add_enabled(!stats.busy, egui::Button::new(t.cache_clear))
+                            .clicked()
+                        {
+                            actions.push(AppAction::ClearDiskCache);
+                        }
+                        if stats.busy {
+                            ui.spinner();
+                        }
+                        if stats.error {
+                            ui.colored_label(pal.danger, t.cache_error);
+                        }
+                    });
+                    if cache_enabled {
+                        ui.small(format!(
+                            "{} / 256 MiB  ·  {} / 8192  ·  {} / {} {}",
+                            crate::model::format_size(stats.bytes),
+                            stats.entries,
+                            stats.hits,
+                            stats.misses,
+                            t.cache_hits
+                        ));
+                    }
+                    ui.small(r"%LOCALAPPDATA%\Velo\Thumbnails\v1");
+                    ui.separator();
                     // 4. Browsing behavior checkboxes
                     ui.label(
                         RichText::new(t.settings_behavior)

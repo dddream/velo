@@ -9,6 +9,7 @@ pub enum ViewMode {
     CompactList,
     MediumThumbs,
     LargeThumbs,
+    Photos,
 }
 
 impl ViewMode {
@@ -17,7 +18,8 @@ impl ViewMode {
             ViewMode::Details => ViewMode::CompactList,
             ViewMode::CompactList => ViewMode::MediumThumbs,
             ViewMode::MediumThumbs => ViewMode::LargeThumbs,
-            ViewMode::LargeThumbs => ViewMode::Details,
+            ViewMode::LargeThumbs => ViewMode::Photos,
+            ViewMode::Photos => ViewMode::Details,
         }
     }
 
@@ -25,12 +27,14 @@ impl ViewMode {
         match self {
             ViewMode::Details => ViewMode::CompactList,
             ViewMode::CompactList => ViewMode::MediumThumbs,
-            ViewMode::MediumThumbs | ViewMode::LargeThumbs => ViewMode::LargeThumbs,
+            ViewMode::MediumThumbs => ViewMode::LargeThumbs,
+            ViewMode::LargeThumbs | ViewMode::Photos => ViewMode::Photos,
         }
     }
 
     pub fn zoom_out(self) -> Self {
         match self {
+            ViewMode::Photos => ViewMode::LargeThumbs,
             ViewMode::LargeThumbs => ViewMode::MediumThumbs,
             ViewMode::MediumThumbs => ViewMode::CompactList,
             ViewMode::CompactList | ViewMode::Details => ViewMode::Details,
@@ -409,6 +413,15 @@ pub fn compare_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photos_is_the_last_zoom_level_and_cycles_back_to_details() {
+        assert_eq!(ViewMode::LargeThumbs.next(), ViewMode::Photos);
+        assert_eq!(ViewMode::LargeThumbs.zoom_in(), ViewMode::Photos);
+        assert_eq!(ViewMode::Photos.zoom_in(), ViewMode::Photos);
+        assert_eq!(ViewMode::Photos.zoom_out(), ViewMode::LargeThumbs);
+        assert_eq!(ViewMode::Photos.next(), ViewMode::Details);
+    }
 
     #[test]
     fn test_natural_cmp() {

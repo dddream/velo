@@ -13,6 +13,16 @@ All notable changes to **Velo** are documented in this file.
 
 ## English
 
+### Unreleased
+
+- Display photos at their original aspect ratios. Reuse eligible local thumbnails across sessions with an optional, size-limited disk cache.
+- Explore logical file sizes in an interactive treemap. Browse 7z, RAR and ISO files in read-only mode with 7-Zip.
+- Open Windows shares, map temporary drive letters and manage files on SFTP, FTP and explicit FTPS servers.
+
+- Save and restore named dual-pane workspaces. Pin tabs, find a tab across panes, reopen closed tabs and search favorite or frequent folders.
+- Browse ZIP folders and preview small UTF-8 text entries with the Space key. The viewer reads the archive in the background.
+- Build an optional in-memory filename index for repeated searches. The panel identifies partial scans and observed changes.
+
 ### [v0.5.1] — 2026-12-16
 
 #### Added
@@ -92,6 +102,16 @@ All notable changes to **Velo** are documented in this file.
 ## 繁體中文
 
 本文件記錄 **Velo** 每個版本的新增功能、效能優化與重要修復。
+
+### 尚未發佈
+
+- 按原比例排列相片。可選擇開啟設有容量上限的本機縮圖磁碟快取。
+- 使用互動樹狀圖分析檔案大小。可透過 7-Zip 唯讀瀏覽 7z、RAR 和 ISO。
+- 開啟 Windows 共用資料夾及臨時對應網絡磁碟機。支援管理 SFTP、FTP 和顯式 FTPS 伺服器上的檔案。
+
+- 儲存及開啟具名雙窗工作區。支援固定分頁、跨窗搜尋分頁、重開分頁，以及搜尋常用資料夾和最愛。
+- 按空白鍵瀏覽 ZIP 資料夾及預覽小型 UTF-8 文字檔。程式會在背景讀取壓縮檔。
+- 可選擇建立記憶體檔名索引，加快重複搜尋。介面會提示索引收錄不完整，或偵測到檔案變更。
 
 ### [v0.5.1] — 2026-12-16
 

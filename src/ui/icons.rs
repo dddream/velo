@@ -15,6 +15,8 @@ pub enum UiIcon {
     Undo,
     Redo,
     Search,
+    Workspaces,
+    FindTab,
     DualPane,
     Diff,
     Whale,
@@ -35,6 +37,7 @@ pub enum UiIcon {
     ViewList,
     ViewMedium,
     ViewLarge,
+    ViewPhotos,
 }
 
 /// Renders a crisp, modern icon-only toolbar button with custom painter vector geometry
@@ -311,6 +314,30 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
             let h1 = Pos2::new(r.right() - s * 0.12, r.bottom() - s * 0.12);
             painter.line_segment([h0, h1], stroke);
         }
+        UiIcon::Workspaces => {
+            // Two offset windows.
+            let front = Rect::from_min_max(r.min + Vec2::splat(s * 0.22), r.max);
+            painter.rect_stroke(front, CornerRadius::same(2), thin, StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    front.left_top() + Vec2::new(0.0, s * 0.22),
+                    front.right_top() + Vec2::new(0.0, s * 0.22),
+                ],
+                thin,
+            );
+            painter.line_segment([r.min, r.min + Vec2::new(s * 0.72, 0.0)], thin);
+            painter.line_segment([r.min, r.min + Vec2::new(0.0, s * 0.72)], thin);
+        }
+        UiIcon::FindTab => {
+            for dy in [0.1, 0.45, 0.8] {
+                let start = r.min + Vec2::new(0.0, s * dy);
+                let width = if dy == 0.1 { s * 0.9 } else { s * 0.30 };
+                painter.line_segment([start, start + Vec2::new(width, 0.0)], thin);
+            }
+            let lens = r.min + Vec2::new(s * 0.65, s * 0.58);
+            painter.circle_stroke(lens, s * 0.19, thin);
+            painter.line_segment([lens + Vec2::splat(s * 0.14), r.max], thin);
+        }
         UiIcon::DualPane => {
             let b = r.shrink(s * 0.12);
             painter.rect_stroke(b, CornerRadius::same(2), thin, StrokeKind::Inside);
@@ -574,6 +601,22 @@ pub fn paint_ui_icon(painter: &Painter, r: Rect, icon: UiIcon, color: Color32) {
                         color,
                     );
                 }
+            }
+        }
+        UiIcon::ViewPhotos => {
+            let photo = Rect::from_center_size(c, Vec2::new(0.88 * s, 0.72 * s));
+            painter.rect_stroke(photo, CornerRadius::same(2), thin, StrokeKind::Inside);
+            painter.circle_filled(c + Vec2::new(-0.17, -0.1) * s, 0.074 * s, color);
+            let ridge = [
+                (-0.37, 0.20),
+                (-0.18, 0.065),
+                (-0.08, 0.15),
+                (0.11, -0.06),
+                (0.37, 0.18),
+            ];
+            for pair in ridge.windows(2) {
+                let point = |(x, y)| c + Vec2::new(x, y) * s;
+                painter.line_segment([point(pair[0]), point(pair[1])], thin);
             }
         }
         UiIcon::ViewLarge => {

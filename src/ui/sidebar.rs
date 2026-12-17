@@ -207,6 +207,50 @@ pub fn show_sidebar(
             ui.add_space(6.0);
 
             // 2. Drives
+            for (label, shortcut, icon, action) in [
+                (
+                    t.network,
+                    "Ctrl+Shift+R",
+                    UiIcon::Drive,
+                    AppAction::OpenNetwork,
+                ),
+                (
+                    t.treemap,
+                    "Ctrl+Shift+M",
+                    UiIcon::ViewMedium,
+                    AppAction::OpenTreemap(current_dir.to_path_buf()),
+                ),
+            ] {
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+                if response.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(6), pal.row_hover);
+                }
+                paint_ui_icon(
+                    ui.painter(),
+                    Rect::from_center_size(
+                        rect.left_center() + Vec2::new(14.0, 0.0),
+                        Vec2::splat(15.0),
+                    ),
+                    icon,
+                    pal.accent,
+                );
+                ui.painter().with_clip_rect(rect).text(
+                    rect.left_center() + Vec2::new(28.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(13.0),
+                    pal.text_primary,
+                );
+                if response
+                    .on_hover_text(format!("{label} ({shortcut})"))
+                    .clicked()
+                {
+                    actions.push(action);
+                }
+            }
+            ui.separator();
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(t.drives_header)

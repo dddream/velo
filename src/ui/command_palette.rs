@@ -1,14 +1,24 @@
-use crate::config::{FavoriteItem, ThemeMode};
+use crate::config::{AppConfig, ThemeMode};
 use crate::fs::search::fuzzy_match_score;
 use crate::i18n::Strings;
 use crate::model::{format_size, DriveInfo, PaneId, ViewMode};
+use crate::ui::file_list::PaneState;
 use crate::ui::theme::Palette;
 use crate::ui::AppAction;
 use eframe::egui::{self, CornerRadius, RichText};
 use nucleo_matcher::{Config, Matcher};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    Commands,
+    Tabs,
+    Folders,
+}
+
 pub struct CommandPaletteState {
+    scope: Scope,
     pub open: bool,
     pub query: String,
     pub selected_idx: usize,
@@ -19,6 +29,7 @@ pub struct CommandPaletteState {
 impl Default for CommandPaletteState {
     fn default() -> Self {
         Self {
+            scope: Scope::Commands,
             open: false,
             query: String::new(),
             selected_idx: 0,
@@ -30,13 +41,21 @@ impl Default for CommandPaletteState {
 
 impl CommandPaletteState {
     pub fn show_open(&mut self) {
-        self.open = true;
-        self.query.clear();
-        self.selected_idx = 0;
-        self.request_focus = true;
+        self.show_open_with(String::new());
+    }
+
+    pub fn find_tabs(&mut self) {
+        self.show_open();
+        self.scope = Scope::Tabs;
+    }
+
+    pub fn find_folders(&mut self) {
+        self.show_open();
+        self.scope = Scope::Folders;
     }
 
     pub fn show_open_with(&mut self, initial: String) {
+        self.scope = Scope::Commands;
         self.open = true;
         self.query = initial;
         self.selected_idx = 0;
@@ -52,23 +71,13 @@ struct PaletteEntry {
     action: AppAction,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn show_command_palette(
-    ctx: &egui::Context,
-    pal: &Palette,
+fn commands(
     t: &Strings,
-    state: &mut CommandPaletteState,
     active_pane: PaneId,
     current_dir: &Path,
-    favorites: &[FavoriteItem],
     drives: &[DriveInfo],
-    frecency_paths: &[(String, u32)],
-    actions: &mut Vec<AppAction>,
-) {
-    if !state.open {
-        return;
-    }
-
+    has_previous: bool,
+) -> Vec<PaletteEntry> {
     let mut entries = vec![
         PaletteEntry {
             category: t.cat_action,
@@ -139,6 +148,27 @@ pub fn show_command_palette(
             subtitle: t.tip_view_mode.into(),
             shortcut: "Ctrl+4".into(),
             action: AppAction::SetViewMode(ViewMode::LargeThumbs),
+        },
+        PaletteEntry {
+            category: t.cat_action,
+            title: t.view_photos.into(),
+            subtitle: t.view_menu.into(),
+            shortcut: "Ctrl+5".into(),
+            action: AppAction::SetViewMode(ViewMode::Photos),
+        },
+        PaletteEntry {
+            category: t.cat_action,
+            title: t.network.into(),
+            subtitle: "SMB · SFTP · FTP · FTPS".into(),
+            shortcut: "Ctrl+Shift+R".into(),
+            action: AppAction::OpenNetwork,
+        },
+        PaletteEntry {
+            category: t.cat_action,
+            title: t.treemap.into(),
+            subtitle: current_dir.display().to_string(),
+            shortcut: "Ctrl+Shift+M".into(),
+            action: AppAction::OpenTreemap(current_dir.to_path_buf()),
         },
         PaletteEntry {
             category: t.cat_action,
@@ -257,7 +287,33 @@ pub fn show_command_palette(
         },
     ];
 
-    // Quick theme switching directly from Command Palette
+    for (title, shortcut, action) in [
+        (t.workspaces, "Ctrl+Shift+S", AppAction::OpenWorkspaces),
+        (t.find_tab, "Ctrl+Shift+A", AppAction::FindTab),
+        (t.find_folder, "Ctrl+P", AppAction::FindFolder),
+        (t.tab_reopen, "Ctrl+Shift+T", AppAction::ReopenTab),
+    ] {
+        entries.push(PaletteEntry {
+            category: t.cat_action,
+            title: title.into(),
+            subtitle: String::new(),
+            shortcut: shortcut.into(),
+            action,
+        });
+    }
+    if has_previous {
+        entries.insert(
+            0,
+            PaletteEntry {
+                category: t.cat_action,
+                title: t.workspace_previous.into(),
+                subtitle: String::new(),
+                shortcut: String::new(),
+                action: AppAction::PreviousWorkspace,
+            },
+        );
+    }
+
     for mode in ThemeMode::ALL {
         entries.push(PaletteEntry {
             category: t.cat_action,
@@ -293,13 +349,43 @@ pub fn show_command_palette(
         });
     }
 
-    // Frecency-ranked top directories (inspired by zoxide + Yazi)
-    for (path, visits) in frecency_paths.iter().take(18) {
+    entries
+}
+
+fn tab_entries(t: &Strings, panes: [&PaneState; 2], dual: bool) -> Vec<PaletteEntry> {
+    let mut entries = Vec::new();
+    for pane in panes {
+        if pane.id == PaneId::Right && !dual {
+            continue;
+        }
+        for (index, tab) in pane.tabs.iter().enumerate() {
+            entries.push(PaletteEntry {
+                category: if pane.id == PaneId::Left {
+                    t.tab_left
+                } else {
+                    t.tab_right
+                },
+                title: tab.title(),
+                subtitle: tab.current_dir.to_string_lossy().into_owned(),
+                shortcut: format!("#{}", index + 1),
+                action: AppAction::SwitchTab {
+                    pane: pane.id,
+                    index,
+                },
+            });
+        }
+    }
+    entries
+}
+
+fn append_folders(entries: &mut Vec<PaletteEntry>, config: &AppConfig, t: &Strings, limit: usize) {
+    let active_pane = config.active_pane;
+    for (path, visits) in config.ranked_frecency_paths(limit) {
         entries.push(PaletteEntry {
             category: t.cat_frequent,
             title: path.clone(),
             subtitle: String::new(),
-            shortcut: if *visits > 1 {
+            shortcut: if visits > 1 {
                 format!("×{}", visits)
             } else {
                 String::new()
@@ -312,7 +398,7 @@ pub fn show_command_palette(
         });
     }
 
-    for fav in favorites {
+    for fav in &config.favorites {
         entries.push(PaletteEntry {
             category: t.cat_favorite,
             title: crate::ui::sidebar::localized_favorite_name(fav, t).to_string(),
@@ -325,7 +411,40 @@ pub fn show_command_palette(
             },
         });
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+pub fn show_command_palette(
+    ctx: &egui::Context,
+    pal: &Palette,
+    t: &Strings,
+    state: &mut CommandPaletteState,
+    config: &AppConfig,
+    current_dir: &Path,
+    drives: &[DriveInfo],
+    panes: [&PaneState; 2],
+    has_previous: bool,
+    actions: &mut Vec<AppAction>,
+) {
+    if !state.open {
+        return;
+    }
+    let (mut entries, hint) = match state.scope {
+        Scope::Commands => (
+            commands(t, config.active_pane, current_dir, drives, has_previous),
+            t.cmd_hint,
+        ),
+        Scope::Tabs => (tab_entries(t, panes, config.dual_pane), t.find_tab),
+        Scope::Folders => (Vec::new(), t.find_folder),
+    };
+    if state.scope != Scope::Tabs {
+        let limit = if state.scope == Scope::Folders {
+            120
+        } else {
+            18
+        };
+        append_folders(&mut entries, config, t, limit);
+    }
     let mut filtered: Vec<(usize, u32)> = entries
         .iter()
         .enumerate()
@@ -343,8 +462,9 @@ pub fn show_command_palette(
     if !state.query.trim().is_empty() {
         filtered.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
     }
-    // Truncate BEFORE keyboard navigation so ArrowUp/ArrowDown never jump into hidden items >= 45
-    filtered.truncate(45);
+    if state.scope == Scope::Commands {
+        filtered.truncate(45);
+    }
 
     if state.selected_idx >= filtered.len() {
         state.selected_idx = 0;
@@ -404,7 +524,7 @@ pub fn show_command_palette(
         .show(ctx, |ui| {
             let te_resp = ui.add_sized(
                 egui::vec2(ui.available_width(), 30.0),
-                egui::TextEdit::singleline(&mut state.query).hint_text(t.cmd_hint),
+                egui::TextEdit::singleline(&mut state.query).hint_text(hint),
             );
             if state.request_focus {
                 te_resp.request_focus();
@@ -412,6 +532,10 @@ pub fn show_command_palette(
             }
             if te_resp.changed() {
                 state.selected_idx = 0;
+                nav_changed = true;
+                // Do not execute the previous query if typing and Enter arrived together.
+                triggered_action = None;
+                ctx.request_repaint();
             }
 
             ui.add_space(6.0);
@@ -470,7 +594,14 @@ pub fn show_command_palette(
                         } else {
                             rect.top() + 11.0
                         };
-                        ui.painter().text(
+                        let content = ui.painter().with_clip_rect(egui::Rect::from_min_max(
+                            rect.min,
+                            egui::pos2(
+                                rect.right() - if e.shortcut.is_empty() { 8.0 } else { 108.0 },
+                                rect.bottom(),
+                            ),
+                        ));
+                        content.text(
                             egui::pos2(rect.left() + 58.0, title_y),
                             egui::Align2::LEFT_CENTER,
                             &e.title,
@@ -478,7 +609,7 @@ pub fn show_command_palette(
                             pal.text_primary,
                         );
                         if !e.subtitle.is_empty() {
-                            ui.painter().text(
+                            content.text(
                                 egui::pos2(rect.left() + 58.0, rect.bottom() - 9.0),
                                 egui::Align2::LEFT_CENTER,
                                 &e.subtitle,
@@ -500,6 +631,9 @@ pub fn show_command_palette(
                         if resp.clicked() {
                             triggered_action = Some(e.action.clone());
                         }
+                        if !e.subtitle.is_empty() {
+                            resp.on_hover_text(&e.subtitle);
+                        }
                     }
                 });
         });
@@ -507,5 +641,81 @@ pub fn show_command_palette(
     if let Some(act) = triggered_action {
         state.open = false;
         actions.push(act);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{strings, Language};
+    use crate::model::SortSpec;
+    use crate::ui::file_list::TabState;
+
+    #[test]
+    fn tab_finder_matches_custom_titles_across_panes_past_the_command_limit() {
+        let pane = |id| PaneState {
+            id,
+            tabs: (0..52)
+                .map(|n| {
+                    TabState::new(
+                        n,
+                        PathBuf::from(format!("D:\\project\\{n}")),
+                        SortSpec::default(),
+                    )
+                })
+                .collect(),
+            active_tab: 0,
+            renaming_tab: None,
+        };
+        let left = pane(PaneId::Left);
+        let mut right = pane(PaneId::Right);
+        right.tabs[50].custom_title = Some("產品相簿".into());
+        let ctx = egui::Context::default();
+        let mut state = CommandPaletteState::default();
+        let mut actions = vec![];
+        let config = AppConfig {
+            dual_pane: true,
+            ..Default::default()
+        };
+        let t = strings(Language::ZhTw);
+        assert_eq!(tab_entries(t, [&left, &right], false).len(), 52);
+        for query in ["", "產品"] {
+            state.find_tabs();
+            state.query = query.into();
+            state.selected_idx = if query.is_empty() { 102 } else { 0 };
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                show_command_palette(
+                    ctx,
+                    &Palette::for_mode(config.theme),
+                    t,
+                    &mut state,
+                    &config,
+                    Path::new("D:\\"),
+                    &[],
+                    [&left, &right],
+                    false,
+                    &mut actions,
+                );
+            });
+            assert!(matches!(
+                actions.pop(),
+                Some(AppAction::SwitchTab {
+                    pane: PaneId::Right,
+                    index: 50
+                })
+            ));
+        }
+        state.show_open();
+        assert!(state.scope == Scope::Commands);
     }
 }
