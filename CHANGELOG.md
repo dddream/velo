@@ -13,6 +13,30 @@ All notable changes to **Velo** are documented in this file.
 
 ## English
 
+### [v0.6.0] — 2026-12-17
+
+#### New features
+
+- Display photos at their original aspect ratios. Reuse eligible local thumbnails across sessions with an optional, size-limited disk cache.
+- Explore logical file sizes in an interactive treemap. Browse 7z, RAR and ISO files in read-only mode with 7-Zip.
+- Open Windows shares, map temporary drive letters and manage files on SFTP, FTP and explicit FTPS servers.
+- Save and restore named dual-pane workspaces. Pin tabs, find a tab across panes, reopen closed tabs and search favorite or frequent folders.
+- Browse ZIP folders and preview small UTF-8 text entries with the Space key. The viewer reads the archive in the background.
+- Build an optional in-memory filename index for repeated searches. The panel identifies partial scans and observed changes.
+
+#### Fixes
+
+- Coordinate saves across windows. An unchanged window no longer overwrites settings that another window saved. Velo reports write errors and retries pending saves.
+- Resolve relative launch paths in the sending process. An instance that is quitting declines new requests so a newly launched process can open the folder.
+- Refresh the tray icon when the taskbar changes. Restore the window if Windows cannot recreate its icon. Handle tray menu callbacks safely during shutdown.
+
+#### Compatibility
+
+- The unencrypted thumbnail cache is off by default. Enable it in Settings. Mapped and remote drives are excluded.
+- 7z, RAR and ISO browsing requires 7-Zip. SFTP requires a compatible curl, such as the one included with Git for Windows. Plain FTP sends credentials and data without encryption.
+
+---
+
 ### [v0.5.2] — 2026-12-17
 
 #### Added
@@ -106,6 +130,30 @@ All notable changes to **Velo** are documented in this file.
 ## 繁體中文
 
 本文件記錄 **Velo** 每個版本的新增功能、效能優化與重要修復。
+
+### [v0.6.0] — 2026-12-17
+
+#### 新增功能
+
+- 按原比例排列相片。可選擇開啟設有容量上限的本機縮圖磁碟快取。
+- 使用互動樹狀圖分析檔案大小。可透過 7-Zip 唯讀瀏覽 7z、RAR 和 ISO。
+- 開啟 Windows 共用資料夾及臨時對應網絡磁碟機。支援管理 SFTP、FTP 和顯式 FTPS 伺服器上的檔案。
+- 儲存及開啟具名雙窗工作區。支援固定分頁、跨窗搜尋分頁、重開分頁，以及搜尋常用資料夾和最愛。
+- 按空白鍵瀏覽 ZIP 資料夾及預覽小型 UTF-8 文字檔。程式會在背景讀取壓縮檔。
+- 可選擇建立記憶體檔名索引，加快重複搜尋。介面會提示索引收錄不完整，或偵測到檔案變更。
+
+#### 修正
+
+- 多個視窗會協調寫入設定。沒有更改設定的視窗會保留其他視窗已儲存的修改。儲存失敗時，Velo 會顯示錯誤並重試。
+- 在傳送前解析相對路徑。正在結束的 Velo 會拒絕接收新的開啟要求，讓新程序開啟指定的資料夾。
+- 工作列變更時更新系統匣圖示。如 Windows 無法重建圖示，Velo 會恢復視窗。修正系統匣選單在程式結束時可能存取已釋放資料的問題。
+
+#### 使用注意事項
+
+- 縮圖快取未加密，預設關閉。可在設定中啟用。快取會略過網絡磁碟機及遠端檔案。
+- 瀏覽 7z、RAR 和 ISO 需要 7-Zip。SFTP 需要支援此協定的 curl，可使用 Git for Windows 所附的版本。一般 FTP 以明文傳送帳戶、密碼和檔案。
+
+---
 
 ### [v0.5.2] — 2026-12-17
 

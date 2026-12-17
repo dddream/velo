@@ -2,7 +2,7 @@ use crate::fs::exif::{apply_exif_orientation, read_jpeg_orientation};
 use crate::fs::model3d::{is_native_3d_ext, render_3d_thumbnail};
 use crate::win::shell_thumb::extract_shell_thumbnail;
 use crate::win::wic::decode_thumbnail_wic;
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::imageops::FilterType;
 use image::ImageReader;
@@ -11,6 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
+
+#[path = "thumb_disk.rs"]
+mod thumb_disk;
+use thumb_disk::DiskCache;
+pub use thumb_disk::DiskCacheStats;
+
+type Pixels = (usize, usize, Vec<u8>);
 
 const THUMB_MAX_DIM: u32 = 256;
 const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
@@ -24,13 +31,15 @@ const MEDIA_WORKER_THREADS: usize = 2;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ThumbKey {
     path: PathBuf,
-    modified_unix: u64,
+    modified_ft: u64,
+    file_size: u64,
 }
 
 struct ThumbRequest {
     key: ThumbKey,
     generation: u64,
     ctx: egui::Context,
+    disk_ticket: Option<u64>,
 }
 
 enum ThumbResult {
@@ -142,7 +151,16 @@ fn is_wic_primary_ext(ext_lower: &str) -> bool {
 }
 
 fn decode_with_image_crate_max(path: &Path, max_dim: u32) -> Option<(usize, usize, Vec<u8>)> {
-    let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    // A small compressed file may decode into a very large image. WIC can
+    // still produce a scaled thumbnail if the pure-Rust decoder hits a limit.
+    if max_dim <= THUMB_MAX_DIM {
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(192 * 1024 * 1024);
+        limits.max_image_width = Some(32_768);
+        limits.max_image_height = Some(32_768);
+        reader.limits(limits);
+    }
     let img = reader.decode().ok()?;
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
@@ -218,6 +236,7 @@ fn decode_thumbnail_rgba(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
 }
 
 pub struct ThumbnailCache {
+    disk: DiskCache,
     textures: HashMap<ThumbKey, CachedThumb>,
     pending: HashSet<ThumbKey>,
     failed: HashSet<ThumbKey>,
@@ -229,75 +248,68 @@ pub struct ThumbnailCache {
 }
 
 impl ThumbnailCache {
-    pub fn new() -> Self {
-        let (fast_tx, fast_rx) = unbounded::<ThumbRequest>();
-        let (media_tx, media_rx) = unbounded::<ThumbRequest>();
-        let (res_tx, res_rx) = unbounded::<ThumbResult>();
+    pub fn new(disk_enabled: bool) -> Self {
+        Self::with_disk(DiskCache::new(disk_enabled))
+    }
+
+    fn with_disk(disk: DiskCache) -> Self {
+        let (fast_tx, fast_rx) = bounded::<ThumbRequest>(MAX_INFLIGHT);
+        let (media_tx, media_rx) = bounded::<ThumbRequest>(MAX_INFLIGHT);
+        let (res_tx, res_rx) = bounded::<ThumbResult>(MAX_INFLIGHT);
         let generation = Arc::new(AtomicU64::new(1));
 
-        // Fast pool: pure-Rust image/3D + Windows WIC (never blocked by slow video/shell handlers)
-        for worker_idx in 0..FAST_WORKER_THREADS {
-            let rx = fast_rx.clone();
-            let tx = res_tx.clone();
-            let gen_ref = Arc::clone(&generation);
-            let _ = thread::Builder::new()
-                .name(format!("velo-thumb-fast-{}", worker_idx))
-                .spawn(move || {
-                    while let Ok(req) = rx.recv() {
-                        if req.generation != gen_ref.load(Ordering::Relaxed) {
-                            continue;
+        // Keep Shell calls isolated from the fast image/3D workers. Both pools
+        // check the disk cache before opening the full image or invoking COM.
+        for (pool, rx, threads) in [
+            ("fast", fast_rx, FAST_WORKER_THREADS),
+            ("media", media_rx, MEDIA_WORKER_THREADS),
+        ] {
+            for worker_idx in 0..threads {
+                let rx = rx.clone();
+                let tx = res_tx.clone();
+                let gen_ref = Arc::clone(&generation);
+                let cache = disk.clone();
+                let _ = thread::Builder::new()
+                    .name(format!("velo-thumb-{pool}-{worker_idx}"))
+                    .spawn(move || {
+                        while let Ok(req) = rx.recv() {
+                            if req.generation != gen_ref.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let pixels = cache.resolve(&req.key, req.disk_ticket, || {
+                                if pool == "media" {
+                                    extract_shell_thumbnail(&req.key.path, THUMB_MAX_DIM)
+                                } else {
+                                    decode_thumbnail_rgba(&req.key.path)
+                                }
+                            });
+                            if req.generation != gen_ref.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let out = match pixels {
+                                Some((width, height, rgba)) => ThumbResult::Ready {
+                                    key: req.key,
+                                    generation: req.generation,
+                                    width,
+                                    height,
+                                    rgba,
+                                },
+                                None => ThumbResult::Failed {
+                                    key: req.key,
+                                    generation: req.generation,
+                                },
+                            };
+                            if tx.send(out).is_err() {
+                                break;
+                            }
+                            req.ctx.request_repaint();
                         }
-                        let out = match decode_thumbnail_rgba(&req.key.path) {
-                            Some((width, height, rgba)) => ThumbResult::Ready {
-                                key: req.key,
-                                generation: req.generation,
-                                width,
-                                height,
-                                rgba,
-                            },
-                            None => ThumbResult::Failed {
-                                key: req.key,
-                                generation: req.generation,
-                            },
-                        };
-                        let _ = tx.send(out);
-                        req.ctx.request_repaint();
-                    }
-                });
-        }
-
-        // Isolated STA media pool: Windows IShellItemImageFactory for videos & OS 3D/PDF thumbnails
-        for worker_idx in 0..MEDIA_WORKER_THREADS {
-            let rx = media_rx.clone();
-            let tx = res_tx.clone();
-            let gen_ref = Arc::clone(&generation);
-            let _ = thread::Builder::new()
-                .name(format!("velo-thumb-media-{}", worker_idx))
-                .spawn(move || {
-                    while let Ok(req) = rx.recv() {
-                        if req.generation != gen_ref.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        let out = match extract_shell_thumbnail(&req.key.path, THUMB_MAX_DIM) {
-                            Some((width, height, rgba)) => ThumbResult::Ready {
-                                key: req.key,
-                                generation: req.generation,
-                                width,
-                                height,
-                                rgba,
-                            },
-                            None => ThumbResult::Failed {
-                                key: req.key,
-                                generation: req.generation,
-                            },
-                        };
-                        let _ = tx.send(out);
-                        req.ctx.request_repaint();
-                    }
-                });
+                    });
+            }
         }
 
         Self {
+            disk,
             textures: HashMap::new(),
             pending: HashSet::new(),
             failed: HashSet::new(),
@@ -306,6 +318,35 @@ impl ThumbnailCache {
             fast_tx,
             media_tx,
             res_rx,
+        }
+    }
+
+    pub fn set_disk_enabled(&mut self, enabled: bool) {
+        self.disk.set_enabled(enabled);
+    }
+
+    pub fn clear_disk_cache(&mut self, ctx: &egui::Context) {
+        self.disk.clear(ctx);
+    }
+
+    pub fn disk_stats(&self) -> DiskCacheStats {
+        self.disk.stats()
+    }
+
+    /// A watcher or explicit refresh can report a same-size change with a
+    /// preserved timestamp. Drop memory-only results for that directory too.
+    pub fn invalidate_dir(&mut self, dir: &Path) {
+        let matches = |key: &ThumbKey| {
+            key.path.parent().is_some_and(|p| {
+                p == dir
+                    || p.to_string_lossy()
+                        .eq_ignore_ascii_case(&dir.to_string_lossy())
+            })
+        };
+        self.textures.retain(|key, _| !matches(key));
+        self.failed.retain(|key| !matches(key));
+        if self.pending.iter().any(matches) {
+            self.bump_generation();
         }
     }
 
@@ -338,15 +379,20 @@ impl ThumbnailCache {
                     self.failed.remove(&key);
                     if width == 0
                         || height == 0
+                        || width > THUMB_MAX_DIM as usize
+                        || height > THUMB_MAX_DIM as usize
                         || rgba.len() != width.saturating_mul(height).saturating_mul(4)
                     {
+                        if self.failed.len() >= MAX_FAILED_KEYS {
+                            self.failed.clear();
+                        }
                         self.failed.insert(key);
                         continue;
                     }
                     self.use_clock = self.use_clock.wrapping_add(1);
                     let tex_name = format!(
                         "velo_thumb_{}_{}",
-                        key.modified_unix,
+                        key.modified_ft,
                         key.path.to_string_lossy()
                     );
                     let color_img = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
@@ -383,7 +429,7 @@ impl ThumbnailCache {
         &mut self,
         path: &Path,
         ext_lower: &str,
-        modified_unix: u64,
+        modified_ft: u64,
         file_size: u64,
         ctx: &egui::Context,
     ) -> ThumbState<'_> {
@@ -399,7 +445,8 @@ impl ThumbnailCache {
 
         let key = ThumbKey {
             path: path.to_path_buf(),
-            modified_unix,
+            modified_ft,
+            file_size,
         };
 
         if self.textures.contains_key(&key) {
@@ -416,16 +463,22 @@ impl ThumbnailCache {
         }
 
         if !self.pending.contains(&key) && self.pending.len() < MAX_INFLIGHT {
-            self.pending.insert(key.clone());
             let req = ThumbRequest {
-                key,
+                key: key.clone(),
+                disk_ticket: self.disk.ticket(),
                 generation: self.generation.load(Ordering::Relaxed),
                 ctx: ctx.clone(),
             };
-            if use_media_pool {
-                let _ = self.media_tx.send(req);
+            let tx = if use_media_pool {
+                &self.media_tx
             } else {
-                let _ = self.fast_tx.send(req);
+                &self.fast_tx
+            };
+            if tx.try_send(req).is_ok() {
+                self.pending.insert(key);
+            } else {
+                // Old requests can still occupy a bounded queue after navigation.
+                ctx.request_repaint_after(std::time::Duration::from_millis(25));
             }
         }
 
@@ -453,6 +506,115 @@ impl ThumbnailCache {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
+    use std::os::windows::fs::MetadataExt;
+    use std::time::{Duration, Instant, SystemTime};
+
+    fn worker_round(
+        cache: &mut ThumbnailCache,
+        paths: &[PathBuf],
+        ctx: &egui::Context,
+    ) -> (Duration, HashMap<PathBuf, Pixels>) {
+        let start = Instant::now();
+        for path in paths {
+            let meta = std::fs::metadata(path).unwrap();
+            assert!(matches!(
+                cache.get_or_request(path, "bmp", meta.last_write_time(), meta.len(), ctx),
+                ThumbState::Loading
+            ));
+        }
+        let mut result = HashMap::new();
+        for _ in paths {
+            match cache.res_rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                ThumbResult::Ready {
+                    key,
+                    width,
+                    height,
+                    rgba,
+                    ..
+                } => {
+                    cache.pending.remove(&key);
+                    result.insert(key.path, (width, height, rgba));
+                }
+                ThumbResult::Failed { key, .. } => panic!("failed thumbnail: {key:?}"),
+            }
+        }
+        (start.elapsed(), result)
+    }
+
+    #[test]
+    fn disk_thumbnail_cold_warm_changed_and_clear() {
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("velo-thumb-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.join("cache").join("v1");
+        let paths: Vec<_> = (0..4).map(|i| dir.join(format!("測試-{i}.bmp"))).collect();
+        let img = image::RgbImage::from_fn(1200, 800, |x, y| image::Rgb([x as u8, y as u8, 20]));
+        img.save(&paths[0]).unwrap();
+        for path in &paths[1..] {
+            std::fs::copy(&paths[0], path).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut first = ThumbnailCache::with_disk(DiskCache::at(Some(root.clone()), true));
+        let (cold, original) = worker_round(&mut first, &paths, &ctx);
+        let stats = first.disk_stats();
+        assert_eq!(
+            (stats.entries, stats.hits, stats.misses),
+            (4, 0, 4),
+            "{stats:?}"
+        );
+        drop(first);
+
+        // A fresh pool has neither GPU textures nor an in-memory disk directory.
+        let mut again = ThumbnailCache::with_disk(DiskCache::at(Some(root.clone()), true));
+        let (warm, restored) = worker_round(&mut again, &paths, &ctx);
+        assert_eq!(again.disk_stats().hits, 4);
+        assert_eq!(restored, original);
+        eprintln!(
+            "4 x 1200x800 BMP, worker requests to RGBA: cold {cold:?}, warm {warm:?}, {} bytes",
+            stats.bytes
+        );
+
+        // Preserve both byte count and LastWriteTime to exercise ChangeTime.
+        let meta = std::fs::metadata(&paths[0]).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        image::RgbImage::from_pixel(1200, 800, image::Rgb([255, 0, 0]))
+            .save(&paths[0])
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&paths[0])
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
+        let changed = std::fs::metadata(&paths[0]).unwrap();
+        assert_eq!(
+            (meta.len(), meta.last_write_time()),
+            (changed.len(), changed.last_write_time())
+        );
+        let (_, refreshed) = worker_round(&mut again, &paths[..1], &ctx);
+        assert_eq!(again.disk_stats().misses, 1);
+        assert_ne!(refreshed[&paths[0]].2[0], original[&paths[0]].2[0]);
+        assert_eq!(&refreshed[&paths[0]].2[..4], &[255, 0, 0, 255]);
+
+        again.clear_disk_cache(&ctx);
+        let start = Instant::now();
+        while again.disk_stats().busy {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stats = again.disk_stats();
+        assert!(!stats.error);
+        assert_eq!(
+            (stats.entries, stats.bytes, stats.hits, stats.misses),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        drop(again);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn test_is_thumbnailable_ext() {

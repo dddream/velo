@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+mod store;
+pub use store::ConfigStore;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum GlobalHotkeyPreset {
     #[default]
@@ -104,13 +107,126 @@ pub struct FavoriteItem {
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedTab {
     pub path: String,
     #[serde(default)]
     pub sort: SortSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_title: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+pub const MAX_WORKSPACES: usize = 32;
+pub const MAX_WORKSPACE_NAME: usize = 64;
+pub const MAX_WORKSPACE_TABS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceError {
+    EmptyName,
+    InvalidName,
+    DuplicateName,
+    Full,
+    TooManyTabs,
+    InvalidLayout,
+    Missing,
+}
+
+/// A workspace saves the tab layout only. Preferences, history and tags stay global.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedWorkspace {
+    pub name: String,
+    pub left_tabs: Vec<SavedTab>,
+    pub left_active_tab: usize,
+    pub right_tabs: Vec<SavedTab>,
+    pub right_active_tab: usize,
+    pub dual_pane: bool,
+    pub active_pane: PaneId,
+}
+
+impl NamedWorkspace {
+    pub fn capture(name: impl Into<String>, config: &AppConfig) -> Self {
+        Self {
+            name: name.into(),
+            left_tabs: config.left_tabs.clone(),
+            left_active_tab: config.left_active_tab,
+            right_tabs: config.right_tabs.clone(),
+            right_active_tab: config.right_active_tab,
+            dual_pane: config.dual_pane,
+            active_pane: config.active_pane,
+        }
+    }
+
+    fn validate(&mut self) -> Result<(), WorkspaceError> {
+        // Do not probe paths here. Saved tabs can be on disconnected shares.
+        for tabs in [&self.left_tabs, &self.right_tabs] {
+            if tabs.len() > MAX_WORKSPACE_TABS {
+                return Err(WorkspaceError::TooManyTabs);
+            }
+            if tabs.is_empty()
+                || tabs
+                    .iter()
+                    .any(|t| t.path.trim().is_empty() || t.path.contains('\0'))
+            {
+                return Err(WorkspaceError::InvalidLayout);
+            }
+        }
+        self.left_active_tab = self.left_active_tab.min(self.left_tabs.len() - 1);
+        self.right_active_tab = self.right_active_tab.min(self.right_tabs.len() - 1);
+        if !self.dual_pane {
+            self.active_pane = PaneId::Left;
+        }
+        Ok(())
+    }
+}
+
+fn workspace_name(
+    name: &str,
+    saved: &[NamedWorkspace],
+    editing: Option<usize>,
+) -> Result<String, WorkspaceError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(WorkspaceError::EmptyName);
+    }
+    if name.chars().count() > MAX_WORKSPACE_NAME || name.chars().any(char::is_control) {
+        return Err(WorkspaceError::InvalidName);
+    }
+    let key = name.to_lowercase();
+    if saved
+        .iter()
+        .enumerate()
+        .any(|(i, w)| Some(i) != editing && w.name.to_lowercase() == key)
+    {
+        return Err(WorkspaceError::DuplicateName);
+    }
+    Ok(name.to_owned())
+}
+
+// Ignore a malformed optional workspace without discarding the user's main configuration.
+fn read_workspaces<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<NamedWorkspace>, D::Error> {
+    let mut saved = Vec::new();
+    if let toml::Value::Array(entries) = toml::Value::deserialize(deserializer)? {
+        for value in entries {
+            if saved.len() == MAX_WORKSPACES {
+                break;
+            }
+            let Ok(mut workspace) = value.try_into::<NamedWorkspace>() else {
+                continue;
+            };
+            let Ok(name) = workspace_name(&workspace.name, &saved, None) else {
+                continue;
+            };
+            workspace.name = name;
+            if workspace.validate().is_ok() {
+                saved.push(workspace);
+            }
+        }
+    }
+    Ok(saved)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +267,7 @@ pub struct AppConfig {
     pub dirs_first: bool,
     pub dual_pane: bool,
     pub inspector_open: bool,
+    pub thumbnail_disk_cache: bool,
     pub active_pane: PaneId,
     pub window_size: [f32; 2],
     pub sidebar_width: f32,
@@ -159,6 +276,12 @@ pub struct AppConfig {
     pub left_active_tab: usize,
     pub right_tabs: Vec<SavedTab>,
     pub right_active_tab: usize,
+    #[serde(
+        default,
+        deserialize_with = "read_workspaces",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub workspaces: Vec<NamedWorkspace>,
     pub recent_paths: Vec<String>,
     pub frecency: Vec<FrecencyEntry>,
     /// Keyed by lowercased absolute path string -> TagColor
@@ -203,6 +326,7 @@ impl Default for AppConfig {
             dirs_first: true,
             dual_pane: false,
             inspector_open: false,
+            thumbnail_disk_cache: false,
             active_pane: PaneId::Left,
             window_size: [1340.0, 840.0],
             sidebar_width: 224.0,
@@ -211,14 +335,17 @@ impl Default for AppConfig {
                 path: home_str.clone(),
                 sort: SortSpec::default(),
                 custom_title: None,
+                pinned: false,
             }],
             left_active_tab: 0,
             right_tabs: vec![SavedTab {
                 path: r"C:\".to_string(),
                 sort: SortSpec::default(),
                 custom_title: None,
+                pinned: false,
             }],
             right_active_tab: 0,
+            workspaces: Vec::new(),
             recent_paths: vec![home_str],
             frecency: Vec::new(),
             tags: HashMap::new(),
@@ -256,10 +383,45 @@ pub fn now_unix_secs() -> u64 {
 }
 
 impl AppConfig {
-    pub fn load_portable() -> (Self, PathBuf) {
-        let path = portable_config_path();
-        let cfg = Self::load_from(&path);
-        (cfg, path)
+    pub fn save_workspace(&mut self, name: &str) -> Result<usize, WorkspaceError> {
+        let name = workspace_name(name, &self.workspaces, None)?;
+        let index = self.workspaces.len();
+        if index >= MAX_WORKSPACES {
+            return Err(WorkspaceError::Full);
+        }
+        let mut workspace = NamedWorkspace::capture(name, self);
+        workspace.validate()?;
+        self.workspaces.push(workspace);
+        Ok(index)
+    }
+
+    pub fn rename_workspace(&mut self, index: usize, name: &str) -> Result<(), WorkspaceError> {
+        let name = workspace_name(name, &self.workspaces, Some(index))?;
+        self.workspaces
+            .get_mut(index)
+            .ok_or(WorkspaceError::Missing)?
+            .name = name;
+        Ok(())
+    }
+
+    pub fn update_workspace(&mut self, index: usize) -> Result<(), WorkspaceError> {
+        let current = self.workspaces.get(index).ok_or(WorkspaceError::Missing)?;
+        let mut replacement = NamedWorkspace::capture(&current.name, self);
+        replacement.validate()?;
+        self.workspaces[index] = replacement;
+        Ok(())
+    }
+
+    pub fn delete_workspace(&mut self, index: usize) -> Result<(), WorkspaceError> {
+        if index >= self.workspaces.len() {
+            return Err(WorkspaceError::Missing);
+        }
+        self.workspaces.remove(index);
+        Ok(())
+    }
+
+    pub fn load_portable() -> (Self, ConfigStore) {
+        ConfigStore::open(portable_config_path())
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -278,47 +440,13 @@ impl AppConfig {
                     cfg
                 }
                 Err(_) => {
-                    // Preserve unparseable user config before falling back to defaults so on_exit
-                    // never silently destroys tags/favorites/tabs.
-                    if !content.trim().is_empty() {
-                        let bak = path.with_extension("toml.bak");
-                        let _ = std::fs::copy(path, bak);
-                    }
+                    // Saving also validates the file, so a temporary read failure or
+                    // unsupported schema cannot replace the original with defaults.
                     AppConfig::default()
                 }
             },
             Err(_) => AppConfig::default(),
         }
-    }
-
-    pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        use std::io::Write;
-        let serialized = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let pid = std::process::id();
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(CONFIG_FILE_NAME);
-        let tmp_path = path.with_file_name(format!("{}.{}.tmp", file_name, pid));
-
-        let write_res = (|| -> std::io::Result<()> {
-            let mut f = std::fs::File::create(&tmp_path)?;
-            f.write_all(serialized.as_bytes())?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.to_string());
-        }
-
-        // On Windows, `std::fs::rename` uses `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`,
-        // atomically replacing the destination without deleting it first.
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e.to_string());
-        }
-        Ok(())
     }
 
     pub fn push_recent(&mut self, path: &Path) {
@@ -445,6 +573,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_tabs_default_to_unpinned_and_no_workspaces() {
+        let cfg: AppConfig = toml::from_str("[[left_tabs]]\npath = 'C:\\old'\n").unwrap();
+        assert_eq!(cfg.left_tabs[0].path, r"C:\old");
+        assert!(!cfg.left_tabs[0].pinned);
+        assert!(cfg.workspaces.is_empty());
+    }
+
+    #[test]
+    fn workspace_roundtrip_preserves_both_panes_and_independent_tab_settings() {
+        let mut cfg = AppConfig {
+            dual_pane: true,
+            active_pane: PaneId::Right,
+            ..Default::default()
+        };
+        cfg.left_tabs[0].pinned = true;
+        cfg.right_tabs.push(SavedTab {
+            path: r"\\offline-nas\工作".into(),
+            sort: SortSpec {
+                column: crate::model::SortColumn::Size,
+                order: crate::model::SortOrder::Desc,
+                dirs_first: false,
+            },
+            custom_title: Some("照片".into()),
+            pinned: true,
+        });
+        cfg.right_active_tab = 1;
+        assert_eq!(cfg.save_workspace("  家庭相簿  "), Ok(0));
+        let saved = cfg.workspaces[0].clone();
+        assert_eq!(saved.name, "家庭相簿");
+        cfg.right_tabs.clear();
+        cfg.left_tabs[0].pinned = false;
+        let loaded: AppConfig = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(loaded.workspaces, [saved]);
+        assert!(loaded.workspaces[0].left_tabs[0].pinned);
+        assert_eq!(loaded.workspaces[0].right_tabs.len(), 2);
+        assert_eq!(loaded.workspaces[0].right_active_tab, 1);
+        assert_eq!(loaded.workspaces[0].active_pane, PaneId::Right);
+    }
+
+    #[test]
+    fn workspace_edits_are_validated_before_replacing_saved_layouts() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.save_workspace("  "), Err(WorkspaceError::EmptyName));
+        assert_eq!(cfg.save_workspace("a\nb"), Err(WorkspaceError::InvalidName));
+        assert_eq!(cfg.save_workspace("Équipe"), Ok(0));
+        assert_eq!(
+            cfg.save_workspace(" équipe "),
+            Err(WorkspaceError::DuplicateName)
+        );
+        assert_eq!(cfg.save_workspace("Travel"), Ok(1));
+        assert_eq!(
+            cfg.rename_workspace(0, "travel"),
+            Err(WorkspaceError::DuplicateName)
+        );
+        assert_eq!(cfg.workspaces[0].name, "Équipe");
+        cfg.rename_workspace(0, "ÉQUIPE").unwrap();
+        cfg.left_tabs[0].path = r"C:\team".into();
+        cfg.update_workspace(0).unwrap();
+        assert_eq!(cfg.workspaces[0].left_tabs[0].path, r"C:\team");
+        assert_eq!(cfg.workspaces[0].name, "ÉQUIPE");
+        let snapshot = cfg.workspaces[0].clone();
+        cfg.left_tabs.clear();
+        assert_eq!(cfg.update_workspace(0), Err(WorkspaceError::InvalidLayout));
+        assert_eq!(cfg.workspaces[0], snapshot);
+        assert_eq!(cfg.delete_workspace(2), Err(WorkspaceError::Missing));
+        cfg.delete_workspace(0).unwrap();
+        assert_eq!(cfg.workspaces.len(), 1);
+        assert_eq!(cfg.workspaces[0].name, "Travel");
+    }
+
+    #[test]
+    fn workspace_limits_dont_truncate_or_evict_existing_layouts() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            cfg.save_workspace(&"家".repeat(MAX_WORKSPACE_NAME + 1)),
+            Err(WorkspaceError::InvalidName)
+        );
+        assert_eq!(cfg.save_workspace(&"家".repeat(MAX_WORKSPACE_NAME)), Ok(0));
+        for n in 1..MAX_WORKSPACES {
+            cfg.save_workspace(&n.to_string()).unwrap();
+        }
+        assert_eq!(cfg.save_workspace("extra"), Err(WorkspaceError::Full));
+        let existing = cfg.workspaces.clone();
+        cfg.left_tabs = vec![cfg.left_tabs[0].clone(); MAX_WORKSPACE_TABS + 1];
+        assert_eq!(cfg.update_workspace(0), Err(WorkspaceError::TooManyTabs));
+        assert_eq!(cfg.workspaces, existing);
+    }
+
+    #[test]
+    fn malformed_workspace_does_not_reset_the_rest_of_the_config() {
+        let mut cfg = AppConfig {
+            language: Language::Ja,
+            ..Default::default()
+        };
+        cfg.save_workspace("Home").unwrap();
+        cfg.workspaces[0].left_active_tab = 99;
+        cfg.workspaces[0].active_pane = PaneId::Right;
+        cfg.workspaces.push(cfg.workspaces[0].clone());
+        let mut raw = toml::to_string_pretty(&cfg).unwrap();
+        raw.push_str("\n[[workspaces]]\nname = 'broken'\nleft_tabs = 'oops'\n");
+        let loaded: AppConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(loaded.language, Language::Ja);
+        assert_eq!(loaded.workspaces.len(), 1);
+        assert_eq!(loaded.workspaces[0].left_active_tab, 0);
+        assert_eq!(loaded.workspaces[0].active_pane, PaneId::Left);
+    }
+
+    #[test]
     fn test_config_roundtrip() {
         let dir = std::env::temp_dir().join("velo_test_cfg_v2");
         let _ = std::fs::create_dir_all(&dir);
@@ -461,7 +697,8 @@ mod tests {
         cfg.push_recent(Path::new(r"C:\Windows"));
         cfg.set_tag(Path::new(r"C:\Windows\notepad.exe"), Some(TagColor::Blue));
 
-        cfg.save_to(&path).expect("save config");
+        let (_, mut store) = ConfigStore::open(path.clone());
+        store.save(&cfg).expect("save config");
         let loaded = AppConfig::load_from(&path);
 
         assert!(loaded.dual_pane);
@@ -477,6 +714,7 @@ mod tests {
         assert_eq!(ranked[0].1, 2);
 
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("toml.lock"));
         let _ = std::fs::remove_dir(&dir);
     }
 

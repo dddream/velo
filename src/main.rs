@@ -29,7 +29,7 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let (cfg, cfg_path) = AppConfig::load_portable();
+    let (cfg, config_store) = AppConfig::load_portable();
     let title = i18n::strings(cfg.language).app_title;
     let sanitize_dim = |v: f32, default: f32, min: f32, max: f32| -> f32 {
         if v.is_finite() {
@@ -55,6 +55,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Velo",
         native_options,
-        Box::new(move |cc| Ok(Box::new(VeloApp::new(cc, cfg, cfg_path, launch_target)))),
+        Box::new(move |cc| Ok(Box::new(VeloApp::new(cc, cfg, config_store, launch_target)))),
     )
 }

@@ -324,7 +324,7 @@ fn u32_at(buf: &[u8], pos: usize) -> u32 {
     u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap())
 }
 
-fn read_at(file: &mut File, offset: u64, data: &mut [u8]) -> Result<(), String> {
+fn read_at(file: &mut (impl Read + Seek), offset: u64, data: &mut [u8]) -> Result<(), String> {
     file.seek(SeekFrom::Start(offset))
         .and_then(|_| file.read_exact(data))
         .map_err(|e| format!("讀取 ZIP 失敗: {e}"))
@@ -343,51 +343,72 @@ fn ensure_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Pure-Rust ZIP / CBZ extractor supporting Stored (0) and Deflate (8).
-/// Files are checked and committed individually, never over existing data.
-pub fn extract_zip_to(zip_path: &Path, dest_dir: &Path) -> Result<usize, String> {
-    let mut file = File::open(zip_path).map_err(|e| format!("讀取 ZIP 失敗: {e}"))?;
-    let len = file.metadata().map_err(|e| e.to_string())?.len();
-    if len > MAX_ARCHIVE_BYTES {
-        return Err(LIMIT_MSG.into());
-    }
-    if len < 22 {
-        return Err("無效的 ZIP 檔案".into());
-    }
-    // Read at most the 22-byte end record and the longest possible comment.
-    let tail_start = len.saturating_sub(65_557);
-    let mut tail = vec![0; (len - tail_start) as usize];
-    read_at(&mut file, tail_start, &mut tail)?;
-    let end = (0..=tail.len() - 22)
-        .rev()
-        .find(|&p| {
-            u32_at(&tail, p) == EOCD_SIG && p + 22 + u16_at(&tail, p + 20) as usize == tail.len()
+// Both the viewer and extractor use the same bounded record parser. The
+// viewer reads just the central directory until a file is previewed.
+pub(super) struct ZipDirectory {
+    pub start: u64,
+    pub end: u64,
+    pub count: u16,
+}
+
+pub(super) struct ZipMember {
+    pub name: String,
+    pub size: u64,
+    pub compressed: u64,
+    pub flags: u16,
+    pub method: u16,
+    expected_crc: u32,
+    local_offset: u64,
+}
+
+impl ZipDirectory {
+    pub fn read(file: &mut (impl Read + Seek)) -> Result<Self, String> {
+        let len = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        if len > MAX_ARCHIVE_BYTES {
+            return Err(LIMIT_MSG.into());
+        }
+        if len < 22 {
+            return Err("無效的 ZIP 檔案".into());
+        }
+        // Read at most the 22-byte end record and the longest possible comment.
+        let tail_start = len.saturating_sub(65_557);
+        let mut tail = vec![0; (len - tail_start) as usize];
+        read_at(file, tail_start, &mut tail)?;
+        let end = (0..=tail.len() - 22)
+            .rev()
+            .find(|&p| {
+                u32_at(&tail, p) == EOCD_SIG
+                    && p + 22 + u16_at(&tail, p + 20) as usize == tail.len()
+            })
+            .ok_or("找不到 ZIP 目錄結尾")?;
+        let count = u16_at(&tail, end + 10);
+        let cd_size = u32_at(&tail, end + 12) as u64;
+        let cd_start = u32_at(&tail, end + 16) as u64;
+        if count == u16::MAX
+            || cd_start == u32::MAX as u64
+            || cd_size == u32::MAX as u64
+            || u32_at(&tail, end + 4) != 0
+            || count != u16_at(&tail, end + 8)
+        {
+            return Err("分卷或 ZIP64 格式，請使用 7-Zip 解壓縮".into());
+        }
+        let cd_end = tail_start + end as u64;
+        if cd_start + cd_size != cd_end {
+            return Err("ZIP 中央目錄範圍錯誤".into());
+        }
+
+        Ok(Self {
+            start: cd_start,
+            end: cd_end,
+            count,
         })
-        .ok_or("找不到 ZIP 目錄結尾")?;
-    let count = u16_at(&tail, end + 10);
-    let cd_size = u32_at(&tail, end + 12) as u64;
-    let cd_start = u32_at(&tail, end + 16) as u64;
-    if count == u16::MAX
-        || cd_start == u32::MAX as u64
-        || cd_size == u32::MAX as u64
-        || u32_at(&tail, end + 4) != 0
-        || count != u16_at(&tail, end + 8)
-    {
-        return Err("分卷或 ZIP64 格式，請使用 7-Zip 解壓縮".into());
-    }
-    let cd_end = tail_start + end as u64;
-    if cd_start + cd_size != cd_end {
-        return Err("ZIP 中央目錄範圍錯誤".into());
     }
 
-    fs::create_dir_all(dest_dir).map_err(|e| format!("建立目的資料夾失敗: {e}"))?;
-    ensure_dir(dest_dir)?;
-    let mut pos = cd_start;
-    let mut total = 0;
-    let mut extracted = 0;
-    for _ in 0..count {
+    // The caller supplies a reader at *pos. The next position skips any
+    // extra fields and comments without trusting their declared lengths.
+    pub fn member(&self, mut input: impl Read, pos: &mut u64) -> Result<ZipMember, String> {
         let mut header = [0; 46];
-        read_at(&mut file, pos, &mut header)?;
+        input.read_exact(&mut header).map_err(|e| e.to_string())?;
         if u32_at(&header, 0) != CENTRAL_DIR_SIG || u16_at(&header, 34) != 0 {
             return Err("ZIP 中央目錄損壞或分卷，請使用 7-Zip".into());
         }
@@ -400,23 +421,48 @@ pub fn extract_zip_to(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         let extra = u16_at(&header, 30) as u64;
         let comment = u16_at(&header, 32) as u64;
         let local_offset = u32_at(&header, 42) as u64;
-        pos += 46 + name_len + extra + comment;
-        if pos > cd_end || local_offset + 30 > cd_start {
+        *pos += 46 + name_len + extra + comment;
+        if *pos > self.end || local_offset + 30 > self.start {
             return Err("ZIP 項目範圍錯誤".into());
         }
         let mut name = vec![0; name_len as usize];
-        file.read_exact(&mut name).map_err(|e| e.to_string())?;
-        let raw = std::str::from_utf8(&name).map_err(|_| "檔名不是 UTF-8，請使用 7-Zip")?;
-        let relative = safe_zip_subpath(raw).ok_or_else(|| format!("無效的 ZIP 路徑: {raw}"))?;
+        input.read_exact(&mut name).map_err(|e| e.to_string())?;
+
+        let name = String::from_utf8(name).map_err(|_| "檔名不是 UTF-8，請使用 7-Zip")?;
+        Ok(ZipMember {
+            name,
+            size,
+            compressed,
+            flags,
+            method,
+            expected_crc,
+            local_offset,
+        })
+    }
+}
+
+impl ZipMember {
+    pub fn is_dir(&self) -> bool {
+        self.name.ends_with(['/', '\\'])
+    }
+
+    pub fn validate_local(
+        &self,
+        file: &mut (impl Read + Seek),
+        cd_start: u64,
+    ) -> Result<(), String> {
+        let raw = &self.name;
+        let name_len = raw.len() as u64;
+        let (flags, method, local_offset) = (self.flags, self.method, self.local_offset);
+        let (compressed, size) = (self.compressed, self.size);
         if flags & 1 != 0 {
             return Err(format!("檔案 {raw} 已加密，請使用 7-Zip 解壓縮"));
         }
         if !matches!(method, 0 | 8) {
             return Err(format!("不支援的 ZIP 壓縮演算法 ({method})，請使用 7-Zip"));
         }
-        check_size(&mut total, size)?;
         let mut local = [0; 30];
-        read_at(&mut file, local_offset, &mut local)?;
+        read_at(file, local_offset, &mut local)?;
         let start = local_offset + 30 + name_len + u16_at(&local, 28) as u64;
         if u32_at(&local, 0) != LOCAL_FILE_SIG
             || u16_at(&local, 8) != method
@@ -427,14 +473,59 @@ pub fn extract_zip_to(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
         {
             return Err(format!("ZIP 檔頭或長度錯誤: {raw}"));
         }
-        let mut local_name = vec![0; name.len()];
+        let mut local_name = vec![0; raw.len()];
         file.read_exact(&mut local_name)
             .map_err(|e| e.to_string())?;
-        if local_name != name {
+        if local_name != raw.as_bytes() {
             return Err(format!("ZIP 檔名不一致: {raw}"));
         }
 
-        let is_dir = raw.ends_with(['/', '\\']);
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // Requires validate_local on the same reader immediately before copying.
+    pub fn copy_data(&self, file: impl Read, output: impl Write) -> Result<(), String> {
+        let raw = &self.name;
+        let (size, compressed, method) = (self.size, self.compressed, self.method);
+        let payload = file.take(compressed);
+        let crc = if method == 0 {
+            stream_entry(payload, output, size)?
+        } else {
+            let mut dec = DeflateDecoder::new(payload);
+            let crc = stream_entry(&mut dec, output, size)?;
+            if dec.total_in() != compressed {
+                return Err(format!("壓縮資料長度錯誤: {raw}"));
+            }
+            crc
+        };
+        if crc != self.expected_crc {
+            return Err(format!("檔案 {raw} CRC 校驗失敗"));
+        }
+
+        Ok(())
+    }
+}
+
+/// Pure-Rust ZIP / CBZ extractor supporting Stored (0) and Deflate (8).
+/// Files are checked and committed individually, never over existing data.
+pub fn extract_zip_to(zip_path: &Path, dest_dir: &Path) -> Result<usize, String> {
+    let mut file = File::open(zip_path).map_err(|e| format!("讀取 ZIP 失敗: {e}"))?;
+    let directory = ZipDirectory::read(&mut file)?;
+    fs::create_dir_all(dest_dir).map_err(|e| format!("建立目的資料夾失敗: {e}"))?;
+    ensure_dir(dest_dir)?;
+    let mut pos = directory.start;
+    let mut total = 0;
+    let mut extracted = 0;
+    for _ in 0..directory.count {
+        file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+        let member = directory.member(&mut file, &mut pos)?;
+        let raw = &member.name;
+        let relative = safe_zip_subpath(raw).ok_or_else(|| format!("無效的 ZIP 路徑: {raw}"))?;
+        check_size(&mut total, member.size)?;
+        member.validate_local(&mut file, directory.start)?;
+        let is_dir = member.is_dir();
         let mut dir = dest_dir.to_owned();
         let parents = if is_dir {
             relative.as_path()
@@ -446,36 +537,21 @@ pub fn extract_zip_to(zip_path: &Path, dest_dir: &Path) -> Result<usize, String>
             ensure_dir(&dir)?;
         }
         if is_dir {
-            if size != 0 || expected_crc != 0 {
+            if member.size != 0 || member.expected_crc != 0 {
                 return Err(format!("ZIP 資料夾項目錯誤: {raw}"));
             }
             continue;
         }
 
         let target = dest_dir.join(relative);
-        file.seek(SeekFrom::Start(start))
-            .map_err(|e| e.to_string())?;
         let (stage, mut output) = StagedOutput::create(&target)?;
-        let payload = (&mut file).take(compressed);
-        let crc = if method == 0 {
-            stream_entry(payload, &mut output, size)?
-        } else {
-            let mut dec = DeflateDecoder::new(payload);
-            let crc = stream_entry(&mut dec, &mut output, size)?;
-            if dec.total_in() != compressed {
-                return Err(format!("壓縮資料長度錯誤: {raw}"));
-            }
-            crc
-        };
-        if crc != expected_crc {
-            return Err(format!("檔案 {raw} CRC 校驗失敗"));
-        }
+        member.copy_data(&mut file, &mut output)?;
         output.flush().map_err(|e| e.to_string())?;
         drop(output);
         stage.publish(&target, true)?;
         extracted += 1;
     }
-    if pos != cd_end {
+    if pos != directory.end {
         return Err("ZIP 中央目錄項目數量不符".into());
     }
     Ok(extracted)

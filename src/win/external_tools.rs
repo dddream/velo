@@ -100,9 +100,9 @@ fn find_in_path(exe_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn probe_7zip_dir(dir: &Path) -> Option<SevenZipBin> {
+fn probe_7zip_dir(dir: &Path, allow_gui: bool) -> Option<SevenZipBin> {
     let gui = dir.join("7zG.exe");
-    if gui.is_file() {
+    if allow_gui && gui.is_file() {
         return Some(SevenZipBin {
             path: gui,
             is_gui: true,
@@ -125,13 +125,24 @@ fn probe_7zip_dir(dir: &Path) -> Option<SevenZipBin> {
 /// 3. Standard install folders (`Program Files\7-Zip`, `Program Files (x86)\7-Zip`, Scoop)
 /// 4. `%PATH%`
 pub fn detect_7zip() -> Option<SevenZipBin> {
+    find_7zip(true)
+}
+
+/// The archive viewer needs the CLI even when normal extraction uses 7zG.
+pub(crate) fn detect_7zip_cli() -> Option<PathBuf> {
+    find_7zip(false)
+        .map(|bin| bin.path)
+        .filter(|p| p.is_absolute())
+}
+
+fn find_7zip(allow_gui: bool) -> Option<SevenZipBin> {
     // 1. Portable next to velo.exe
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            if let Some(found) = probe_7zip_dir(dir) {
+            if let Some(found) = probe_7zip_dir(dir, allow_gui) {
                 return Some(found);
             }
-            if let Some(found) = probe_7zip_dir(&dir.join("7-Zip")) {
+            if let Some(found) = probe_7zip_dir(&dir.join("7-Zip"), allow_gui) {
                 return Some(found);
             }
         }
@@ -147,7 +158,7 @@ pub fn detect_7zip() -> Option<SevenZipBin> {
     ];
     for (hive, subkey, val) in reg_checks {
         if let Some(p) = read_reg_string(hive, subkey, val) {
-            if let Some(found) = probe_7zip_dir(Path::new(p.trim())) {
+            if let Some(found) = probe_7zip_dir(Path::new(p.trim()), allow_gui) {
                 return Some(found);
             }
         }
@@ -165,17 +176,19 @@ pub fn detect_7zip() -> Option<SevenZipBin> {
         dirs.push(PathBuf::from(local).join("Programs").join("7-Zip"));
     }
     for d in dirs {
-        if let Some(found) = probe_7zip_dir(&d) {
+        if let Some(found) = probe_7zip_dir(&d, allow_gui) {
             return Some(found);
         }
     }
 
     // 4. PATH
-    if let Some(p) = find_in_path("7zG.exe") {
-        return Some(SevenZipBin {
-            path: p,
-            is_gui: true,
-        });
+    if allow_gui {
+        if let Some(p) = find_in_path("7zG.exe") {
+            return Some(SevenZipBin {
+                path: p,
+                is_gui: true,
+            });
+        }
     }
     if let Some(p) = find_in_path("7z.exe") {
         return Some(SevenZipBin {

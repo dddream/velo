@@ -1,6 +1,6 @@
 [package]
 name = "velo"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Velo — Ultra-fast single-file portable Windows file manager built with Rust and egui"
@@ -21,6 +21,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_WNet",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",

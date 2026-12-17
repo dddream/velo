@@ -3,6 +3,7 @@ use crate::config::GlobalHotkeyPreset;
 use crate::win::to_wide_null;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
@@ -13,23 +14,24 @@ use std::thread::JoinHandle;
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsIconic, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW,
+    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, FindWindowExW,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindowAsync, TrackPopupMenuEx, TranslateMessage, GWLP_USERDATA, HICON,
     HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG,
     SM_CXSMICON, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA,
-    WM_DEVICECHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY,
-    WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 const WM_PAINT: u32 = 0x000F;
@@ -41,6 +43,8 @@ const WM_VELO_TRAY: u32 = 0x0402; // WM_USER + 2
 const WM_VELO_SUMMON: u32 = 0x0403; // WM_USER + 3
 const WM_VELO_UPDATE_TRAY_TIP: u32 = 0x0404; // WM_USER + 4
 const TRAY_ICON_ID: u32 = 1;
+const TRAY_RETRY_TIMER: usize = 0x5646;
+const MAX_TRAY_RETRIES: u8 = 3;
 const MENU_ID_SHOW: u32 = 1001;
 const MENU_ID_QUIT: u32 = 1002;
 const SMTO_ABORTIFHUNG: u32 = 0x0002;
@@ -118,6 +122,10 @@ where
         if s.is_empty() {
             continue;
         }
+        if s.eq_ignore_ascii_case("--select") {
+            force_select = true;
+            continue;
+        }
         if s.eq_ignore_ascii_case("--open") {
             continue;
         }
@@ -165,7 +173,9 @@ pub fn normalize_launch_path(raw: &str, force_select: bool) -> Option<LaunchTarg
     {
         cleaned.push('\\');
     }
-    let path = PathBuf::from(&cleaned);
+    // The receiving process may have a different current directory. Resolve the
+    // complete path here, before splitting a file into its parent and selection.
+    let path = std::path::absolute(&cleaned).ok()?;
     if !path.exists() {
         // Locked BitLocker volumes (e.g. `E:\`) fail `GetFileAttributesW` with FVE_E_LOCKED_VOLUME,
         // so still accept mounted drive roots to let Velo prompt for BitLocker unlock.
@@ -380,14 +390,22 @@ fn write_wide_buf<const N: usize>(dst: &mut [u16; N], s: &str) {
     }
 }
 
-fn create_tray_hicon() -> HICON {
+fn tray_icon_size() -> u32 {
     unsafe {
-        let raw_sm = GetSystemMetrics(SM_CXSMICON);
-        let size = if raw_sm > 0 {
-            (raw_sm as u32).clamp(16, 64)
+        let class = to_wide_null("Shell_TrayWnd");
+        let taskbar = FindWindowExW(null_mut(), null_mut(), class.as_ptr(), null());
+        let dpi = if taskbar.is_null() {
+            0
         } else {
-            32
+            GetDpiForWindow(taskbar)
         };
+        let dpi = if dpi == 0 { GetDpiForSystem() } else { dpi };
+        GetSystemMetricsForDpi(SM_CXSMICON, dpi).clamp(16, 64) as u32
+    }
+}
+
+fn create_tray_hicon(size: u32) -> HICON {
+    unsafe {
         let rgba = render_velo_icon_rgba(size);
         let dib = encode_win32_icon_dib(&rgba, size);
         CreateIconFromResourceEx(
@@ -395,8 +413,8 @@ fn create_tray_hicon() -> HICON {
             dib.len() as u32,
             1,
             0x0003_0000,
-            0,
-            0,
+            size as i32,
+            size as i32,
             LR_DEFAULTCOLOR,
         )
     }
@@ -408,11 +426,15 @@ struct IpcWindowState {
     tray_active: Arc<AtomicBool>,
     allow_close: Arc<AtomicBool>,
     tray_strings: Arc<Mutex<TrayStrings>>,
-    tray_icon: HICON,
+    stop_flag: Arc<AtomicBool>,
+    tray_icon: Cell<HICON>,
+    icon_size: Cell<u32>,
+    tray_retries: Cell<u8>,
+    menu_open: Cell<bool>,
     taskbar_created_msg: u32,
     tx: Sender<SystemIpcEvent>,
     ctx: egui::Context,
-    hotkey_registered: bool,
+    hotkey_registered: Cell<bool>,
 }
 
 unsafe fn build_tray_nid(ipc_hwnd: HWND, state: &IpcWindowState, flags: u32) -> NOTIFYICONDATAW {
@@ -422,7 +444,7 @@ unsafe fn build_tray_nid(ipc_hwnd: HWND, state: &IpcWindowState, flags: u32) -> 
     nid.uID = TRAY_ICON_ID;
     nid.uFlags = flags;
     nid.uCallbackMessage = WM_VELO_TRAY;
-    nid.hIcon = state.tray_icon;
+    nid.hIcon = state.tray_icon.get();
     if (flags & NIF_TIP) != 0 {
         let tip = state
             .tray_strings
@@ -434,17 +456,55 @@ unsafe fn build_tray_nid(ipc_hwnd: HWND, state: &IpcWindowState, flags: u32) -> 
     nid
 }
 
-unsafe fn add_tray_icon(ipc_hwnd: HWND, state: &mut IpcWindowState) {
-    if state.tray_icon.is_null() {
-        state.tray_icon = create_tray_hicon();
+impl IpcWindowState {
+    fn closing(&self) -> bool {
+        self.allow_close.load(Ordering::Acquire) || self.stop_flag.load(Ordering::Acquire)
     }
-    if state.tray_icon.is_null() {
-        state.tray_active.store(false, Ordering::Release);
+}
+
+fn register_tray_icon(mut notify: impl FnMut(u32) -> bool) -> bool {
+    // TaskbarCreated also fires on DPI changes, when the icon can still exist.
+    // If Explorer restarts between calls, a duplicate ADD can need a final MODIFY.
+    notify(NIM_MODIFY) || notify(NIM_ADD) || notify(NIM_MODIFY)
+}
+
+unsafe fn refresh_tray_icon(ipc_hwnd: HWND, state: &IpcWindowState, retry: u8) {
+    if state.closing() {
         return;
     }
+    if state.tray_retries.replace(0) != 0 {
+        KillTimer(ipc_hwnd, TRAY_RETRY_TIMER);
+    }
+    let size = tray_icon_size();
+    if state.icon_size.get() != size {
+        let new_icon = create_tray_hicon(size);
+        if !new_icon.is_null() {
+            let old = state.tray_icon.replace(new_icon);
+            state.icon_size.set(size);
+            if !old.is_null() {
+                DestroyIcon(old);
+            }
+        }
+    }
     let nid = build_tray_nid(ipc_hwnd, state, NIF_ICON | NIF_MESSAGE | NIF_TIP);
-    let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
-    state.tray_active.store(added, Ordering::Release);
+    let active = !nid.hIcon.is_null() && register_tray_icon(|op| Shell_NotifyIconW(op, &nid) != 0);
+    if state.closing() {
+        if active {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        return;
+    }
+    state.tray_active.store(active, Ordering::Release);
+    if active {
+        return;
+    }
+    // Explorer may broadcast before its notification area is ready. Keep the
+    // retry budget finite, then make a hidden application reachable again.
+    if retry < MAX_TRAY_RETRIES && SetTimer(ipc_hwnd, TRAY_RETRY_TIMER, 1000, None) != 0 {
+        state.tray_retries.set(retry + 1);
+    } else if IsWindowVisible(state.main_hwnd) == 0 {
+        summon_main_window(state, None);
+    }
 }
 
 unsafe fn update_tray_tooltip(ipc_hwnd: HWND, state: &IpcWindowState) {
@@ -455,16 +515,21 @@ unsafe fn update_tray_tooltip(ipc_hwnd: HWND, state: &IpcWindowState) {
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-unsafe fn remove_tray_icon(ipc_hwnd: HWND, state: &mut IpcWindowState) {
+unsafe fn remove_tray_icon(ipc_hwnd: HWND, state: &IpcWindowState) {
+    if state.tray_retries.replace(0) != 0 {
+        KillTimer(ipc_hwnd, TRAY_RETRY_TIMER);
+    }
     if state.tray_active.swap(false, Ordering::AcqRel) {
         let nid = build_tray_nid(ipc_hwnd, state, 0);
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 }
 
-unsafe fn request_tray_quit(ipc_hwnd: HWND, state: &mut IpcWindowState) {
+unsafe fn request_tray_quit(ipc_hwnd: HWND, state: &IpcWindowState) {
+    if state.stop_flag.load(Ordering::Acquire) || state.allow_close.swap(true, Ordering::AcqRel) {
+        return;
+    }
     remove_tray_icon(ipc_hwnd, state);
-    state.allow_close.store(true, Ordering::Release);
     let _ = state.tx.send(SystemIpcEvent::TrayQuit);
     state.ctx.request_repaint();
     if !state.main_hwnd.is_null() {
@@ -476,15 +541,30 @@ unsafe fn request_tray_quit(ipc_hwnd: HWND, state: &mut IpcWindowState) {
     }
 }
 
-unsafe fn summon_main_window(state: &IpcWindowState) {
-    bring_window_to_front(state.main_hwnd);
-    let _ = state.tx.send(SystemIpcEvent::RestoreWindow);
+fn summon_main_window(state: &IpcWindowState, target: Option<LaunchTarget>) -> bool {
+    if state.closing() {
+        return false;
+    }
+    if let Some(target) = target {
+        if state.tx.send(SystemIpcEvent::OpenTarget(target)).is_err() {
+            return false;
+        }
+    }
+    if state.tx.send(SystemIpcEvent::RestoreWindow).is_err() || state.closing() {
+        return false;
+    }
     state.ctx.request_repaint();
+    bring_window_to_front(state.main_hwnd);
+    !state.closing()
 }
 
-unsafe fn show_tray_context_menu(ipc_hwnd: HWND, state: &mut IpcWindowState) {
+unsafe fn show_tray_context_menu(ipc_hwnd: HWND, state: &IpcWindowState) {
+    if state.closing() || state.menu_open.replace(true) {
+        return;
+    }
     let hmenu = CreatePopupMenu();
     if hmenu.is_null() {
+        state.menu_open.set(false);
         return;
     }
     let (show_label, quit_label) = state
@@ -514,24 +594,33 @@ unsafe fn show_tray_context_menu(ipc_hwnd: HWND, state: &mut IpcWindowState) {
         ipc_hwnd,
         null(),
     ) as u32;
-    let _ = PostMessageW(ipc_hwnd, WM_NULL, 0, 0);
     let _ = DestroyMenu(hmenu);
+    state.menu_open.set(false);
+    // TrackPopupMenuEx runs a nested message loop, including WM_CLOSE.
+    if state.closing()
+        || GetWindowLongPtrW(ipc_hwnd, GWLP_USERDATA) != std::ptr::from_ref(state) as isize
+    {
+        return;
+    }
+    let _ = PostMessageW(ipc_hwnd, WM_NULL, 0, 0);
 
     match cmd {
-        MENU_ID_SHOW => summon_main_window(state),
+        MENU_ID_SHOW => {
+            summon_main_window(state, None);
+        }
         MENU_ID_QUIT => request_tray_quit(ipc_hwnd, state),
         _ => {}
     }
 }
 
-unsafe fn apply_hotkey(ipc_hwnd: HWND, state: &mut IpcWindowState, preset: GlobalHotkeyPreset) {
-    if state.hotkey_registered {
+unsafe fn apply_hotkey(ipc_hwnd: HWND, state: &IpcWindowState, preset: GlobalHotkeyPreset) {
+    if state.hotkey_registered.get() {
         let _ = UnregisterHotKey(ipc_hwnd, HOTKEY_ID_SUMMON);
-        state.hotkey_registered = false;
+        state.hotkey_registered.set(false);
     }
     let registered = if let Some((mods, vk)) = preset.win32_binding() {
         let ok = RegisterHotKey(ipc_hwnd, HOTKEY_ID_SUMMON, mods, vk) != 0;
-        state.hotkey_registered = ok;
+        state.hotkey_registered.set(ok);
         ok
     } else {
         true
@@ -548,39 +637,49 @@ unsafe extern "system" fn ipc_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut IpcWindowState;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const IpcWindowState;
 
     if !ptr.is_null() {
         let tb_msg = (*ptr).taskbar_created_msg;
-        if tb_msg != 0 && msg == tb_msg {
-            add_tray_icon(hwnd, &mut *ptr);
+        if (tb_msg != 0 && msg == tb_msg)
+            || matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE)
+        {
+            refresh_tray_icon(hwnd, &*ptr, 0);
             return 0;
         }
     }
 
     match msg {
+        WM_TIMER if wparam == TRAY_RETRY_TIMER => {
+            if let Some(state) = ptr.as_ref() {
+                let retry = state.tray_retries.get();
+                if retry != 0 {
+                    refresh_tray_icon(hwnd, state, retry);
+                }
+            }
+            return 0;
+        }
         WM_HOTKEY => {
             if wparam as i32 == HOTKEY_ID_SUMMON && !ptr.is_null() {
-                summon_main_window(&*ptr);
+                summon_main_window(&*ptr, None);
             }
             return 0;
         }
         WM_VELO_SUMMON => {
-            if !ptr.is_null() {
-                summon_main_window(&*ptr);
-                return 1;
-            }
-            return 0;
+            return ptr
+                .as_ref()
+                .is_some_and(|state| summon_main_window(state, None))
+                as LRESULT;
         }
         WM_VELO_TRAY => {
             if !ptr.is_null() && (wparam as u32) == TRAY_ICON_ID {
                 let mouse_msg = (lparam as u32) & 0xFFFF;
                 match mouse_msg {
                     WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                        summon_main_window(&*ptr);
+                        summon_main_window(&*ptr, None);
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
-                        show_tray_context_menu(hwnd, &mut *ptr);
+                        show_tray_context_menu(hwnd, &*ptr);
                     }
                     _ => {}
                 }
@@ -605,9 +704,7 @@ unsafe extern "system" fn ipc_wnd_proc(
                 {
                     let slice = std::slice::from_raw_parts(cds.lp_data as *const u8, len);
                     if let Some(target) = decode_target_payload(slice) {
-                        let _ = st.tx.send(SystemIpcEvent::OpenTarget(target));
-                        summon_main_window(st);
-                        return 1;
+                        return summon_main_window(st, Some(target)) as LRESULT;
                     }
                 }
             }
@@ -628,7 +725,7 @@ unsafe extern "system" fn ipc_wnd_proc(
         }
         WM_VELO_UPDATE_HOTKEY => {
             if !ptr.is_null() {
-                let st = &mut *ptr;
+                let st = &*ptr;
                 apply_hotkey(hwnd, st, wparam_to_preset(wparam));
             }
             return 0;
@@ -638,38 +735,33 @@ unsafe extern "system" fn ipc_wnd_proc(
         }
         WM_ENDSESSION => {
             if wparam != 0 && !ptr.is_null() {
-                request_tray_quit(hwnd, &mut *ptr);
+                request_tray_quit(hwnd, &*ptr);
             }
             return 0;
         }
         WM_CLOSE => {
-            if !ptr.is_null() {
-                let st = &mut *ptr;
-                st.ipc_slot.store(0, Ordering::Release);
-                remove_tray_icon(hwnd, st);
-                if st.hotkey_registered {
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SUMMON);
-                    st.hotkey_registered = false;
+            if let Some(state) = ptr.as_ref() {
+                state.stop_flag.store(true, Ordering::Release);
+                if state.menu_open.get() {
+                    EndMenu();
                 }
             }
             let _ = DestroyWindow(hwnd);
             return 0;
         }
         WM_NCDESTROY => {
-            if !ptr.is_null() {
-                let mut boxed = Box::from_raw(ptr);
-                boxed.ipc_slot.store(0, Ordering::Release);
-                remove_tray_icon(hwnd, &mut boxed);
-                if !boxed.tray_icon.is_null() {
-                    let _ = DestroyIcon(boxed.tray_icon);
-                    boxed.tray_icon = null_mut();
-                }
-                if boxed.hotkey_registered {
-                    let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SUMMON);
-                    boxed.hotkey_registered = false;
-                }
+            if let Some(state) = ptr.as_ref() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(boxed);
+                state.stop_flag.store(true, Ordering::Release);
+                state.ipc_slot.store(0, Ordering::Release);
+                remove_tray_icon(hwnd, state);
+                let icon = state.tray_icon.replace(null_mut());
+                if !icon.is_null() {
+                    let _ = DestroyIcon(icon);
+                }
+                if state.hotkey_registered.replace(false) {
+                    let _ = UnregisterHotKey(hwnd, HOTKEY_ID_SUMMON);
+                }
             }
             PostQuitMessage(0);
             return 0;
@@ -812,27 +904,34 @@ impl HotkeyIpcHost {
                 let taskbar_msg_w = to_wide_null("TaskbarCreated");
                 let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_w.as_ptr());
 
-                let state = Box::into_raw(Box::new(IpcWindowState {
+                // The IPC thread owns the state until the outer message loop exits.
+                // A nested loop can destroy the HWND inside an earlier callback.
+                // Shared references and Cell keep overlapping callbacks valid.
+                let state = Box::new(IpcWindowState {
                     main_hwnd: main_addr as HWND,
                     ipc_slot: Arc::clone(&ipc_slot),
                     tray_active,
                     allow_close,
                     tray_strings,
-                    tray_icon: null_mut(),
+                    stop_flag: Arc::clone(&stop_flag),
+                    tray_icon: Cell::new(null_mut()),
+                    icon_size: Cell::new(0),
+                    tray_retries: Cell::new(0),
+                    menu_open: Cell::new(false),
                     taskbar_created_msg,
                     tx,
                     ctx: ctx_bg,
-                    hotkey_registered: false,
-                }));
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+                    hotkey_registered: Cell::new(false),
+                });
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(&*state) as isize);
 
                 if stop_flag.load(Ordering::Acquire) {
                     let _ = DestroyWindow(hwnd);
                     return;
                 }
 
-                add_tray_icon(hwnd, &mut *state);
-                apply_hotkey(hwnd, &mut *state, initial_preset);
+                refresh_tray_icon(hwnd, &state, 0);
+                apply_hotkey(hwnd, &state, initial_preset);
                 ipc_slot.store(hwnd as usize, Ordering::Release);
 
                 if stop_flag.load(Ordering::Acquire) {
@@ -843,6 +942,9 @@ impl HotkeyIpcHost {
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                }
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == std::ptr::from_ref(&*state) as isize {
+                    DestroyWindow(hwnd);
                 }
                 ipc_slot.store(0, Ordering::Release);
             })
@@ -936,8 +1038,90 @@ mod tests {
     }
 
     #[test]
+    fn relative_targets_are_resolved_in_the_launching_process() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = parse_cli_launch_target(["velo.exe", "."]).unwrap();
+        assert_eq!(dir.dir, cwd);
+        for args in [
+            vec!["velo.exe", "Cargo.toml"],
+            vec!["velo.exe", "--select=Cargo.toml"],
+            vec!["velo.exe", "--select", "Cargo.toml"],
+            vec!["velo.exe", "/select,Cargo.toml"],
+        ] {
+            let target = parse_cli_launch_target(args).unwrap();
+            assert_eq!(target.dir, cwd);
+            assert_eq!(target.select, Some(cwd.join("Cargo.toml")));
+            assert_eq!(
+                decode_target_payload(&encode_target_payload(&target)),
+                Some(target)
+            );
+        }
+        let dir_sel = parse_cli_launch_target(["velo.exe", "--select=src"]).unwrap();
+        assert_eq!(dir_sel.dir, cwd);
+        assert_eq!(dir_sel.select, Some(cwd.join("src")));
+    }
+
+    #[test]
+    fn quitting_or_disconnected_hosts_reject_both_ipc_requests() {
+        let host = HotkeyIpcHost::new();
+        let state = IpcWindowState {
+            main_hwnd: null_mut(),
+            ipc_slot: host.ipc_hwnd.clone(),
+            tray_active: host.tray_active.clone(),
+            allow_close: Arc::new(AtomicBool::new(false)),
+            tray_strings: host.tray_strings.clone(),
+            stop_flag: host.stop_flag.clone(),
+            tray_icon: Cell::new(null_mut()),
+            icon_size: Cell::new(0),
+            tray_retries: Cell::new(0),
+            menu_open: Cell::new(false),
+            taskbar_created_msg: 0,
+            tx: host.tx.clone(),
+            ctx: egui::Context::default(),
+            hotkey_registered: Cell::new(false),
+        };
+        let target = LaunchTarget {
+            dir: PathBuf::from(r"C:\"),
+            select: None,
+        };
+        assert!(summon_main_window(&state, Some(target.clone())));
+        assert!(matches!(host.rx.try_recv(), Ok(SystemIpcEvent::OpenTarget(t)) if t == target));
+        assert!(matches!(
+            host.rx.try_recv(),
+            Ok(SystemIpcEvent::RestoreWindow)
+        ));
+        let assert_rejected = || {
+            assert!(!summon_main_window(&state, Some(target.clone())));
+            assert!(!summon_main_window(&state, None));
+        };
+        for flag in [&state.allow_close, &state.stop_flag] {
+            flag.store(true, Ordering::Release);
+            assert_rejected();
+            assert!(host.rx.is_empty());
+            flag.store(false, Ordering::Release);
+        }
+        drop(host);
+        state.stop_flag.store(false, Ordering::Release);
+        assert_rejected();
+    }
+
+    #[test]
+    fn tray_registration_handles_existing_missing_and_duplicate_icons() {
+        for success in 0..=3 {
+            let mut calls = Vec::new();
+            let result = register_tray_icon(|action| {
+                calls.push(action);
+                calls.len() == success
+            });
+            assert_eq!(result, success != 0);
+            let expected = [NIM_MODIFY, NIM_ADD, NIM_MODIFY];
+            assert_eq!(calls, &expected[..if success == 0 { 3 } else { success }]);
+        }
+    }
+
+    #[test]
     fn test_create_tray_hicon_and_wide_buf() {
-        let icon = create_tray_hicon();
+        let icon = create_tray_hicon(tray_icon_size());
         assert!(!icon.is_null(), "Win32 tray HICON creation must succeed");
         unsafe {
             assert_ne!(DestroyIcon(icon), 0);

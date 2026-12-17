@@ -1,7 +1,7 @@
 # Velo — Ultra-Fast Single-File Portable Windows File Manager
 
 <p align="center">
-  <strong>A blazing-fast, zero-bloat Windows file manager built in Rust &amp; egui — ships as a single ~7.4 MB portable <code>.exe</code> with zero external DLLs.</strong>
+  <strong>A portable Windows file manager built with Rust and egui. Run Velo from a single <code>.exe</code>. Some optional tools require separate software.</strong>
 </p>
 
 <p align="center">
@@ -20,14 +20,40 @@
 
 Windows File Explorer is notoriously sluggish on large directories, prone to third-party Shell extension freezes, and lacks modern keyboard-driven power workflows. **Velo** solves this from first principles:
 
-- **Single Portable Executable (~7.5 MB)** — Zero installers, zero third-party DLLs, zero mandatory registry changes. Settings persist atomically to a portable `velo.toml` right next to `velo.exe`.
+- **Portable executable** — Run `velo.exe` directly. Velo stores settings in `velo.toml` next to the executable. If you enable the thumbnail disk cache, it uses the current Windows user's local profile.
 - **Native Win32 I/O Speed** — Batched async directory scanning via `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`), 2-stage instant drive enumeration (offline NAS/VPN never blocks local drives), overlapped `ReadDirectoryChangesW` live file watching, off-thread sorting/filtering, Yazi-style LRU `DirCache` with 120 ms lookahead preloading, and O(1) NTFS `$Recycle.Bin` + multi-threaded Fast Delete.
 - **Zero Explorer Shell Extension Freezes** — Custom GPU-rendered vector icons, strictly isolated background thumbnail workers, and a fixed-height top progress strip (zero layout shift) keep the UI responsive at all times.
 
 ### Key Features
 
+#### Work across folders
+
+1. Open a source folder and a destination folder with `F3`. Press `Ctrl+Shift+S` to name and save the workspace. Velo stores the tabs, titles, pins, sort order and active tab for each pane in `velo.toml`. Open the same dialog to switch back to the previous layout during this session. Restoring a workspace leaves file transfers running.
+2. Right-click a tab to pin it. Unpin it before closing. Use `Ctrl+Shift+A` to find an open tab by name or path, or `Ctrl+P` to find a favorite or frequently visited folder. `Ctrl+Shift+T` reopens the most recently closed tab in its original pane. The last 20 closed tabs stay in memory until exit.
+3. Select a ZIP file and press `Space` to browse its folders without extracting files. Use `Ctrl+F` to filter that folder, `Enter` to open a subfolder or preview a small text file, `Alt+Up` to go back and `Esc` to close. Double-clicking a ZIP in the main file list still opens the default app.
+4. For repeated searches, press `Ctrl+F`, choose **Memory index**, then **Build & search**. Change the query, extension or minimum size to filter the same snapshot. Select **Refresh index** after files change. Only watched folders can trigger a change warning. Switch to **Live search** or clear the index to release it.
+
+**Limits**
+
+Velo keeps one index in memory, with at most 250,000 entries and 24 MiB of name and parent-path text. The search panel reports partial coverage and displays up to 5,000 matches. Live search remains the default. The ZIP browser is read-only and supports standard single-volume ZIP files with UTF-8 names. Text previews require unencrypted stored or Deflate entries up to 64 KiB after decompression. ZIP64 and split archives require a separate archive tool.
+
+#### Photos, disk space and archives
+
+- Press `Ctrl+5` for rows of photos that preserve each image's aspect ratio. In settings (`Ctrl+,`), enable disk caching to reuse thumbnails after restarting Velo. The cache is **off by default**. It stores unencrypted thumbnails of eligible local files in `%LOCALAPPDATA%\Velo\Thumbnails\v1` with limits of 256 MiB and 8,192 entries. Network drives are excluded. Use the clear button to remove cached thumbnails.
+- Press `Ctrl+Shift+M` to scan the current folder or right-click a folder and choose the treemap. Click a tile to explore its contents. Areas represent logical file sizes. The scan skips reparse points and reports unreadable items. The sum can differ from allocated space.
+- Select a 7z, RAR or ISO file and press `Space` to browse it in read-only mode with an installed copy of 7-Zip. The browser supports small unencrypted UTF-8 text previews up to 64 KiB. ZIP and CBZ use Velo's built-in reader.
+
+#### Network drives and remote transfers
+
+Press `Ctrl+Shift+R` to open **Network & servers**.
+
+- **Windows shares** — Open an existing mapped drive or enter a path such as `\\NAS\Photos`. Leave the credentials blank for your Windows account. Open it directly or choose a free drive letter for a temporary mapping until sign-out. You can also paste an accessible path into the address bar (`Ctrl+L`).
+- **SFTP** — Install Git for Windows with SFTP-capable curl. Enter the host, port, account and remote folder (start with `/`). Verify the server's SHA-256 host key fingerprint with the administrator before entering it, or use a trusted entry in `known_hosts`.
+- **FTP and explicit FTPS** — These use Windows curl. Prefer SFTP or FTPS. Plain FTP sends the password and files without encryption and requires explicit consent.
+- Select one file to upload or download. You can also create a remote directory, rename items or delete them after confirmation. **Server deletions cannot be undone in Velo.** Velo does not save passwords to its settings. An interrupted upload can leave a temporary file on the server. Check the destination before retrying.
+
 #### Browsing, Views & Thumbnails
-- **4 Virtualized View Modes (`Ctrl+1`–`Ctrl+4` & `Ctrl+Wheel`)**: Details, Compact Multi-Column List, Medium Thumbnails, and Large Thumbnails — with **per-folder view memory** (e.g. photo/comic folders stay on Large Thumbnails while code folders stay on Details).
+- **5 virtualized view modes (`Ctrl+1`–`Ctrl+5` and `Ctrl+Wheel`)** — Details, Compact List, Medium Thumbnails, Large Thumbnails and Photos. Velo remembers the view for each folder.
 - **Dual-Pool Async Thumbnail Engine**:
   - **Images**: Pure-Rust SIMD decoding (`JPG`, `PNG`, `BMP`, `ICO`, `TIFF`, `TGA`) with **JPEG EXIF auto-orientation** + native Windows WIC decoding for **iPhone `HEIC`/`HEIF`**, **`WebP`**, **`AVIF`**, **`GIF`**, and camera **RAW** (`DNG`, `CR2`, `CR3`, `NEF`, `ARW`, etc.).
   - **Built-In Pure-Rust 3D Model Studio Renderer**: Z-buffer shaded 3D thumbnails for `.stl` (binary & ASCII, auto Z-up correction), `.obj`, `.ply`, and `.glb` — works offline with zero external 3D apps installed.
@@ -66,8 +92,15 @@ Windows File Explorer is notoriously sluggish on large directories, prone to thi
 | | `Alt + D` or `Alt + F1` | Quick Drive Switcher (then press `C`, `D`, `Z`…) |
 | | `Ctrl + L` | Focus Omnibar (`Tab` folder autocomplete, `>` cmd, `/` search) |
 | | `Ctrl + T` / `Ctrl + W` | New Tab / Close Tab |
+| | `Ctrl + Shift + T` | Reopen closed tab |
+| | `Ctrl + Tab` / `Ctrl + Shift + Tab` | Next / previous tab |
+| | `Ctrl + Shift + A` / `Ctrl + P` | Find open tab / favorite or frequent folder |
+| | `Ctrl + Shift + S` | Save and restore workspaces |
+| | `F6` | Switch pane in dual-pane mode |
 | | `Alt + 1`–`4` | Jump to Tab 1–4 |
-| **Views & Preview** | `Ctrl + 1`–`4` | Details / Compact List / Medium Thumbs / Large Thumbs |
+| **Views & Preview** | `Ctrl + 1`–`5` | Details / Compact List / Medium Thumbs / Large Thumbs / Photos |
+| | `Ctrl + Shift + M` | Disk usage treemap |
+| | `Ctrl + Shift + R` | Network & servers |
 | | `Ctrl + Wheel` | Zoom smoothly across View Modes |
 | | `Space` | Quick Look (Images `←`/`→`, 3D Drag Orbit, Text) |
 | **File Operations** | `Ctrl + C / X / V` | Copy / Cut / Paste (background queue) |
@@ -89,6 +122,12 @@ Windows File Explorer is notoriously sluggish on large directories, prone to thi
 | | `Ctrl + H` | Toggle Hidden & System Files |
 | | `Ctrl + ,` | Settings (Language, Theme, Defaults) |
 | | `Shift + /` (`?`) | Visual Hotkey Cheat Sheet Overlay |
+
+### Opening another window
+
+Run `velo.exe --new-window` to open a separate window. All windows in the same portable folder share `velo.toml`. A hidden, empty `velo.toml.lock` coordinates saves. Leave this file in place. It can remain after exit.
+
+Each window saves its own changes. If two windows change the same setting, named item or pane's tabs, the last successful edit wins. Save a named workspace before changing a layout you want to keep. Velo displays a warning and retries if a save fails. Use a writable folder for the executable. Saving rewrites TOML formatting and comments.
 
 ### File operation safeguards
 
@@ -181,14 +220,40 @@ MIT License — see [LICENSE](LICENSE).
 
 Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三方右鍵外掛拖慢，也缺少高效率的鍵盤與雙窗格工作流。**Velo** 用 Rust + `egui` 從底層重新打造：
 
-- **真正單檔免安裝（約 7.5 MB）**：單一 `velo.exe` 直接執行，零外部 DLL、免強制寫入系統登錄檔；設定以原子寫入保存於同層的 `velo.toml`。
+- **單檔免安裝**。直接執行 `velo.exe`。Velo 會把設定儲存至同一個資料夾內的 `velo.toml`。如啟用縮圖磁碟快取，Velo 會將縮圖儲存至目前 Windows 使用者的本機資料夾。
 - **Win32 原生極速引擎**：直接呼叫 `FindFirstFileExW`（`FIND_FIRST_EX_LARGE_FETCH`）批次非同步掃描、兩階段秒出磁碟機列舉（斷線 NAS/VPN 絕不拖慢本機硬碟）、`ReadDirectoryChangesW` 即時監控、Yazi 風格 LRU 目錄快取與 120 ms 預載、O(1) NTFS 資源回收筒與多執行緒極速永久刪除。
 - **零 Shell 擴充卡頓、零版面抖動**：全向量 GPU 自繪圖示、獨立背景縮圖執行緒池，搭配固定保留高度的頂部纖細進度條，隨時保持極致流暢。
 
 ### 核心特色
 
+#### 跨資料夾工作
+
+1. 按 `F3` 開啟雙窗。在左右兩窗分別開啟來源及目的資料夾。按 `Ctrl+Shift+S`，輸入工作區名稱並儲存。Velo 會在 `velo.toml` 記錄左右窗的分頁、名稱、固定狀態、排序及使用中的分頁。你可以在同一個對話框返回上一個工作區。切換時，檔案傳輸會繼續執行。
+2. 在分頁上按右鍵，選取「固定分頁」。關閉前先取消固定。按 `Ctrl+Shift+A` 可用名稱或路徑搜尋已開啟的分頁。按 `Ctrl+P` 可搜尋常用資料夾和最愛。按 `Ctrl+Shift+T` 可在原來的窗格重開分頁。Velo 會記住最近關閉的 20 個分頁，直至程式結束。
+3. 選取 ZIP 檔案，按空白鍵即可瀏覽內容。按 `Ctrl+F` 篩選目前資料夾。按 `Enter` 進入子資料夾或預覽小型文字檔。按 `Alt+↑` 返回上一層。按 `Esc` 關閉。雙擊主清單中的 ZIP 檔案仍會開啟預設應用程式。
+4. 如需多次搜尋同一個目錄，按 `Ctrl+F`，選取「記憶體索引」，再按「建立並搜尋」。更改關鍵字、副檔名或檔案大小下限後，Velo 會直接篩選索引。檔案有變更後，請按「更新索引」。只有受監察的資料夾會觸發變更提示。切換至「即時搜尋」或按「清除」可釋放索引。
+
+**使用限制**
+
+Velo 預設使用即時搜尋。記憶體只保留一份索引，最多收錄 250,000 個項目。檔名及上層路徑文字的總上限為 24 MiB。收錄不完整時，介面會顯示提示。每次最多顯示 5,000 個搜尋結果。ZIP 瀏覽器只供讀取，支援使用 UTF-8 檔名的普通單卷 ZIP。文字預覽支援未加密的儲存或 Deflate 格式，解壓後上限為 64 KiB。請使用其他壓縮工具處理 ZIP64 或分卷檔案。
+
+#### 相片、磁碟空間及壓縮檔
+
+- 按 `Ctrl+5`，以原比例排列相片。按 `Ctrl+,` 開啟設定，勾選「儲存本機縮圖至磁碟（未加密）」。下次啟動 Velo 時，可重用已儲存的縮圖。此功能**預設關閉**。快取位置為 `%LOCALAPPDATA%\Velo\Thumbnails\v1`。上限為 256 MiB 或 8,192 個項目。Velo 只快取符合條件的本機檔案，略過網絡磁碟。可在設定中清除快取。
+- 按 `Ctrl+Shift+M` 掃描目前資料夾。也可以在資料夾上按右鍵，選取「磁碟空間樹狀圖」。按一下方塊可查看內容。方塊面積按檔案的邏輯大小計算。掃描會略過重新分析點，並顯示無法讀取的項目數量。總數可能與實際佔用的磁碟空間不同。
+- 安裝 7-Zip 後，選取 7z、RAR 或 ISO 檔案，再按空白鍵。可唯讀瀏覽資料夾，以及預覽不超過 64 KiB 的未加密 UTF-8 文字檔。ZIP 和 CBZ 使用內置讀取器。
+
+#### 網絡磁碟及遠端檔案傳輸
+
+按 `Ctrl+Shift+R` 開啟「網絡磁碟及伺服器」。
+
+- **Windows 共用資料夾**。選取已連接的磁碟機，或輸入路徑，例如 `\\NAS\Photos`。如要使用目前的 Windows 帳戶，請留空帳戶和密碼。選取「直接開啟」，或選取可用的磁碟機代號。臨時對應會在登出 Windows 時解除。如已有存取權，也可以按 `Ctrl+L`，直接貼上路徑。
+- **SFTP**。安裝包含 SFTP 版 curl 的 Git for Windows。輸入主機、連接埠、帳戶和遠端路徑。可先使用 `/`。請向管理員核對伺服器的 SHA-256 主機金鑰指紋，再輸入指紋。也可使用 `known_hosts` 內已核對的記錄。
+- **FTP 和顯式 FTPS**。兩者均使用 Windows 的 curl。建議使用 SFTP 或 FTPS。一般 FTP 會以明文傳送密碼和檔案。你必須先確認接受此風險。
+- 每次可選取一個檔案上傳或下載。也可以建立遠端資料夾、重新命名或確認刪除。**Velo 無法復原已在伺服器刪除的項目。** Velo 不會把密碼寫入設定檔。上傳中斷後，伺服器可能留有暫存檔。重試前請先檢查目的資料夾。
+
 #### 瀏覽、檢視模式與全格式縮圖
-- **4 種虛擬化檢視模式（`Ctrl+1`–`4` / `Ctrl+滾輪`）**：詳細資料、精簡多欄清單、中縮圖、大縮圖，並支援**分資料夾記憶檢視模式**（例如漫畫／相簿資料夾自動維持大縮圖，開發資料夾維持詳細資料）。
+- **5 種虛擬化檢視模式**。按 `Ctrl+1` 至 `Ctrl+5` 或使用 `Ctrl+滾輪`，切換詳細資料、精簡多欄清單、中縮圖、大縮圖和原比例相片。Velo 會記住各資料夾的檢視模式。
 - **雙執行緒池非同步縮圖引擎**：
   - **圖片**：純 Rust SIMD 解碼（`JPG`、`PNG`、`BMP`、`ICO`、`TIFF`、`TGA`，支援 **JPG EXIF 直拍自動轉正**）＋ Windows 原生 WIC 解碼（**iPhone `HEIC`/`HEIF`**、**`WebP`**、**`AVIF`**、**`GIF`** 與相機 **RAW**）。
   - **內建純 Rust 3D 模型棚燈渲染器**：免裝任何 3D 軟體，離線直接以 Z-Buffer + 三點棚燈渲染 `.stl`（二進位／ASCII，自動 Z-up 站正）、`.obj`、`.ply`、`.glb` 縮圖。
@@ -230,9 +295,16 @@ Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三
 | | `Alt + D` / `Alt + F1` | 快速切換磁碟機（再按 `C` / `D` / `Z` 秒切） |
 | | `Ctrl + L` | 萬能網址列（`Tab` 自動補全、`>` 指令、`/` 搜尋） |
 | | `Ctrl + T` / `Ctrl + W` | 新分頁 / 關閉分頁 |
+| | `Ctrl + Shift + T` | 重開已關閉的分頁 |
+| | `Ctrl + Tab` / `Ctrl + Shift + Tab` | 下一個分頁 / 上一個分頁 |
+| | `Ctrl + Shift + A` / `Ctrl + P` | 搜尋分頁 / 常用資料夾和最愛 |
+| | `Ctrl + Shift + S` | 儲存或開啟工作區 |
+| | `F6` | 切換左右窗 |
 | | `Alt + 1`–`4` | 直接切換至第 1–4 個分頁 |
-| **檢視與快覽** | `Ctrl + 1`–`4` | 詳細資料 / 精簡清單 / 中縮圖 / 大縮圖 |
-| | `Ctrl + 滾輪` | 平滑切換 4 種檢視模式 |
+| **檢視與快覽** | `Ctrl + 1`–`5` | 詳細資料 / 精簡清單 / 中縮圖 / 大縮圖 / 原比例相片 |
+| | `Ctrl + Shift + M` | 磁碟空間樹狀圖 |
+| | `Ctrl + Shift + R` | 網絡磁碟及伺服器 |
+| | `Ctrl + 滾輪` | 切換 5 種檢視模式 |
 | | `Space` | 瞬時快覽（圖片 `←`/`→` 翻頁、3D 拖曳旋轉、文字） |
 | **檔案操作** | `Ctrl + C / X / V` | 複製 / 剪下 / 貼上（背景佇列） |
 | | `F2` | 原地重新命名 |
@@ -253,6 +325,12 @@ Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三
 | | `Ctrl + H` | 顯示／隱藏隱藏與系統檔案 |
 | | `Ctrl + ,` | 設定（語言、主題、預設行為） |
 | | `Shift + /`（`?` / `？`） | 顯示內建視覺化快捷鍵速查圖表 |
+
+### 開啟另一個視窗
+
+執行 `velo.exe --new-window` 開啟獨立視窗。同一個程式資料夾內的視窗會共用 `velo.toml`。Velo 使用隱藏的空白檔案 `velo.toml.lock` 協調寫入。程式結束後，請保留這個檔案。
+
+每個視窗只儲存自己的變更。如兩個視窗更改同一項設定、同名項目或同一窗格的分頁，最後成功儲存的修改會生效。如需保留目前的分頁配置，請先儲存為具名工作區。儲存失敗時，Velo 會顯示警告並重試。請將程式放在可寫入的資料夾。儲存時會重排 TOML 內容，並移除註解。
 
 ### 檔案操作注意事項
 

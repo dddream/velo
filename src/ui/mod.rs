@@ -8,6 +8,7 @@ pub mod hotkey_overlay;
 pub mod icons;
 pub mod inspector;
 pub mod media_modal;
+pub mod network;
 pub mod quick_look;
 pub mod search_panel;
 pub mod settings_modal;
@@ -16,12 +17,23 @@ pub mod sidebar;
 pub mod task_queue_ui;
 pub mod theme;
 pub mod toolbar;
+pub mod treemap;
+pub mod workspaces;
+pub mod zip_browser;
 
 use crate::config::{GlobalHotkeyPreset, ThemeMode};
 use crate::i18n::Language;
 use crate::model::{PaneId, SortColumn, TagColor, ViewMode};
 use std::collections::HashSet;
 use std::path::PathBuf;
+
+pub fn can_browse_archive(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["zip", "cbz", "7z", "rar", "iso"]
+            .iter()
+            .any(|kind| ext.eq_ignore_ascii_case(kind))
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferMode {
@@ -112,6 +124,16 @@ pub enum AppAction {
         pane: PaneId,
         index: usize,
     },
+    ToggleTabPin {
+        pane: PaneId,
+        index: usize,
+    },
+    ReopenTab,
+    FindTab,
+    FindFolder,
+    OpenWorkspaces,
+    PreviousWorkspace,
+    BrowseZip(PathBuf),
     RenameTab {
         pane: PaneId,
         index: usize,
@@ -136,6 +158,10 @@ pub enum AppAction {
     ToggleCloseToTray,
     SetDefaultFileManager(bool),
     OpenSettings,
+    OpenNetwork,
+    OpenTreemap(PathBuf),
+    SetDiskCache(bool),
+    ClearDiskCache,
     ToggleHotkeyOverlay,
     SetTag {
         paths: Vec<PathBuf>,

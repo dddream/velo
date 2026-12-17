@@ -1,10 +1,11 @@
-use crate::config::{default_home_dir, AppConfig, FavoriteItem, SavedTab};
+use crate::config::{default_home_dir, AppConfig, ConfigStore, FavoriteItem, SavedTab};
 use crate::fs::archive::{compress_paths_to_zip, extract_zip_to};
 use crate::fs::batch_rename::validate_windows_filename;
 use crate::fs::diff::{compute_dual_diff, DualDiffResult};
 use crate::fs::dir_cache::DirCache;
 use crate::fs::dir_size::DirSizeCache;
 mod navigation;
+mod tabs;
 use crate::fs::media_convert::convert_and_resize_image;
 use crate::fs::ops::{FileOpsEngine, OpKind};
 use crate::fs::scanner::{spawn_dir_scan, ScanEvent};
@@ -37,6 +38,8 @@ use crate::ui::task_queue_ui::{
 };
 use crate::ui::theme::{apply_theme, Palette};
 use crate::ui::toolbar::{show_toolbar, ToolbarState};
+use crate::ui::workspaces::{show_workspaces, WorkspaceAction, WorkspaceDialog};
+use crate::ui::zip_browser::{show_zip_browser, ZipBrowserState};
 use crate::ui::{AppAction, DragState, TransferMode};
 use crate::win;
 use crate::win::default_fm::{
@@ -95,13 +98,20 @@ impl DiffScans {
 
 pub struct VeloApp {
     config: AppConfig,
-    config_path: PathBuf,
+    config_store: ConfigStore,
+    config_error: Option<String>,
     config_dirty: bool,
     last_config_save: Instant,
 
     left_pane: PaneState,
     right_pane: PaneState,
     next_tab_id: u64,
+    closed_tabs: tabs::ClosedTabs,
+    previous_workspace: Option<crate::config::NamedWorkspace>,
+    workspace_dialog: WorkspaceDialog,
+    zip_browser: ZipBrowserState,
+    network: crate::ui::network::Network,
+    treemap: crate::ui::treemap::Treemap,
     navigation: Navigation,
 
     drives: Vec<DriveInfo>,
@@ -177,7 +187,7 @@ impl VeloApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         mut config: AppConfig,
-        config_path: PathBuf,
+        config_store: ConfigStore,
         initial_target: Option<LaunchTarget>,
     ) -> Self {
         if !config.dual_pane {
@@ -201,44 +211,11 @@ impl VeloApp {
             .map(|(d, _)| d)
             .collect();
         let dirs_first = config.dirs_first;
+        let disk_cache = config.thumbnail_disk_cache;
 
         let mut next_tab_id = 1u64;
-        let build_tabs = |saved: &[SavedTab], next_id: &mut u64| -> Vec<TabState> {
-            let mut tabs = Vec::new();
-            for st in saved {
-                let p = PathBuf::from(&st.path);
-                // Validate saved locations on the scan worker. A temporarily
-                // disconnected share should not stall startup or lose its tab.
-                let valid = if p.as_os_str().is_empty() {
-                    default_home_dir()
-                } else {
-                    p
-                };
-                let id = *next_id;
-                *next_id += 1;
-                let mut sort = st.sort;
-                sort.dirs_first = dirs_first;
-                let mut tab = TabState::new(id, valid, sort);
-                tab.custom_title = st.custom_title.clone();
-                tabs.push(tab);
-            }
-            if tabs.is_empty() {
-                let id = *next_id;
-                *next_id += 1;
-                tabs.push(TabState::new(
-                    id,
-                    default_home_dir(),
-                    SortSpec {
-                        dirs_first,
-                        ..SortSpec::default()
-                    },
-                ));
-            }
-            tabs
-        };
-
-        let mut left_tabs = build_tabs(&config.left_tabs, &mut next_tab_id);
-        let right_tabs = build_tabs(&config.right_tabs, &mut next_tab_id);
+        let mut left_tabs = tabs::build_tabs(&config.left_tabs, &mut next_tab_id, dirs_first);
+        let right_tabs = tabs::build_tabs(&config.right_tabs, &mut next_tab_id, dirs_first);
         let mut left_active = config.left_active_tab.min(left_tabs.len() - 1);
         let right_active = config.right_active_tab.min(right_tabs.len() - 1);
 
@@ -268,7 +245,8 @@ impl VeloApp {
 
         let mut app = Self {
             config,
-            config_path,
+            config_store,
+            config_error: None,
             config_dirty: false,
             last_config_save: Instant::now(),
             left_pane: PaneState {
@@ -284,6 +262,12 @@ impl VeloApp {
                 renaming_tab: None,
             },
             next_tab_id,
+            closed_tabs: tabs::ClosedTabs::default(),
+            previous_workspace: None,
+            workspace_dialog: WorkspaceDialog::default(),
+            zip_browser: ZipBrowserState::default(),
+            network: Default::default(),
+            treemap: Default::default(),
             navigation: Navigation::default(),
             drives,
             drives_tx,
@@ -297,7 +281,7 @@ impl VeloApp {
             pending_watch_dirs: Vec::new(),
             dir_cache: DirCache::new(),
             dir_sizes: DirSizeCache::new(),
-            thumbnails: ThumbnailCache::new(),
+            thumbnails: ThumbnailCache::new(disk_cache),
             ops,
             undo: UndoStack::default(),
             shelf: ShelfState::default(),
@@ -609,6 +593,8 @@ impl VeloApp {
         }
         let tx = self.scan_tx.clone();
         let cur_dir = self.pane(pane_id).active().current_dir.clone();
+        // Revalidate same-size, timestamp-preserving edits made while away.
+        self.thumbnails.invalidate_dir(&cur_dir);
         let cached_entries = if allow_cache {
             self.dir_cache.get(&cur_dir)
         } else {
@@ -673,6 +659,7 @@ impl VeloApp {
             return;
         }
         for d in dirs {
+            self.search_panel.mark_changed(d);
             self.dir_cache.invalidate(d);
         }
         for pane in [PaneId::Left, PaneId::Right] {
@@ -1174,6 +1161,10 @@ impl VeloApp {
     ) {
         let active_pane = self.config.active_pane;
         let blocking_modal_open = self.task_ui.confirm_fast_delete.is_some()
+            || self.treemap.open
+            || self.network.open
+            || self.zip_browser.open
+            || self.workspace_dialog.open
             || self.task_ui.new_item_modal.is_some()
             || self.batch_rename.open
             || self.media_modal.open
@@ -1270,6 +1261,26 @@ impl VeloApp {
             return;
         }
 
+        if ctrl && !alt {
+            let shortcut = ctx.input(|i| tabs::shortcut(i, shift, self.pane(active_pane)));
+            if let Some(action) = shortcut {
+                actions.push(action);
+                return;
+            }
+        }
+
+        if ctrl && shift && !alt {
+            if ctx.input(|i| i.key_pressed(egui::Key::M)) {
+                actions.push(AppAction::OpenTreemap(
+                    self.pane(active_pane).active().current_dir.clone(),
+                ));
+                return;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::R)) {
+                actions.push(AppAction::OpenNetwork);
+                return;
+            }
+        }
         if ctrl && shift && ctx.input(|i| i.key_pressed(egui::Key::F)) {
             let dir = self.pane(active_pane).active().current_dir.clone();
             actions.push(AppAction::OpenDedupModal(dir));
@@ -1296,13 +1307,14 @@ impl VeloApp {
             actions.push(AppAction::ToggleInspector);
             return;
         }
-        // Ctrl+1..4 instant View Mode switcher (Details / Compact List / Medium / Large Thumbs)
+        // Ctrl+1..5 view modes
         if ctrl && !alt && !shift {
             for (mode, key) in [
                 (ViewMode::Details, egui::Key::Num1),
                 (ViewMode::CompactList, egui::Key::Num2),
                 (ViewMode::MediumThumbs, egui::Key::Num3),
                 (ViewMode::LargeThumbs, egui::Key::Num4),
+                (ViewMode::Photos, egui::Key::Num5),
             ] {
                 if ctx.input(|i| i.key_pressed(key)) {
                     actions.push(AppAction::SetViewMode(mode));
@@ -1389,13 +1401,6 @@ impl VeloApp {
             }
             return;
         }
-        if ctrl && ctx.input(|i| i.key_pressed(egui::Key::T)) {
-            actions.push(AppAction::NewTab {
-                pane: active_pane,
-                path: None,
-            });
-            return;
-        }
         if ctrl && !shift && ctx.input(|i| i.key_pressed(egui::Key::W)) {
             let idx = self.pane(active_pane).active_tab;
             if self.pane(active_pane).tabs.len() > 1 {
@@ -1458,7 +1463,9 @@ impl VeloApp {
             return;
         }
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Tab)) && self.config.dual_pane {
+        if ctx.input(|i| i.key_pressed(egui::Key::Tab) || i.key_pressed(egui::Key::F6))
+            && self.config.dual_pane
+        {
             actions.push(AppAction::FocusPane(active_pane.other()));
             return;
         }
@@ -1503,13 +1510,13 @@ impl VeloApp {
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
             self.pane_mut(active_pane)
                 .active_mut()
-                .move_cursor(grid_cols, shift);
+                .move_vertical(1, shift);
             return;
         }
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
             self.pane_mut(active_pane)
                 .active_mut()
-                .move_cursor(-grid_cols, shift);
+                .move_vertical(-1, shift);
             return;
         }
         if !alt && grid_cols > 1 && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
@@ -1728,44 +1735,21 @@ impl VeloApp {
                     }
                     self.on_active_tab_changed(pane, ctx);
                 }
-                AppAction::SwitchTab { pane, index } => {
-                    let changed = {
-                        let p = self.pane_mut(pane);
-                        if index < p.tabs.len() && p.active_tab != index {
-                            p.active_tab = index;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if changed {
-                        self.on_active_tab_changed(pane, ctx);
+                AppAction::SwitchTab { pane, index } => self.switch_tab(pane, index, ctx),
+                AppAction::CloseTab { pane, index } => self.close_tab(pane, index, ctx),
+                AppAction::ToggleTabPin { pane, index } => {
+                    if let Some(tab) = self.pane_mut(pane).tabs.get_mut(index) {
+                        tab.pinned = !tab.pinned;
+                        self.config_dirty = true;
                     }
                 }
-                AppAction::CloseTab { pane, index } => {
-                    let mut active_changed = false;
-                    {
-                        let p = self.pane_mut(pane);
-                        if p.tabs.len() > 1 && index < p.tabs.len() {
-                            active_changed = p.active_tab == index;
-                            if let Some(cancel) = p.tabs[index].scan_cancel.take() {
-                                cancel.store(true, Ordering::SeqCst);
-                            }
-                            if let Some(vc) = p.tabs[index].view_cancel.take() {
-                                vc.store(true, Ordering::SeqCst);
-                            }
-                            p.tabs.remove(index);
-                            if index < p.active_tab {
-                                p.active_tab -= 1;
-                            } else if p.active_tab >= p.tabs.len() {
-                                p.active_tab = p.tabs.len() - 1;
-                            }
-                            p.renaming_tab = None;
-                            self.config_dirty = true;
-                        }
-                    }
-                    if active_changed {
-                        self.on_active_tab_changed(pane, ctx);
+                AppAction::ReopenTab => self.reopen_tab(ctx),
+                AppAction::FindTab => self.command_palette.find_tabs(),
+                AppAction::FindFolder => self.command_palette.find_folders(),
+                AppAction::OpenWorkspaces => self.workspace_dialog.show(),
+                AppAction::PreviousWorkspace => {
+                    if let Some(previous) = self.previous_workspace.take() {
+                        self.restore_workspace(previous, ctx);
                     }
                 }
                 AppAction::RenameTab {
@@ -1917,6 +1901,7 @@ impl VeloApp {
                         ViewMode::CompactList => format!("{} (Ctrl+2)", t.view_list),
                         ViewMode::MediumThumbs => format!("{} (Ctrl+3)", t.view_medium),
                         ViewMode::LargeThumbs => format!("{} (Ctrl+4)", t.view_large),
+                        ViewMode::Photos => format!("{} (Ctrl+5)", t.view_photos),
                     };
                     self.set_toast(lbl, false);
                 }
@@ -1935,6 +1920,7 @@ impl VeloApp {
                         ViewMode::CompactList => format!("{} (Ctrl+2)", t.view_list),
                         ViewMode::MediumThumbs => format!("{} (Ctrl+3)", t.view_medium),
                         ViewMode::LargeThumbs => format!("{} (Ctrl+4)", t.view_large),
+                        ViewMode::Photos => format!("{} (Ctrl+5)", t.view_photos),
                     };
                     self.set_toast(lbl, false);
                 }
@@ -1983,6 +1969,18 @@ impl VeloApp {
                         }
                     }
                 }
+                AppAction::SetDiskCache(enabled) => {
+                    self.thumbnails.set_disk_enabled(enabled);
+                    self.config.thumbnail_disk_cache = enabled;
+                    self.config_dirty = true;
+                }
+                AppAction::ClearDiskCache => self.thumbnails.clear_disk_cache(ctx),
+                AppAction::OpenTreemap(root) => self.treemap.start(root, ctx),
+                AppAction::OpenNetwork => {
+                    let active = self.pane(self.config.active_pane).active();
+                    let folder = active.current_dir.clone();
+                    self.network.show_in(folder);
+                }
                 AppAction::OpenSettings => {
                     self.default_fm_status = query_default_file_manager_status();
                     self.settings_modal.open = true;
@@ -2004,6 +2002,7 @@ impl VeloApp {
                         self.set_toast(e, true);
                     }
                 }
+                AppAction::BrowseZip(path) => self.zip_browser.open_path(path, ctx),
                 AppAction::OpenWith(path) => {
                     win::shell::open_with_dialog(&path);
                 }
@@ -2416,7 +2415,11 @@ impl VeloApp {
                         }
                     };
                     if let Some(e) = entry {
-                        self.quick_look.open_entry(&e, next_entry.as_ref(), ctx);
+                        if !e.is_dir && crate::ui::can_browse_archive(&e.path) {
+                            self.zip_browser.open_path(e.path, ctx);
+                        } else {
+                            self.quick_look.open_entry(&e, next_entry.as_ref(), ctx);
+                        }
                     }
                 }
                 AppAction::ShowProperties(path) => {
@@ -2855,38 +2858,54 @@ impl VeloApp {
     }
 
     fn save_config_now(&mut self, ctx: &egui::Context) {
-        self.config.left_tabs = self
-            .left_pane
-            .tabs
-            .iter()
-            .map(|t| SavedTab {
-                path: t.current_dir.to_string_lossy().into_owned(),
-                sort: t.sort,
-                custom_title: t.custom_title.clone(),
-            })
-            .collect();
-        self.config.left_active_tab = self.left_pane.active_tab;
-
-        self.config.right_tabs = self
-            .right_pane
-            .tabs
-            .iter()
-            .map(|t| SavedTab {
-                path: t.current_dir.to_string_lossy().into_owned(),
-                sort: t.sort,
-                custom_title: t.custom_title.clone(),
-            })
-            .collect();
-        self.config.right_active_tab = self.right_pane.active_tab;
-
+        self.sync_layout();
         let rect = ctx.screen_rect();
         if rect.width() >= 640.0 && rect.height() >= 400.0 {
             self.config.window_size = [rect.width(), rect.height()];
         }
 
-        let _ = self.config.save_to(&self.config_path);
-        self.config_dirty = false;
+        self.config_error = self.config_store.save(&self.config).err().map(|err| {
+            format!(
+                "{}\n{} · {err}",
+                i18n::strings(self.config.language).settings_unsaved,
+                self.config_store.path().display()
+            )
+        });
+        self.config_dirty = self.config_error.is_some();
         self.last_config_save = Instant::now();
+        if self.config_dirty {
+            ctx.request_repaint();
+        }
+    }
+
+    // The egui surface may already be hidden or gone when Quit comes from
+    // the tray. Give the user a way to free space or unlock the file.
+    fn save_config_on_exit(&mut self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, MessageBoxW, IDRETRY, MB_ICONWARNING, MB_RETRYCANCEL, SM_SHUTTINGDOWN,
+        };
+        let t = i18n::strings(self.config.language);
+        while let Err(err) = self.config_store.save(&self.config) {
+            let message = win::to_wide_null(format!(
+                "{}\n\n{}\n{err}",
+                t.settings_exit_retry,
+                self.config_store.path().display()
+            ));
+            let title = win::to_wide_null(t.app_title);
+            // Do not delay a Windows shutdown or logoff for a modal prompt.
+            let retry = unsafe {
+                GetSystemMetrics(SM_SHUTTINGDOWN) == 0
+                    && MessageBoxW(
+                        std::ptr::null_mut(),
+                        message.as_ptr(),
+                        title.as_ptr(),
+                        MB_RETRYCANCEL | MB_ICONWARNING,
+                    ) == IDRETRY
+            };
+            if !retry {
+                break;
+            }
+        }
     }
 }
 
@@ -2916,14 +2935,19 @@ impl eframe::App for VeloApp {
             return;
         }
 
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.config.close_to_tray
-            && self.hotkey_ipc.is_tray_active()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.save_config_now(ctx);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            return;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.config.close_to_tray && self.hotkey_ipc.is_tray_active() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.save_config_now(ctx);
+                if self.config_error.is_none() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    return;
+                }
+            } else {
+                // A launch arriving while the final save is in progress must
+                // start its own process, not hand a path to a closing window.
+                self.allow_close.store(true, Ordering::Release);
+            }
         }
         self.poll_background_events(ctx);
 
@@ -3326,21 +3350,16 @@ impl eframe::App for VeloApp {
             });
 
         // Modals & overlays
-        let frecency = if self.command_palette.open {
-            self.config.ranked_frecency_paths(18)
-        } else {
-            Vec::new()
-        };
         show_command_palette(
             ctx,
             &pal,
             t,
             &mut self.command_palette,
-            active_pane,
+            &self.config,
             &cur_dir,
-            &self.config.favorites,
             &self.drives,
-            &frecency,
+            [&self.left_pane, &self.right_pane],
+            self.previous_workspace.is_some(),
             &mut actions,
         );
 
@@ -3359,6 +3378,7 @@ impl eframe::App for VeloApp {
             ctx,
             &pal,
             t,
+            self.config.language,
             &mut self.search_panel,
             active_pane,
             &mut actions,
@@ -3379,6 +3399,8 @@ impl eframe::App for VeloApp {
             self.config.language,
             self.config.theme,
             active_view_mode,
+            self.config.thumbnail_disk_cache,
+            &self.thumbnails,
             self.config.show_hidden,
             self.config.dirs_first,
             self.config.dual_pane,
@@ -3386,7 +3408,7 @@ impl eframe::App for VeloApp {
             self.config.global_hotkey,
             self.hotkey_ipc.hotkey_conflict,
             &self.default_fm_status,
-            &self.config_path,
+            self.config_store.path(),
             &mut actions,
         );
 
@@ -4007,7 +4029,54 @@ impl eframe::App for VeloApp {
         }
         self.show_new_item_modal(ctx, &pal, t);
 
-        if let Some(ref toast) = self.toast {
+        show_zip_browser(ctx, &mut self.zip_browser, &pal, self.config.language);
+        self.treemap.ui(
+            ctx,
+            &pal,
+            t,
+            self.config.language,
+            active_pane,
+            &mut actions,
+        );
+        self.network.ui(
+            ctx,
+            &pal,
+            t,
+            self.config.language,
+            active_pane,
+            &mut actions,
+        );
+        if self.workspace_dialog.open {
+            self.sync_layout();
+            match show_workspaces(
+                ctx,
+                &pal,
+                &mut self.workspace_dialog,
+                &mut self.config,
+                self.previous_workspace.is_some(),
+            ) {
+                Some(WorkspaceAction::Previous) => actions.push(AppAction::PreviousWorkspace),
+                Some(WorkspaceAction::Changed) => self.save_config_now(ctx),
+                Some(WorkspaceAction::Restore(index)) => {
+                    if let Some(layout) = self.config.workspaces.get(index).cloned() {
+                        self.restore_workspace(layout, ctx);
+                    }
+                }
+                None => {}
+            }
+        }
+
+        if let Some(message) = &self.config_error {
+            egui::Area::new(egui::Id::new("settings_save_error"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -34.0))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width((ctx.screen_rect().width() - 72.0).clamp(160.0, 600.0));
+                        ui.colored_label(pal.danger, message);
+                    });
+                });
+        } else if let Some(ref toast) = self.toast {
             if Instant::now() < toast.until {
                 egui::Area::new(egui::Id::new("toast_overlay"))
                     .order(egui::Order::Tooltip)
@@ -4040,7 +4109,7 @@ impl eframe::App for VeloApp {
 
         if self.config_dirty {
             let elapsed = self.last_config_save.elapsed();
-            let interval = Duration::from_secs(2);
+            let interval = Duration::from_secs(if self.config_error.is_some() { 5 } else { 2 });
             if elapsed >= interval {
                 self.save_config_now(ctx);
             } else {
@@ -4050,42 +4119,13 @@ impl eframe::App for VeloApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.allow_close.store(true, Ordering::Release);
         self.left_watcher = None;
         self.right_watcher = None;
-        for pane in [&mut self.left_pane, &mut self.right_pane] {
-            for tab in &mut pane.tabs {
-                if let Some(c) = tab.scan_cancel.take() {
-                    c.store(true, Ordering::SeqCst);
-                }
-                if let Some(c) = tab.view_cancel.take() {
-                    c.store(true, Ordering::SeqCst);
-                }
-            }
-        }
-        self.config.left_tabs = self
-            .left_pane
-            .tabs
-            .iter()
-            .map(|t| SavedTab {
-                path: t.current_dir.to_string_lossy().into_owned(),
-                sort: t.sort,
-                custom_title: t.custom_title.clone(),
-            })
-            .collect();
-        self.config.left_active_tab = self.left_pane.active_tab;
-        self.config.right_tabs = self
-            .right_pane
-            .tabs
-            .iter()
-            .map(|t| SavedTab {
-                path: t.current_dir.to_string_lossy().into_owned(),
-                sort: t.sort,
-                custom_title: t.custom_title.clone(),
-            })
-            .collect();
-        self.config.right_active_tab = self.right_pane.active_tab;
-        let _ = self.config.save_to(&self.config_path);
+        self.cancel_tab_jobs();
+        self.sync_layout();
         self.hotkey_ipc.shutdown();
+        self.save_config_on_exit();
         self.ole_drop.revoke();
         self.dir_sizes.cancel_ongoing();
     }

@@ -421,6 +421,7 @@ pub fn show_toolbar(
                 ViewMode::CompactList => (UiIcon::ViewList, t.view_list),
                 ViewMode::MediumThumbs => (UiIcon::ViewMedium, t.view_medium),
                 ViewMode::LargeThumbs => (UiIcon::ViewLarge, t.view_large),
+                ViewMode::Photos => (UiIcon::ViewPhotos, t.view_photos),
             };
             let view_tip = format!("{} — {}", view_label, t.tip_view_mode);
             if icon_button(
