@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod app_icon_art;
 mod config;
 mod fs;
 mod i18n;
@@ -16,9 +17,14 @@ use std::sync::Arc;
 fn main() -> eframe::Result<()> {
     win::enable_dpi_awareness();
 
+    let new_window = std::env::args().any(|a| a.eq_ignore_ascii_case("--new-window"));
     let launch_target = win::hotkey_ipc::parse_cli_launch_target(std::env::args());
-    if let Some(ref target) = launch_target {
-        if win::hotkey_ipc::try_forward_to_existing_instance(target) {
+    if !new_window {
+        if let Some(ref target) = launch_target {
+            if win::hotkey_ipc::try_forward_to_existing_instance(target) {
+                return Ok(());
+            }
+        } else if win::hotkey_ipc::try_summon_existing_instance() {
             return Ok(());
         }
     }

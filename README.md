@@ -44,7 +44,7 @@ Windows File Explorer is notoriously sluggish on large directories, prone to thi
 - **Built-In Image Converter/Resizer & FFmpeg Video Converter**:
   - **Images (Zero External Tools Required)**: Convert & batch-resize to `JPG`, `PNG`, `BMP`, `ICO`, `TIFF` (plus `WebP`/`AVIF` when `ffmpeg.exe` is present) from `HEIC`/`WebP`/`RAW`/standard photos — with aspect-ratio resize presets, 90°/180°/270° rotation, H/V flip, grayscale, transparent alpha-fill background, `converted\` subfolder output, and optional recycle-originals.
   - **Video (Auto-Detected `ffmpeg.exe`)**: Convert to `MP4 (H.264)`, `MP4 (H.265/HEVC)`, `MKV`, `WebM (VP9)`, `MOV`, `GIF`, or extract `MP3` / `M4A` / `WAV` audio — with quality tiers, max resolution, FPS cap, mute, lossless fast remux (`-c copy`), and time trimming.
-- **Global Summon Hotkey & Default File Manager Mode**: Configure a system-wide hotkey (`Alt+E`, `Ctrl+Alt+E`, `Win+Shift+E`, etc.) to summon Velo from any app with single-instance IPC, plus an optional per-user (no Admin required) 1-click toggle in Settings (`Ctrl+,`) to set Velo as Windows' default folder handler — with 1-click restore to Explorer anytime.
+- **System Tray, Global Summon Hotkey & Default File Manager Mode**: Click `X` to tuck Velo into the Windows System Tray (right-click tray icon → **Quit Velo** to fully exit; toggleable in Settings), configure a system-wide hotkey (`Alt+Shift+E`, `Ctrl+Alt+E`, etc.) to summon Velo from any app with single-instance IPC, plus an optional per-user (no Admin required) 1-click toggle in Settings (`Ctrl+,`) to set Velo as Windows' default folder handler — with 1-click restore to Explorer anytime.
 - **Dual-Pane (`F3`) & Live Folder Diff (`Ctrl+D`)**: Side-by-side folder comparison (Only Here / Newer / Older / Size Diff) with 1-click L→R and R→L sync.
 - **Whale Space Analyzer (`Ctrl+Shift+W`)**: Persistent parallel folder size calculation sorted largest-first with proportional heat bars (stays active across folder navigation until toggled off).
 - **3-Stage Duplicate File Finder (`Ctrl+Shift+F`)**: Size grouping → parallel 4 KB head+tail hash → full SHA-256, with auto-selection of redundant copies and safe Recycle Bin cleanup.
@@ -156,7 +156,7 @@ src/
 │   ├── shell_thumb.rs # Isolated STA IShellItemImageFactory video/3D/PDF extractor
 │   ├── ole_drop.rs  # Native COM IDropTarget (Outlook attachments, Explorer, async virtual files)
 │   ├── ole_drag.rs  # Native SHDoDragDrop + IShellItemArray drag-out to Explorer & Outlook
-│   ├── hotkey_ipc.rs# Global summon hotkey & single-instance WM_COPYDATA IPC
+│   ├── hotkey_ipc.rs# System tray icon, global summon hotkey, USB hot-plug & single-instance IPC
 │   ├── default_fm.rs# Per-user Windows default file manager registration & 1-click restore
 │   ├── external_tools.rs # Auto-detection & safe CLI integration for 7-Zip and FFmpeg
 │   ├── recycle.rs   # Direct O(1) NTFS $Recycle.Bin ($R/$I v2) implementation
@@ -208,7 +208,7 @@ Windows 內建檔案總管在大量檔案的資料夾容易卡頓、常被第三
 - **內建圖片轉檔縮放與 FFmpeg 影片轉檔**：
   - **圖片（免裝外部程式）**：純 Rust + Windows WIC 引擎，支援從 `HEIC`/`WebP`/`RAW` 與常見圖片批次轉為 `JPG`、`PNG`、`BMP`、`ICO`、`TIFF`（偵測到 `ffmpeg.exe` 時再解鎖 `WebP`/`AVIF`），提供比例縮放、90°/180°/270° 旋轉、水平／垂直翻轉、黑白灰階、透明底色填滿、`converted\` 子資料夾輸出與轉檔後回收原檔。
   - **影片（自動偵測 `ffmpeg.exe`）**：一鍵轉為 `MP4 (H.264)`、`MP4 (H.265/HEVC)`、`MKV`、`WebM (VP9)`、`MOV`、`GIF`，或抽取 `MP3` / `M4A` / `WAV` 音軌，支援畫質預設、解析度與 FPS 上限、靜音、`-c copy` 免重編極速轉封裝與時間片段裁切。
-- **全域喚出快捷鍵與預設檔案管理員模式**：可於設定（`Ctrl+,`）指定全域快捷鍵（如 `Alt+E`、`Ctrl+Alt+E`）從任意視窗秒喚 Velo 至前景（支援單一實例 IPC），並提供免管理員權限、僅影響目前使用者的「設為 Windows 預設檔案管理員」一鍵開關與隨時還原總管按鈕。
+- **系統匣常駐、全域喚出快捷鍵與預設檔案管理員模式**：點擊 `X` 隱藏至右下角系統匣常駐（右鍵選單「結束 Velo」完整關閉，可於設定切換），支援自訂全域快捷鍵（如 `Alt+Shift+E`、`Ctrl+Alt+E`）從任意視窗秒喚 Velo 至前景（含單一實例 IPC），並提供免管理員權限、僅影響目前使用者的「設為 Windows 預設檔案管理員」一鍵開關與隨時還原總管按鈕。
 - **雙窗格（`F3`）與左右資料夾比對（`Ctrl+D`）**：即時標記獨有／較新／較舊／大小不同，一鍵左右同步。
 - **Whale 空間分析模式（`Ctrl+Shift+W`）**：平行計算資料夾容量，依大小排序並顯示佔比熱力條，切換下層資料夾時持續維持啟用直到再次關閉。
 - **三階段重複檔案掃描器（`Ctrl+Shift+F`）**：檔案大小 → 頭尾 4KB 雜湊 → 完整 SHA-256，自動勾選重複副本（保留最舊原檔）並一鍵送進資源回收筒。

@@ -133,6 +133,7 @@ pub enum AppAction {
     CycleViewMode,
     SetLanguage(Language),
     SetGlobalHotkey(GlobalHotkeyPreset),
+    ToggleCloseToTray,
     SetDefaultFileManager(bool),
     OpenSettings,
     ToggleHotkeyOverlay,

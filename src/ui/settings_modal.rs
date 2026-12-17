@@ -24,6 +24,7 @@ pub fn show_settings_modal(
     show_hidden: bool,
     dirs_first: bool,
     dual_pane: bool,
+    close_to_tray: bool,
     global_hotkey: GlobalHotkeyPreset,
     hotkey_conflict: bool,
     default_fm_status: &DefaultFmStatus,
@@ -244,13 +245,19 @@ pub fn show_settings_modal(
                     ui.add_space(4.0);
                     ui.separator();
 
-                    // 5. System Integration (Global Summon Hotkey + Windows Default File Manager)
+                    // 5. System Integration (Close to Tray + Global Summon Hotkey + Windows Default File Manager)
                     ui.label(
                         RichText::new(t.settings_system)
                             .strong()
                             .size(13.0)
                             .color(pal.text_primary),
                     );
+
+                    let mut ctt = close_to_tray;
+                    if ui.checkbox(&mut ctt, t.settings_close_to_tray).changed() {
+                        actions.push(AppAction::ToggleCloseToTray);
+                    }
+                    ui.add_space(2.0);
 
                     ui.label(
                         RichText::new(t.settings_global_hotkey)

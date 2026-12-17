@@ -714,55 +714,13 @@ pub fn paint_file_icon(
     }
 }
 
-/// Generates a crisp 32x32 geometric Velo app icon programmatically (0 KB external asset).
+/// Generates the crisp new geometric Velo app icon (matching the embedded PE `.exe` & tray icon).
 pub fn generate_app_icon() -> IconData {
-    let w = 32u32;
-    let h = 32u32;
-    let mut rgba = vec![0u8; (w * h * 4) as usize];
-
-    for y in 0..h {
-        for x in 0..w {
-            let fx = (x as f32 + 0.5) / w as f32;
-            let fy = (y as f32 + 0.5) / h as f32;
-
-            // Rounded square SDF
-            let dx = (fx - 0.5).abs() - 0.34;
-            let dy = (fy - 0.5).abs() - 0.34;
-            let dist =
-                (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - 0.14;
-
-            let idx = ((y * w + x) * 4) as usize;
-            if dist <= 0.0 {
-                // Smooth cobalt-to-indigo gradient background
-                let r = (34.0 + fx * 38.0) as u8;
-                let g = (104.0 + (1.0 - fy) * 64.0) as u8;
-                let b = (232.0 + (1.0 - fx) * 20.0) as u8;
-
-                // Sleek white "V" chevron glyph
-                let v_left = ((fx - 0.24) * 2.15 - (fy - 0.25)).abs();
-                let v_right = (((0.76 - fx) * 2.15) - (fy - 0.25)).abs();
-                let in_v_y = (0.24..=0.77).contains(&fy);
-                let is_v =
-                    in_v_y && ((fx <= 0.51 && v_left < 0.125) || (fx >= 0.49 && v_right < 0.125));
-
-                if is_v {
-                    rgba[idx] = 248;
-                    rgba[idx + 1] = 251;
-                    rgba[idx + 2] = 255;
-                    rgba[idx + 3] = 255;
-                } else {
-                    rgba[idx] = r;
-                    rgba[idx + 1] = g;
-                    rgba[idx + 2] = b;
-                    rgba[idx + 3] = 255;
-                }
-            }
-        }
-    }
-
+    let size = 64u32;
+    let rgba = crate::app_icon_art::render_velo_icon_rgba(size);
     IconData {
         rgba,
-        width: w,
-        height: h,
+        width: size,
+        height: size,
     }
 }

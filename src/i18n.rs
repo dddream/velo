@@ -380,6 +380,10 @@ pub struct Strings {
     pub bitlocker_unlock_btn: &'static str,
     pub toast_bitlocker_prompt: &'static str,
     pub toast_bitlocker_unlocked: &'static str,
+    // System tray & close-to-tray
+    pub tray_show: &'static str,
+    pub tray_quit: &'static str,
+    pub settings_close_to_tray: &'static str,
 }
 
 pub fn strings(lang: Language) -> &'static Strings {
@@ -729,6 +733,9 @@ static ZH_TW: Strings = Strings {
     bitlocker_unlock_btn: "解鎖磁碟機 (BitLocker)",
     toast_bitlocker_prompt: "已開啟 BitLocker 解鎖視窗，完成後將自動開啟",
     toast_bitlocker_unlocked: "BitLocker 磁碟機已解鎖",
+    tray_show: "顯示 Velo",
+    tray_quit: "完全結束 Velo",
+    settings_close_to_tray: "按關閉按鈕 (X) 時縮小至系統匣背景常駐（右鍵系統匣可完全結束）",
 };
 
 static EN: Strings = Strings {
@@ -1069,6 +1076,9 @@ static EN: Strings = Strings {
     bitlocker_unlock_btn: "Unlock Drive (BitLocker)",
     toast_bitlocker_prompt: "Opened BitLocker unlock prompt — will open automatically once unlocked",
     toast_bitlocker_unlocked: "BitLocker drive unlocked",
+    tray_show: "Show Velo",
+    tray_quit: "Quit Velo",
+    settings_close_to_tray: "Minimize to system tray when clicking Close (X) (right-click tray to quit)",
 };
 
 static ZH_CN: Strings = Strings {
@@ -1409,6 +1419,9 @@ static ZH_CN: Strings = Strings {
     bitlocker_unlock_btn: "解锁驱动器 (BitLocker)",
     toast_bitlocker_prompt: "已打开 BitLocker 解锁窗口，完成后将自动打开",
     toast_bitlocker_unlocked: "BitLocker 驱动器已解锁",
+    tray_show: "显示 Velo",
+    tray_quit: "完全退出 Velo",
+    settings_close_to_tray: "点击关闭按钮 (X) 时最小化到系统托盘（右键托盘图标可完全退出）",
 };
 
 static JA: Strings = Strings {
@@ -1749,4 +1762,7 @@ static JA: Strings = Strings {
     bitlocker_unlock_btn: "ドライブのロックを解除 (BitLocker)",
     toast_bitlocker_prompt: "BitLocker ロック解除画面を開きました（解除後に自動で開きます）",
     toast_bitlocker_unlocked: "BitLocker ドライブのロックを解除しました",
+    tray_show: "Velo を表示",
+    tray_quit: "Velo を完全に終了",
+    settings_close_to_tray: "閉じる (X) ボタンでシステムトレイに最小化（トレイ右クリックで完全終了）",
 };

@@ -161,6 +161,7 @@ pub struct VeloApp {
     right_drag_menu: Option<RightDragMenuState>,
     ole_drop: OleDropHost,
     hotkey_ipc: HotkeyIpcHost,
+    allow_close: Arc<AtomicBool>,
     default_fm_status: DefaultFmStatus,
     external_tools: ExternalTools,
     media_modal: MediaModalState,
@@ -335,6 +336,7 @@ impl VeloApp {
             right_drag_menu: None,
             ole_drop: OleDropHost::new(initial_drop_dir),
             hotkey_ipc: HotkeyIpcHost::new(),
+            allow_close: Arc::new(AtomicBool::new(false)),
             default_fm_status: query_default_file_manager_status(),
             external_tools: ExternalTools::detect(),
             media_modal: MediaModalState::default(),
@@ -1938,8 +1940,15 @@ impl VeloApp {
                 }
                 AppAction::SetLanguage(lang) => {
                     self.config.language = lang;
-                    let title = i18n::strings(lang).app_title.to_string();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+                    let s = i18n::strings(lang);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(s.app_title.to_string()));
+                    self.hotkey_ipc
+                        .update_tray_strings(s.app_title, s.tray_show, s.tray_quit);
+                    self.config_dirty = true;
+                    self.save_config_now(ctx);
+                }
+                AppAction::ToggleCloseToTray => {
+                    self.config.close_to_tray = !self.config.close_to_tray;
                     self.config_dirty = true;
                     self.save_config_now(ctx);
                 }
@@ -2890,8 +2899,31 @@ impl eframe::App for VeloApp {
 
         self.ole_drop.ensure_registered(ctx);
         if let Some(hwnd) = self.ole_drop.hwnd() {
-            self.hotkey_ipc
-                .ensure_started(hwnd, self.config.global_hotkey, ctx);
+            let s = i18n::strings(self.config.language);
+            self.hotkey_ipc.ensure_started(
+                hwnd,
+                self.config.global_hotkey,
+                Arc::clone(&self.allow_close),
+                s.app_title,
+                s.tray_show,
+                s.tray_quit,
+                ctx,
+            );
+        }
+
+        if self.allow_close.load(Ordering::Acquire) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.config.close_to_tray
+            && self.hotkey_ipc.is_tray_active()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.save_config_now(ctx);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
         }
         self.poll_background_events(ctx);
 
@@ -3350,6 +3382,7 @@ impl eframe::App for VeloApp {
             self.config.show_hidden,
             self.config.dirs_first,
             self.config.dual_pane,
+            self.config.close_to_tray,
             self.config.global_hotkey,
             self.hotkey_ipc.hotkey_conflict,
             &self.default_fm_status,
@@ -3468,6 +3501,14 @@ impl eframe::App for VeloApp {
                 }
                 SystemIpcEvent::DrivesChanged => {
                     self.refresh_drives_async(ctx);
+                }
+                SystemIpcEvent::RestoreWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                SystemIpcEvent::TrayQuit => {
+                    self.allow_close.store(true, Ordering::Release);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
         }

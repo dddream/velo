@@ -13,6 +13,20 @@ All notable changes to **Velo** are documented in this file.
 
 ## English
 
+### [v0.5.2] — 2026-12-17
+
+#### Added
+- **New Embedded Multi-Resolution `velo.exe` App Icon (Zero External Build Dependencies)**:
+  - Designed the new **"Velocity Folder-Wing"** procedural SDF icon (`src/app_icon_art.rs`) with 4×4 supersampled anti-aliasing and shared it across the embedded executable icon, window icon, and DPI-exact system tray icon.
+  - Added a zero-dependency pure-Rust `build.rs` icon resource generator that embeds all 7 standard Windows icon resolutions (`16 / 24 / 32 / 48 / 64 / 128 / 256` px) directly into `velo.exe` (via native Win32 `.res` for MSVC `link.exe` and COFF `.rsrc` object for GNU `ld.lld`), so Explorer, shortcuts, Taskbar, titlebar, and System Tray all display the crisp new icon.
+- **System Tray Icon & Close-to-Tray (`X` Hides to Tray)**:
+  - Clicking the window close button (`X` or `Alt+F4`) now saves config and hides Velo to the Windows System Tray instead of exiting (enabled by default, configurable in **Settings → System Integration**).
+  - Left-clicking / double-clicking the tray icon, pressing the Global Summon Hotkey, or relaunching `velo.exe` (without `--new-window`) immediately wakes and restores the existing Velo window to the foreground.
+  - Right-clicking the tray icon opens a localized native Win32 menu (**Show Velo** / **Quit Velo**); selecting **Quit Velo** removes the tray icon, saves `velo.toml`, cleanly wakes the hidden event loop with zero visual flash, and exits completely.
+  - Automatically re-registers the tray icon after `explorer.exe` restarts (`TaskbarCreated`) and responds cleanly to Windows logoff/shutdown (`WM_QUERYENDSESSION` / `WM_ENDSESSION`).
+
+---
+
 ### [v0.5.1] — 2026-12-16
 
 #### Added
@@ -92,6 +106,20 @@ All notable changes to **Velo** are documented in this file.
 ## 繁體中文
 
 本文件記錄 **Velo** 每個版本的新增功能、效能優化與重要修復。
+
+### [v0.5.2] — 2026-12-17
+
+#### 新增功能
+- **全新內嵌多解析度 `velo.exe` 應用程式圖示（零外部建置依賴）**：
+  - 全新設計「極速資料夾飛翼（Velocity Folder-Wing）」向量圖示（`src/app_icon_art.rs`，4×4 超採樣反鋸齒），同步應用於執行檔、視窗標題列與 DPI 原生尺寸的系統匣圖示。
+  - 新增純 Rust 無外部工具依賴的 `build.rs` 資源生成器，將 `16 / 24 / 32 / 48 / 64 / 128 / 256` px 七種尺寸直接嵌入 `velo.exe`（MSVC 使用原生 Win32 `.res`、GNU 使用 COFF `.rsrc` 物件檔），檔案總管、桌面捷徑、工作列與系統匣皆顯示一致清晰的新圖示。
+- **系統匣常駐與點擊 `X` 隱藏至系統匣**：
+  - 按下視窗關閉鈕（`X` 或 `Alt+F4`）時會自動儲存設定並隱藏至右下角系統匣，不再直接結束程式（預設啟用，可於「設定 → 系統整合」隨時切換）。
+  - 單擊／雙擊系統匣圖示、按全域呼叫快捷鍵，或再次啟動 `velo.exe`（未帶 `--new-window`）皆會直接喚醒原本的視窗至最前景。
+  - 在系統匣圖示上按**右鍵**開啟多語系原生選單（**顯示 Velo**／**結束 Velo**），點擊「結束 Velo」即刻移除圖示、保存 `velo.toml` 並零閃爍完整關閉行程。
+  - 支援 `explorer.exe` 重啟後自動復原系統匣圖示（`TaskbarCreated`），以及 Windows 關機／登出時乾淨退出（`WM_QUERYENDSESSION` / `WM_ENDSESSION`）。
+
+---
 
 ### [v0.5.1] — 2026-12-16
 
