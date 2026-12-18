@@ -20,7 +20,7 @@ pub struct ConfigStore {
 }
 
 impl ConfigStore {
-    pub(super) fn open(path: PathBuf) -> (AppConfig, Self) {
+    pub(crate) fn open(path: PathBuf) -> (AppConfig, Self) {
         let local = AppConfig::load_from(&path);
         (local.clone(), Self { path, local })
     }
@@ -59,6 +59,8 @@ impl ConfigStore {
                         Value::try_from(loaded.favorites).map_err(|e| e.to_string())?,
                     );
                 }
+                // Drop only the retired shortcut setting on the next regular save.
+                latest.remove("classic_shortcuts");
                 merge(&mut latest, &before, &now)?;
                 latest
             }
@@ -244,30 +246,26 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_survive_upgrade_restart_and_stale_window_saves() {
-        let d = TestDir::new();
-        let (mut fresh, mut store) = ConfigStore::open(d.path());
-        assert!(!fresh.classic_shortcuts);
-        fresh.show_hidden = !fresh.show_hidden;
-        store.save(&fresh).unwrap();
-        assert!(!AppConfig::load_from(&d.path()).classic_shortcuts);
-
-        fs::write(d.path(), "show_hidden = true\nfuture = 42\n").unwrap();
-        let (mut old, mut first) = ConfigStore::open(d.path());
-        let (mut other, mut second) = ConfigStore::open(d.path());
-        assert!(old.classic_shortcuts);
-        old.classic_shortcuts = false;
-        first.save(&old).unwrap();
-        other.show_hidden = false;
-        second.save(&other).unwrap();
-        let (mut current, mut store) = ConfigStore::open(d.path());
-        assert!(!current.classic_shortcuts && !current.show_hidden);
-        current.classic_shortcuts = true;
-        store.save(&current).unwrap();
-        assert!(AppConfig::load_from(&d.path()).classic_shortcuts);
-        assert!(fs::read_to_string(d.path())
-            .unwrap()
-            .contains("future = 42"));
+    fn old_shortcut_settings_do_not_change_the_layout_or_other_preferences() {
+        for old in [
+            "",
+            "classic_shortcuts = true\n",
+            "classic_shortcuts = false\n",
+        ] {
+            let d = TestDir::new();
+            fs::write(d.path(), format!("{old}show_hidden = true\nfuture = 42\n")).unwrap();
+            let (mut config, mut store) = ConfigStore::open(d.path());
+            assert!(config.show_hidden);
+            assert!(!Table::try_from(&config)
+                .unwrap()
+                .contains_key("classic_shortcuts"));
+            config.show_hidden = false;
+            store.save(&config).unwrap();
+            let saved = fs::read_to_string(d.path()).unwrap();
+            assert!(!saved.contains("classic_shortcuts"));
+            assert!(saved.contains("future = 42"));
+            assert!(!AppConfig::load_from(&d.path()).show_hidden);
+        }
     }
 
     #[test]

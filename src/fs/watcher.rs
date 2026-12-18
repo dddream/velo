@@ -1,6 +1,9 @@
 use crate::win::to_long_win_path;
 use crossbeam_channel::Sender;
 use eframe::egui;
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -9,23 +12,139 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NOTIFY_ENUM_DIR, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+    FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
+const MAX_NAMES: usize = 1024;
+const DEBOUNCE: Duration = Duration::from_millis(140);
+
 #[derive(Debug, Clone)]
 pub struct WatchEvent {
     pub dir: PathBuf,
+    /// Direct children, including both sides of a rename. None invalidates the entire directory.
+    pub changed_names: Option<HashSet<OsString>>,
+}
+
+impl WatchEvent {
+    /// Combine notifications for the same directory. An incomplete set is never
+    /// made precise again by a subsequent, successfully decoded notification.
+    pub fn merge(&mut self, newer: Self) {
+        let (Some(names), Some(incoming)) = (&mut self.changed_names, newer.changed_names) else {
+            self.changed_names = None;
+            return;
+        };
+        for name in incoming {
+            if !insert_name(names, name) {
+                self.changed_names = None;
+                break;
+            }
+        }
+    }
+}
+
+fn insert_name(names: &mut HashSet<OsString>, name: OsString) -> bool {
+    if names.len() >= MAX_NAMES {
+        return names.contains(&name);
+    }
+    names.insert(name);
+    true
+}
+
+// FILE_NOTIFY_INFORMATION has three DWORDs followed by a byte-counted UTF-16
+// name with no terminator. A zero-byte completion means the OS buffer overflowed.
+fn changed_names(mut bytes: &[u8]) -> Option<HashSet<OsString>> {
+    const HEADER: usize = 12;
+    let mut names = HashSet::new();
+    let mut wide = Vec::new();
+    loop {
+        let next = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+        let action = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+        let len = u32::from_le_bytes(bytes.get(8..HEADER)?.try_into().ok()?) as usize;
+        if !matches!(
+            action,
+            FILE_ACTION_ADDED
+                | FILE_ACTION_REMOVED
+                | FILE_ACTION_MODIFIED
+                | FILE_ACTION_RENAMED_OLD_NAME
+                | FILE_ACTION_RENAMED_NEW_NAME
+        ) || len == 0
+            || !len.is_multiple_of(2)
+        {
+            return None;
+        }
+        let end = HEADER.checked_add(len)?;
+        let raw = bytes.get(HEADER..end)?;
+        wide.clear();
+        wide.extend(
+            raw.chunks_exact(2)
+                .map(|w| u16::from_le_bytes([w[0], w[1]])),
+        );
+        // A nonrecursive watch can only supply single path components.
+        if wide.iter().any(|&c| matches!(c, 0 | 0x2F | 0x5C | 0x3A))
+            || matches!(wide.as_slice(), [0x2E] | [0x2E, 0x2E])
+            || !insert_name(&mut names, OsString::from_wide(&wide))
+        {
+            return None;
+        }
+        if next == 0 {
+            // The last record can include alignment padding, but never a
+            // second unlinked record inside the reported byte count.
+            return (bytes.len() - end < 8).then_some(names);
+        }
+        if next < end || !next.is_multiple_of(4) {
+            return None;
+        }
+        bytes = bytes.get(next..)?;
+    }
+}
+
+#[derive(Default)]
+struct Notifications {
+    last_sent: Option<Instant>,
+    pending: Option<WatchEvent>,
+}
+
+impl Notifications {
+    fn push(&mut self, event: WatchEvent) {
+        if let Some(pending) = &mut self.pending {
+            pending.merge(event);
+        } else {
+            self.pending = Some(event);
+        }
+    }
+
+    fn timeout_ms(&self) -> u32 {
+        if self.pending.is_none() {
+            return INFINITE;
+        }
+        let elapsed = self.last_sent.map_or(DEBOUNCE, |t| t.elapsed());
+        DEBOUNCE.saturating_sub(elapsed).as_millis().max(1) as u32
+    }
+
+    fn take_ready(&mut self, now: Instant) -> Option<WatchEvent> {
+        if self
+            .last_sent
+            .is_some_and(|last| now.duration_since(last) < DEBOUNCE)
+        {
+            return None;
+        }
+        let event = self.pending.take()?;
+        self.last_sent = Some(now);
+        Some(event)
+    }
 }
 
 /// Handle to a running overlapped `ReadDirectoryChangesW` watcher.
@@ -139,18 +258,24 @@ fn watch_loop(
         return;
     }
 
-    // `ReadDirectoryChangesW` requires a DWORD-aligned buffer (32 KB = 8192 x u32).
-    let mut buffer = vec![0u32; 8 * 1024];
-    let buffer_byte_len = (buffer.len() * std::mem::size_of::<u32>()) as u32;
+    // ReadDirectoryChangesW requires DWORD alignment. The allocation stays
+    // alive and untouched until GetOverlappedResult reports completion.
+    #[repr(align(4))]
+    struct ChangeBuffer([u8; 32 * 1024]);
+    let mut buffer = Box::new(ChangeBuffer([0; 32 * 1024]));
+    let buffer_byte_len = buffer.0.len() as u32;
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME
         | FILE_NOTIFY_CHANGE_DIR_NAME
         | FILE_NOTIFY_CHANGE_ATTRIBUTES
         | FILE_NOTIFY_CHANGE_SIZE
         | FILE_NOTIFY_CHANGE_LAST_WRITE;
 
-    let debounce = Duration::from_millis(140);
-    let mut last_notify: Option<Instant> = None;
-    let mut pending_notify = false;
+    let mut notifications = Notifications::default();
+    let send = |event: WatchEvent| {
+        if tx.send(event).is_ok() {
+            ctx.request_repaint();
+        }
+    };
     let mut io_pending = false;
     let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
 
@@ -164,7 +289,7 @@ fn watch_loop(
             let ok = unsafe {
                 ReadDirectoryChangesW(
                     dir_handle,
-                    buffer.as_mut_ptr() as *mut _,
+                    buffer.0.as_mut_ptr() as *mut _,
                     buffer_byte_len,
                     0, // watch only this directory (non-recursive) for minimal overhead
                     filter,
@@ -177,66 +302,53 @@ fn watch_loop(
             if ok == 0 {
                 let err = unsafe { GetLastError() };
                 if err != ERROR_IO_PENDING {
+                    if matches!(err, ERROR_NOTIFY_ENUM_DIR | ERROR_MORE_DATA) {
+                        notifications.push(WatchEvent {
+                            dir: dir.clone(),
+                            changed_names: None,
+                        });
+                    }
                     break;
                 }
             }
             io_pending = true;
         }
 
-        let timeout_ms = if pending_notify {
-            let elapsed = last_notify.map_or(debounce, |t| t.elapsed());
-            debounce
-                .saturating_sub(elapsed)
-                .as_millis()
-                .clamp(1, u32::MAX as u128) as u32
-        } else {
-            INFINITE
-        };
-
         let handles = [io_event, cancel_event];
-        let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
-
-        if wait == WAIT_TIMEOUT {
-            if pending_notify && !stop_flag.load(Ordering::Relaxed) {
-                pending_notify = false;
-                last_notify = Some(Instant::now());
-                let _ = tx.send(WatchEvent { dir: dir.clone() });
-                ctx.request_repaint();
-            }
-            continue;
+        let wait =
+            unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, notifications.timeout_ms()) };
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
         }
-
-        if wait == WAIT_OBJECT_0 + 1 || stop_flag.load(Ordering::Relaxed) || wait != WAIT_OBJECT_0 {
-            if io_pending {
-                let mut transferred = 0u32;
-                unsafe {
-                    CancelIoEx(dir_handle, &overlapped);
-                    // Must wait for kernel cancellation completion before `overlapped` / `buffer`
-                    // leave scope or `io_event` is closed.
-                    GetOverlappedResult(dir_handle, &overlapped, &mut transferred, 1);
-                }
+        match wait {
+            WAIT_OBJECT_0 => {
                 io_pending = false;
+                let mut transferred = 0u32;
+                let got =
+                    unsafe { GetOverlappedResult(dir_handle, &overlapped, &mut transferred, 0) };
+                let names = if got != 0 {
+                    buffer.0.get(..transferred as usize).and_then(changed_names)
+                } else if matches!(
+                    unsafe { GetLastError() },
+                    ERROR_NOTIFY_ENUM_DIR | ERROR_MORE_DATA
+                ) {
+                    // Enumeration is required, but keep the watcher running.
+                    None
+                } else {
+                    break;
+                };
+                // Merge before checking the deadline. A completion racing the
+                // trailing timer must include all changes since the last send.
+                notifications.push(WatchEvent {
+                    dir: dir.clone(),
+                    changed_names: names,
+                });
             }
-            break;
+            WAIT_TIMEOUT => {}
+            _ => break,
         }
-
-        io_pending = false;
-        let mut transferred = 0u32;
-        let got = unsafe { GetOverlappedResult(dir_handle, &overlapped, &mut transferred, 0) };
-        if got == 0 {
-            break;
-        }
-
-        let now = Instant::now();
-        let ready = last_notify.is_none_or(|t| now.duration_since(t) >= debounce);
-        if ready {
-            last_notify = Some(now);
-            pending_notify = false;
-            let _ = tx.send(WatchEvent { dir: dir.clone() });
-            ctx.request_repaint();
-        } else {
-            // Trailing-edge debounce: ensure the final burst change is always delivered.
-            pending_notify = true;
+        if let Some(event) = notifications.take_ready(Instant::now()) {
+            send(event);
         }
     }
 
@@ -244,6 +356,7 @@ fn watch_loop(
         let mut transferred = 0u32;
         unsafe {
             CancelIoEx(dir_handle, &overlapped);
+            // The kernel may still own the buffer and OVERLAPPED after cancellation.
             GetOverlappedResult(dir_handle, &overlapped, &mut transferred, 1);
         }
     }
@@ -251,5 +364,147 @@ fn watch_loop(
     unsafe {
         CloseHandle(io_event);
         CloseHandle(dir_handle);
+    }
+
+    // A broken subscription can lose an in-flight change. Report the whole
+    // directory if the watch was live, but avoid a rescan loop on unsupported
+    // volumes where the very first subscription always fails.
+    if !stop_flag.load(Ordering::Relaxed)
+        && (notifications.last_sent.is_some() || notifications.pending.is_some())
+    {
+        send(WatchEvent {
+            dir,
+            changed_names: None,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(action: u32, name: &str, last: bool) -> Vec<u8> {
+        let utf16: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let size = (12 + utf16.len()).next_multiple_of(4);
+        let next = if last { 0 } else { size as u32 };
+        let mut bytes = next.to_le_bytes().to_vec();
+        bytes.extend(action.to_le_bytes());
+        bytes.extend((utf16.len() as u32).to_le_bytes());
+        bytes.extend(utf16);
+        bytes.resize(size, 0);
+        bytes
+    }
+
+    fn event(name: &str) -> WatchEvent {
+        WatchEvent {
+            dir: PathBuf::from(r"D:\sample"),
+            changed_names: Some(HashSet::from([OsString::from(name)])),
+        }
+    }
+
+    #[test]
+    fn decodes_renames_non_bmp_unicode_and_native_utf16() {
+        let mut bytes = record(FILE_ACTION_RENAMED_OLD_NAME, "RÉSUMÉ.jpg", false);
+        bytes.extend(record(FILE_ACTION_RENAMED_NEW_NAME, "相片📷.jpg", false));
+        bytes.extend(record(FILE_ACTION_MODIFIED, "相片📷.jpg", false));
+        bytes.extend(record(FILE_ACTION_REMOVED, "gone", false));
+        let mut unpaired = record(FILE_ACTION_ADDED, "x", true);
+        unpaired[12..14].copy_from_slice(&0xd800u16.to_le_bytes());
+        bytes.extend(&unpaired[..14]); // Unpadded last record.
+        assert_eq!(
+            changed_names(&bytes),
+            Some(HashSet::from([
+                OsString::from("RÉSUMÉ.jpg"),
+                OsString::from("相片📷.jpg"),
+                OsString::from("gone"),
+                OsString::from_wide(&[0xd800]),
+            ]))
+        );
+    }
+
+    #[test]
+    fn incomplete_or_invalid_changes_invalidate_the_whole_directory() {
+        let valid = record(FILE_ACTION_ADDED, "ab", true);
+        for end in 0..valid.len() {
+            assert!(changed_names(&valid[..end]).is_none());
+        }
+        for name in ["", ".", "..", "sub/name", r"sub\name", "a\0b", "C:foo"] {
+            assert!(changed_names(&record(FILE_ACTION_MODIFIED, name, true)).is_none());
+        }
+        for (offset, value) in [
+            (0, 4u32),
+            (0, 14),
+            (0, 16),
+            (0, u32::MAX - 3),
+            (4, 99),
+            (8, 3),
+            (8, u32::MAX - 1),
+        ] {
+            let mut bytes = valid.clone();
+            bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(changed_names(&bytes).is_none());
+        }
+        let mut broken = record(FILE_ACTION_RENAMED_OLD_NAME, "old", false);
+        broken.extend(&valid[..13]);
+        assert!(changed_names(&broken).is_none());
+    }
+
+    #[test]
+    fn distinct_name_limit_applies_to_both_parsing_and_merging() {
+        let mut bytes = Vec::new();
+        for i in 0..MAX_NAMES {
+            bytes.extend(record(FILE_ACTION_MODIFIED, &i.to_string(), false));
+        }
+        let end = bytes.len();
+        bytes.extend(record(FILE_ACTION_ADDED, "0", true));
+        let mut batch = event("0");
+        batch.changed_names = changed_names(&bytes);
+        batch.merge(event("0"));
+        assert_eq!(batch.changed_names.as_ref().unwrap().len(), MAX_NAMES);
+        batch.merge(event("extra"));
+        assert!(batch.changed_names.is_none());
+        bytes.truncate(end);
+        bytes.extend(record(FILE_ACTION_ADDED, "extra", true));
+        assert!(changed_names(&bytes).is_none());
+        let mut other = event("known");
+        other.merge(batch);
+        other.merge(event("newer"));
+        assert!(other.changed_names.is_none());
+    }
+
+    #[test]
+    fn sends_first_change_then_every_pending_name_even_at_the_deadline() {
+        let mut queue = Notifications::default();
+        let start = Instant::now();
+        queue.push(event("first"));
+        assert_eq!(
+            queue.take_ready(start).unwrap().changed_names,
+            event("first").changed_names
+        );
+        queue.push(event("old"));
+        queue.push(event("new"));
+        assert!(queue.take_ready(start + DEBOUNCE / 2).is_none());
+        assert_ne!(queue.timeout_ms(), INFINITE);
+        // Another completion arrives at the same instant as the trailing timer.
+        queue.push(event("last"));
+        let burst = queue.take_ready(start + DEBOUNCE).unwrap();
+        assert_eq!(
+            burst.changed_names,
+            Some(HashSet::from([
+                OsString::from("old"),
+                OsString::from("new"),
+                OsString::from("last")
+            ]))
+        );
+        queue.push(event("tail"));
+        assert_eq!(
+            queue
+                .take_ready(start + 2 * DEBOUNCE)
+                .unwrap()
+                .changed_names,
+            event("tail").changed_names
+        );
+        assert!(queue.take_ready(start + 3 * DEBOUNCE).is_none());
+        assert_eq!(queue.timeout_ms(), INFINITE);
     }
 }

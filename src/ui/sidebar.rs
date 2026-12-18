@@ -54,7 +54,6 @@ pub fn show_sidebar(
     tag_counts: [usize; 6],
     drag: &mut DragState,
     show_alt_hints: bool,
-    classic: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let show_alt_hints = show_alt_hints && !drag.active;
@@ -211,18 +210,11 @@ pub fn show_sidebar(
             ui.add_space(6.0);
 
             // 2. Drives
-            for (label, key, legacy, icon, action) in [
-                (
-                    t.network,
-                    "N",
-                    "Ctrl+Shift+R",
-                    UiIcon::Drive,
-                    AppAction::OpenNetwork,
-                ),
+            for (label, key, icon, action) in [
+                (t.network, "N", UiIcon::Drive, AppAction::OpenNetwork),
                 (
                     t.treemap,
                     "M",
-                    "Ctrl+Shift+M",
                     UiIcon::ViewMedium,
                     AppAction::OpenTreemap(current_dir.to_path_buf()),
                 ),
@@ -257,11 +249,7 @@ pub fn show_sidebar(
                     galley,
                     pal.text_primary,
                 );
-                let tip = if classic {
-                    format!("{label} ({legacy} / Alt+{key})")
-                } else {
-                    format!("{label} (Alt+{key})")
-                };
+                let tip = format!("{label} (Alt+{key})");
                 if response.on_hover_text(tip).clicked() {
                     actions.push(action);
                 }

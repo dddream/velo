@@ -30,20 +30,18 @@ pub(super) fn icon_key(ui: &Ui, pal: &Palette, button: Rect, key: &str) {
     paint_keycap(ui, pal, center, key);
 }
 
-fn tool_action(index: usize, dir: &Path, classic: bool) -> AppAction {
+fn tool_action(index: usize, dir: &Path) -> AppAction {
     match index {
         0 => AppAction::OpenDriveSwitcher,
         1 => AppAction::OpenNetwork,
         2 => AppAction::OpenTreemap(dir.to_path_buf()),
         3 => AppAction::FindTab,
         4 => AppAction::OpenWorkspaces,
-        5 if classic => AppAction::OpenPowerShell(dir.to_path_buf()),
         5 => AppAction::OpenTerminal(dir.to_path_buf()),
         _ => unreachable!(),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
     pal: &Palette,
@@ -51,7 +49,6 @@ pub(super) fn show(
     pane: PaneId,
     dir: &Path,
     (active, count): (usize, usize),
-    classic: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let space = ui.spacing().item_spacing.x;
@@ -63,16 +60,9 @@ pub(super) fn show(
         t.treemap,
         t.find_tab,
         t.workspaces,
-        if classic {
-            "PowerShell"
-        } else {
-            t.ctx_open_terminal
-        },
+        t.ctx_open_terminal,
     ];
-    let mut labels = t.alt_tools;
-    if classic {
-        labels[5] = "PowerShell";
-    }
+    let labels = t.alt_tools;
 
     let p = ui.painter();
     let alt = Rect::from_min_size(row.min + vec2(0.0, 4.0), vec2(34.0, 22.0));
@@ -128,7 +118,7 @@ pub(super) fn show(
             .on_hover_text(format!("{} (Alt+{key})", tips[i]))
             .clicked()
         {
-            actions.push(tool_action(i, dir, classic));
+            actions.push(tool_action(i, dir));
         }
         x = rect.right() + space;
     }
@@ -188,78 +178,79 @@ mod tests {
     use crate::ui::toolbar::{show_toolbar, ToolbarState};
 
     #[test]
-    fn keycaps_fit_the_minimum_window_in_each_language_and_profile() {
+    fn keycaps_fit_the_minimum_window_in_each_language() {
         let ctx = egui::Context::default();
         let pal = Palette::for_mode(ThemeMode::VeloDark);
         for lang in Language::ALL {
-            for classic in [false, true] {
-                let input = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820.0, 500.0))),
-                    ..Default::default()
-                };
-                let output = ctx.run(input, |ctx| {
-                    egui::TopBottomPanel::top("test_alt")
-                        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 7)))
-                        .exact_height(44.0)
-                        .show(ctx, |ui| {
-                            show_toolbar(
-                                ui,
-                                &pal,
-                                strings(lang),
-                                PaneId::Right,
-                                Path::new(r"C:\photos"),
-                                false,
-                                true,
-                                true,
-                                true,
-                                None,
-                                None,
-                                true,
-                                false,
-                                false,
-                                ViewMode::Photos,
-                                false,
-                                false,
-                                12,
-                                false,
-                                0,
-                                &mut ToolbarState::default(),
-                                (1, 2),
-                                true,
-                                classic,
-                                &mut Vec::new(),
-                            );
-                        });
-                });
-                let mut shown = Vec::new();
-                for clipped in &output.shapes {
-                    if let egui::Shape::Text(text) = &clipped.shape {
-                        let bounds = Rect::from_min_size(text.pos, text.galley.size());
-                        assert!(
-                            clipped.clip_rect.contains_rect(bounds),
-                            "{:?}",
-                            text.galley.text()
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820.0, 500.0))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("test_alt")
+                    .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 7)))
+                    .exact_height(44.0)
+                    .show(ctx, |ui| {
+                        show_toolbar(
+                            ui,
+                            &pal,
+                            strings(lang),
+                            PaneId::Right,
+                            Path::new(r"C:\photos"),
+                            false,
+                            true,
+                            true,
+                            true,
+                            None,
+                            None,
+                            true,
+                            false,
+                            false,
+                            ViewMode::Photos,
+                            false,
+                            false,
+                            12,
+                            false,
+                            0,
+                            &mut ToolbarState::default(),
+                            (1, 2),
+                            true,
+                            &mut Vec::new(),
                         );
-                        shown.push(text.galley.text());
-                    }
+                    });
+            });
+            let mut shown = Vec::new();
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(
+                        clipped.clip_rect.contains_rect(bounds),
+                        "{:?}",
+                        text.galley.text()
+                    );
+                    shown.push(text.galley.text());
                 }
-                for key in [
-                    "Alt", "D", "N", "M", "A", "W", "T", "I", "S", "1", "2", "3", "4",
-                ] {
-                    assert!(shown.contains(&key), "{lang:?} {key} missing: {shown:?}");
-                }
-                assert!(
-                    shown.contains(&strings(lang).network)
-                        || shown.contains(&strings(lang).alt_tools[1])
-                );
             }
+            for key in [
+                "Alt", "D", "N", "M", "A", "W", "T", "I", "S", "1", "2", "3", "4",
+            ] {
+                assert!(shown.contains(&key), "{lang:?} {key} missing: {shown:?}");
+            }
+            assert!(
+                shown.contains(&strings(lang).network)
+                    || shown.contains(&strings(lang).alt_tools[1])
+            );
+            assert!(
+                shown.contains(&strings(lang).ctx_open_terminal)
+                    || shown.contains(&strings(lang).alt_tools[5])
+            );
+            assert!(!shown.contains(&"PowerShell"));
         }
     }
 
     #[test]
-    fn terminal_button_keeps_the_active_directory_and_profile() {
+    fn terminal_button_opens_the_chooser_in_the_active_directory() {
         let dir = Path::new(r"D:\photos");
-        assert!(matches!(tool_action(5, dir, false), AppAction::OpenTerminal(p) if p == dir));
-        assert!(matches!(tool_action(5, dir, true), AppAction::OpenPowerShell(p) if p == dir));
+        assert!(matches!(tool_action(5, dir), AppAction::OpenTerminal(p) if p == dir));
     }
 }

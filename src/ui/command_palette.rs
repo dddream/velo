@@ -79,11 +79,9 @@ fn commands(
     current_dir: &Path,
     drives: &[DriveInfo],
     has_previous: bool,
-    classic: bool,
     language: Language,
     undo_label: Option<&str>,
     redo_label: Option<&str>,
-    has_selection: bool,
 ) -> Vec<PaletteEntry> {
     let mut entries = Vec::new();
     let dir = current_dir.to_string_lossy();
@@ -99,46 +97,20 @@ fn commands(
     if has_previous {
         add(t.workspace_previous, "", "", AppAction::PreviousWorkspace);
     }
-    add(
-        t.find_tab,
-        "",
-        if classic {
-            "Alt+A / Ctrl+Shift+A"
-        } else {
-            "Alt+A"
-        },
-        AppAction::FindTab,
-    );
+    add(t.find_tab, "", "Alt+A", AppAction::FindTab);
     add(t.find_folder, "", "Ctrl+P", AppAction::FindFolder);
     add(t.tab_reopen, "", "Ctrl+Shift+T", AppAction::ReopenTab);
-    add(
-        t.workspaces,
-        "",
-        if classic {
-            "Alt+W / Ctrl+Shift+S"
-        } else {
-            "Alt+W"
-        },
-        AppAction::OpenWorkspaces,
-    );
+    add(t.workspaces, "", "Alt+W", AppAction::OpenWorkspaces);
     add(
         t.network,
         "NAS · SMB · SFTP · FTP · FTPS",
-        if classic {
-            "Alt+N / Ctrl+Shift+R"
-        } else {
-            "Alt+N"
-        },
+        "Alt+N",
         AppAction::OpenNetwork,
     );
     add(
         t.treemap,
         &dir,
-        if classic {
-            "Alt+M / Ctrl+Shift+M"
-        } else {
-            "Alt+M"
-        },
+        "Alt+M",
         AppAction::OpenTreemap(current_dir.into()),
     );
     add(
@@ -150,17 +122,13 @@ fn commands(
     add(
         t.dedup_title,
         &dir,
-        if classic { "Ctrl+Shift+F" } else { "" },
+        "",
         AppAction::OpenDedupModal(current_dir.into()),
     );
     add(
         t.new_file_title,
         &dir,
-        if classic {
-            "Ctrl+N / Ctrl+Alt+N"
-        } else {
-            "Ctrl+N"
-        },
+        "Ctrl+N",
         AppAction::OpenNewItemModal {
             pane: active_pane,
             is_dir: false,
@@ -178,7 +146,7 @@ fn commands(
     add(
         t.drive_switcher_title,
         t.drive_switcher_hint,
-        if classic { "Alt+D / Alt+F1" } else { "Alt+D" },
+        "Alt+D",
         AppAction::OpenDriveSwitcher,
     );
     add(
@@ -191,23 +159,19 @@ fn commands(
     add(
         t.ctx_open_terminal,
         &dir,
-        if classic { "" } else { "Alt+T" },
+        "Alt+T",
         AppAction::OpenTerminal(current_dir.into()),
     );
     add(
         t.ctx_open_powershell,
         &dir,
-        if classic { "Alt+T / Ctrl+`" } else { "" },
+        "",
         AppAction::OpenPowerShell(current_dir.into()),
     );
     add(
         t.ctx_open_cmd,
         &dir,
-        if classic {
-            "Alt+Shift+T / Ctrl+Shift+`"
-        } else {
-            ""
-        },
+        "",
         AppAction::OpenCmd(current_dir.into()),
     );
     let toggle = tr(
@@ -219,29 +183,14 @@ fn commands(
             "シェルフの表示切替",
         ],
     );
-    if classic && has_selection {
-        add(
-            t.ctx_add_shelf,
-            t.shelf_hint,
-            "Alt+S",
-            AppAction::ShelfShortcut(active_pane),
-        );
-        add(toggle, t.shelf_title, "", AppAction::ToggleShelf);
-    } else {
-        add(
-            toggle,
-            t.shelf_title,
-            "Alt+S",
-            AppAction::ShelfShortcut(active_pane),
-        );
-        // Resolve the actual paths only on activation, not on every repaint.
-        add(
-            t.ctx_add_shelf,
-            t.shelf_hint,
-            "",
-            AppAction::AddToShelf(Vec::new()),
-        );
-    }
+    add(toggle, t.shelf_title, "Alt+S", AppAction::ToggleShelf);
+    // Resolve selected paths only when the command runs.
+    add(
+        t.ctx_add_shelf,
+        t.shelf_hint,
+        "",
+        AppAction::AddToShelf(Vec::new()),
+    );
     add(
         t.undo_prefix,
         undo_label.unwrap_or(t.tip_undo_none),
@@ -251,11 +200,7 @@ fn commands(
     add(
         t.redo_prefix,
         redo_label.unwrap_or(t.tip_redo_none),
-        if classic {
-            "Ctrl+Y / Ctrl+Shift+Z"
-        } else {
-            "Ctrl+Y"
-        },
+        "Ctrl+Y",
         AppAction::Redo,
     );
     add(
@@ -268,12 +213,7 @@ fn commands(
     add(t.diff_title, "", "Ctrl+D", AppAction::ToggleDiffMode);
     add(t.inspector_title, "", "Alt+I", AppAction::ToggleInspector);
     add(t.hk_power_hidden, "", "Ctrl+H", AppAction::ToggleShowHidden);
-    add(
-        t.whale_banner,
-        &dir,
-        if classic { "Ctrl+Shift+W" } else { "" },
-        AppAction::ToggleWhaleMode,
-    );
+    add(t.whale_banner, &dir, "", AppAction::ToggleWhaleMode);
     add(
         t.ctx_calc_all_sizes,
         t.tip_calc_dir_sizes,
@@ -331,16 +271,7 @@ fn commands(
             path: None,
         },
     );
-    add(
-        t.hk_search_cmd,
-        "",
-        if classic {
-            "Ctrl+K / Ctrl+Shift+P"
-        } else {
-            "Ctrl+K"
-        },
-        AppAction::OpenCommandPalette,
-    );
+    add(t.hk_search_cmd, "", "Ctrl+K", AppAction::OpenCommandPalette);
     for (title, shortcut, mode) in [
         (t.view_details, "Ctrl+1", ViewMode::Details),
         (t.view_list, "Ctrl+2", ViewMode::CompactList),
@@ -486,7 +417,7 @@ impl PaletteEntry {
             OpenPowerShell(_) => "powershell pwsh shell",
             OpenCmd(_) => "cmd command prompt 命令提示字元 命令提示符 コマンドプロンプト",
             OpenSettings => "settings preferences language shortcuts keyboard 設定 设置 語言 语言 設定",
-            ToggleHotkeyOverlay => "help shortcuts hotkeys keyboard keys simple classic 說明 帮助 快捷鍵 快捷键 熱鍵 热键 ヘルプ ショートカット",
+            ToggleHotkeyOverlay => "help shortcuts hotkeys keyboard keys 說明 帮助 快捷鍵 快捷键 熱鍵 热键 ヘルプ ショートカット",
             OpenDriveSwitcher => "drive disk switcher 磁碟機 驱动器 ドライブ",
             OpenSearchPanel(_) => "search find files 搜尋 搜索 尋找 查找 検索",
             OpenCommandPalette => "commands command palette tools 指令 指令面板 命令 工具 コマンド",
@@ -494,7 +425,7 @@ impl PaletteEntry {
             ToggleInspector => "inspector details 屬性 属性 檢視器",
             ToggleDiffMode => "diff compare folders 比對 比较 差異 差异 比較",
             ToggleDualPane => "dual pane split 雙窗格 双窗格 分割",
-            ToggleShelf | ShelfShortcut(_) => "shelf show hide 暫存架 暂存架 シェルフ",
+            ToggleShelf => "shelf show hide 暫存架 暂存架 シェルフ",
             AddToShelf(_) => "add to shelf collect 加入暫存架 加入暂存架 添加到暂存架",
             Undo => "undo 復原 撤銷 撤销 元に戻す",
             Redo => "redo 重做 やり直し",
@@ -584,7 +515,6 @@ pub fn show_command_palette(
     drives: &[DriveInfo],
     panes: [&PaneState; 2],
     has_previous: bool,
-    classic: bool,
     language: Language,
     undo_label: Option<&str>,
     redo_label: Option<&str>,
@@ -604,11 +534,9 @@ pub fn show_command_palette(
                 current_dir,
                 drives,
                 has_previous,
-                classic,
                 language,
                 undo_label,
                 redo_label,
-                has_selection,
             ),
             t.cmd_hint,
         ),
@@ -630,7 +558,7 @@ pub fn show_command_palette(
                 )
                 .into(),
                 subtitle: String::new(),
-                shortcut: if classic { "Tab / F6" } else { "Tab" }.into(),
+                shortcut: "Tab".into(),
                 action: AppAction::FocusPane(config.active_pane.other()),
             });
         }
@@ -871,89 +799,79 @@ mod tests {
         let mut matcher = Matcher::new(Config::DEFAULT);
         for lang in Language::ALL {
             let t = strings(lang);
-            for classic in [false, true] {
-                let entries = commands(
-                    t,
-                    PaneId::Right,
-                    Path::new("D:\\"),
-                    &[],
-                    false,
-                    classic,
-                    lang,
-                    Some("example.txt"),
-                    None,
-                    true,
-                );
-                let mut find = |q: &str| {
-                    filter_entries(&entries, &mut matcher, q)
-                        .first()
-                        .map(|(i, _)| &entries[*i])
-                };
-                for query in ["alt+n", "ALT N", "NAS", "SFTP", "網絡", "网络"] {
-                    assert!(matches!(
-                        find(query).unwrap().action,
-                        AppAction::OpenNetwork
-                    ));
-                }
-                for query in ["重複", "去重", "duplicates"] {
-                    assert!(matches!(
-                        find(query).unwrap().action,
-                        AppAction::OpenDedupModal(_)
-                    ));
-                }
-                assert_eq!(find("Ctrl+Z").unwrap().subtitle, "example.txt");
-                assert_eq!(find("Ctrl+Y").unwrap().subtitle, t.tip_redo_none);
+            let entries = commands(
+                t,
+                PaneId::Right,
+                Path::new("D:\\"),
+                &[],
+                false,
+                lang,
+                Some("example.txt"),
+                None,
+            );
+            let mut find = |q: &str| {
+                filter_entries(&entries, &mut matcher, q)
+                    .first()
+                    .map(|(i, _)| &entries[*i])
+            };
+            for query in ["alt+n", "ALT N", "NAS", "SFTP", "網絡", "网络"] {
                 assert!(matches!(
-                    find("F5").unwrap().action,
-                    AppAction::Refresh(PaneId::Right)
+                    find(query).unwrap().action,
+                    AppAction::OpenNetwork
                 ));
+            }
+            for query in ["重複", "去重", "duplicates"] {
                 assert!(matches!(
-                    find("Ctrl+N").unwrap().action,
-                    AppAction::OpenNewItemModal { is_dir: false, .. }
+                    find(query).unwrap().action,
+                    AppAction::OpenDedupModal(_)
                 ));
-                assert!(matches!(
-                    find("Ctrl+5").unwrap().action,
-                    AppAction::SetViewMode(ViewMode::Photos)
-                ));
-                assert!(matches!(
-                    find("Alt+S").unwrap().action,
-                    AppAction::ShelfShortcut(PaneId::Right)
-                ));
-                if classic {
-                    assert!(matches!(
-                        find("Alt+T").unwrap().action,
-                        AppAction::OpenPowerShell(_)
-                    ));
-                    assert!(matches!(
-                        find("Ctrl+Shift+W").unwrap().action,
-                        AppAction::ToggleWhaleMode
-                    ));
-                } else {
-                    assert!(matches!(
-                        find("Alt+T").unwrap().action,
-                        AppAction::OpenTerminal(_)
-                    ));
-                    assert!(matches!(
-                        find("add to shelf").unwrap().action,
-                        AppAction::AddToShelf(_)
-                    ));
-                }
-                for key in [
-                    "Ctrl+Shift+R",
-                    "Ctrl+Shift+F",
-                    "Ctrl+Shift+A",
-                    "Ctrl+Shift+S",
-                    "Ctrl+Alt+N",
-                    "Ctrl+Shift+M",
-                    "Alt+F1",
-                    "Ctrl+`",
-                    "Ctrl+Shift+`",
-                    "Ctrl+Shift+Z",
-                    "Ctrl+Shift+P",
-                    "Alt+Shift+T",
-                ] {
-                    assert_eq!(find(key).is_some(), classic, "{key}");
-                }
+            }
+            assert_eq!(find("Ctrl+Z").unwrap().subtitle, "example.txt");
+            assert_eq!(find("Ctrl+Y").unwrap().subtitle, t.tip_redo_none);
+            assert!(matches!(
+                find("F5").unwrap().action,
+                AppAction::Refresh(PaneId::Right)
+            ));
+            assert!(matches!(
+                find("Ctrl+N").unwrap().action,
+                AppAction::OpenNewItemModal { is_dir: false, .. }
+            ));
+            assert!(matches!(
+                find("Ctrl+5").unwrap().action,
+                AppAction::SetViewMode(ViewMode::Photos)
+            ));
+            assert!(matches!(
+                find("Alt+S").unwrap().action,
+                AppAction::ToggleShelf
+            ));
+            assert!(matches!(
+                find("Alt+T").unwrap().action,
+                AppAction::OpenTerminal(_)
+            ));
+            assert!(matches!(
+                find("add to shelf").unwrap().action,
+                AppAction::AddToShelf(_)
+            ));
+            assert!(matches!(
+                find("whale").unwrap().action,
+                AppAction::ToggleWhaleMode
+            ));
+            for key in [
+                "Ctrl+Shift+W",
+                "Ctrl+Shift+R",
+                "Ctrl+Shift+F",
+                "Ctrl+Shift+A",
+                "Ctrl+Shift+S",
+                "Ctrl+Alt+N",
+                "Ctrl+Shift+M",
+                "Alt+F1",
+                "Ctrl+`",
+                "Ctrl+Shift+`",
+                "Ctrl+Shift+Z",
+                "Ctrl+Shift+P",
+                "Alt+Shift+T",
+            ] {
+                assert!(find(key).is_none(), "{lang:?} still lists {key}");
             }
         }
     }
@@ -1020,7 +938,6 @@ mod tests {
                     Path::new("D:\\"),
                     &[],
                     [&left, &right],
-                    false,
                     false,
                     Language::ZhTw,
                     None,

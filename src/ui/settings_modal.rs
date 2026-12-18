@@ -21,7 +21,6 @@ pub fn show_settings_modal(
     current_lang: Language,
     current_theme: ThemeMode,
     current_view: ViewMode,
-    classic_shortcuts: bool,
     cache_enabled: bool,
     thumbnails: &crate::fs::thumbnails::ThumbnailCache,
     show_hidden: bool,
@@ -288,21 +287,6 @@ pub fn show_settings_modal(
                             .color(pal.text_primary),
                     );
 
-                    ui.horizontal_wrapped(|ui| {
-                        let [label, simple, classic] = t.shortcut_profiles;
-                        ui.label(label);
-                        for (value, name) in [(false, simple), (true, classic)] {
-                            if ui
-                                .selectable_label(classic_shortcuts == value, name)
-                                .clicked()
-                                && classic_shortcuts != value
-                            {
-                                actions.push(AppAction::SetClassicShortcuts(value));
-                            }
-                        }
-                    });
-                    ui.small(t.shortcut_hint);
-                    ui.add_space(4.0);
                     let mut ctt = close_to_tray;
                     if ui.checkbox(&mut ctt, t.settings_close_to_tray).changed() {
                         actions.push(AppAction::ToggleCloseToTray);

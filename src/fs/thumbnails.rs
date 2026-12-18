@@ -7,9 +7,9 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::imageops::FilterType;
 use image::ImageReader;
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread;
 
 #[path = "thumb_disk.rs"]
@@ -37,7 +37,7 @@ struct ThumbKey {
 
 struct ThumbRequest {
     key: ThumbKey,
-    generation: u64,
+    ticket: Weak<()>,
     ctx: egui::Context,
     disk_ticket: Option<u64>,
 }
@@ -45,14 +45,14 @@ struct ThumbRequest {
 enum ThumbResult {
     Ready {
         key: ThumbKey,
-        generation: u64,
+        ticket: Weak<()>,
         width: usize,
         height: usize,
         rgba: Vec<u8>,
     },
     Failed {
         key: ThumbKey,
-        generation: u64,
+        ticket: Weak<()>,
     },
 }
 
@@ -238,10 +238,11 @@ fn decode_thumbnail_rgba(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
 pub struct ThumbnailCache {
     disk: DiskCache,
     textures: HashMap<ThumbKey, CachedThumb>,
-    pending: HashSet<ThumbKey>,
+    // Sole owner of each ticket. Removing a key cancels just its queued
+    // request and reply, even if a new request uses the same metadata.
+    pending: HashMap<ThumbKey, Arc<()>>,
     failed: HashSet<ThumbKey>,
     use_clock: u64,
-    generation: Arc<AtomicU64>,
     fast_tx: Sender<ThumbRequest>,
     media_tx: Sender<ThumbRequest>,
     res_rx: Receiver<ThumbResult>,
@@ -256,7 +257,6 @@ impl ThumbnailCache {
         let (fast_tx, fast_rx) = bounded::<ThumbRequest>(MAX_INFLIGHT);
         let (media_tx, media_rx) = bounded::<ThumbRequest>(MAX_INFLIGHT);
         let (res_tx, res_rx) = bounded::<ThumbResult>(MAX_INFLIGHT);
-        let generation = Arc::new(AtomicU64::new(1));
 
         // Keep Shell calls isolated from the fast image/3D workers. Both pools
         // check the disk cache before opening the full image or invoking COM.
@@ -267,13 +267,12 @@ impl ThumbnailCache {
             for worker_idx in 0..threads {
                 let rx = rx.clone();
                 let tx = res_tx.clone();
-                let gen_ref = Arc::clone(&generation);
                 let cache = disk.clone();
                 let _ = thread::Builder::new()
                     .name(format!("velo-thumb-{pool}-{worker_idx}"))
                     .spawn(move || {
                         while let Ok(req) = rx.recv() {
-                            if req.generation != gen_ref.load(Ordering::Relaxed) {
+                            if req.ticket.strong_count() == 0 {
                                 continue;
                             }
                             let pixels = cache.resolve(&req.key, req.disk_ticket, || {
@@ -283,20 +282,20 @@ impl ThumbnailCache {
                                     decode_thumbnail_rgba(&req.key.path)
                                 }
                             });
-                            if req.generation != gen_ref.load(Ordering::Relaxed) {
+                            if req.ticket.strong_count() == 0 {
                                 continue;
                             }
                             let out = match pixels {
                                 Some((width, height, rgba)) => ThumbResult::Ready {
                                     key: req.key,
-                                    generation: req.generation,
+                                    ticket: req.ticket,
                                     width,
                                     height,
                                     rgba,
                                 },
                                 None => ThumbResult::Failed {
                                     key: req.key,
-                                    generation: req.generation,
+                                    ticket: req.ticket,
                                 },
                             };
                             if tx.send(out).is_err() {
@@ -311,10 +310,9 @@ impl ThumbnailCache {
         Self {
             disk,
             textures: HashMap::new(),
-            pending: HashSet::new(),
+            pending: HashMap::new(),
             failed: HashSet::new(),
             use_clock: 0,
-            generation,
             fast_tx,
             media_tx,
             res_rx,
@@ -336,29 +334,44 @@ impl ThumbnailCache {
     /// A watcher or explicit refresh can report a same-size change with a
     /// preserved timestamp. Drop memory-only results for that directory too.
     pub fn invalidate_dir(&mut self, dir: &Path) {
+        self.invalidate_matching(dir, |_| true);
+    }
+
+    pub fn invalidate_changes(&mut self, dir: &Path, names: Option<&HashSet<OsString>>) {
+        let Some(names) = names else {
+            return self.invalidate_dir(dir);
+        };
+        if names.is_empty() {
+            return;
+        }
+        // Keep names that cannot be converted to UTF-8 distinct.
+        let fold = |name: &OsStr| match name.to_str() {
+            Some(s) => OsString::from(s.to_lowercase()),
+            None => name.to_ascii_lowercase(),
+        };
+        let changed: HashSet<_> = names.iter().map(|n| fold(n)).collect();
+        self.invalidate_matching(dir, |name| changed.contains(&fold(name)));
+    }
+
+    fn invalidate_matching(&mut self, dir: &Path, changed: impl Fn(&OsStr) -> bool) {
         let matches = |key: &ThumbKey| {
-            key.path.parent().is_some_and(|p| {
-                p == dir
-                    || p.to_string_lossy()
-                        .eq_ignore_ascii_case(&dir.to_string_lossy())
-            })
+            key.path
+                .parent()
+                .is_some_and(|p| p == dir || p.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
+                && key.path.file_name().is_some_and(&changed)
         };
         self.textures.retain(|key, _| !matches(key));
         self.failed.retain(|key| !matches(key));
-        if self.pending.iter().any(matches) {
-            self.bump_generation();
-        }
+        self.pending.retain(|key, _| !matches(key));
     }
 
     /// Cancels stale queued thumbnail requests when changing directory.
     pub fn bump_generation(&mut self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
         self.pending.clear();
     }
 
     /// Uploads a bounded number of decoded thumbnails into GPU textures each frame.
     pub fn poll_ready(&mut self, ctx: &egui::Context) {
-        let cur_gen = self.generation.load(Ordering::Relaxed);
         let mut uploads = 0usize;
         while uploads < MAX_UPLOADS_PER_FRAME {
             let Ok(msg) = self.res_rx.try_recv() else {
@@ -367,12 +380,12 @@ impl ThumbnailCache {
             match msg {
                 ThumbResult::Ready {
                     key,
-                    generation,
+                    ticket,
                     width,
                     height,
                     rgba,
                 } => {
-                    if generation != cur_gen {
+                    if ticket.strong_count() == 0 {
                         continue;
                     }
                     self.pending.remove(&key);
@@ -407,8 +420,8 @@ impl ThumbnailCache {
                     );
                     uploads += 1;
                 }
-                ThumbResult::Failed { key, generation } => {
-                    if generation == cur_gen {
+                ThumbResult::Failed { key, ticket } => {
+                    if ticket.strong_count() != 0 {
                         self.pending.remove(&key);
                         if self.failed.len() >= MAX_FAILED_KEYS {
                             self.failed.clear();
@@ -462,11 +475,12 @@ impl ThumbnailCache {
             return ThumbState::Unavailable;
         }
 
-        if !self.pending.contains(&key) && self.pending.len() < MAX_INFLIGHT {
+        if !self.pending.contains_key(&key) && self.pending.len() < MAX_INFLIGHT {
+            let ticket = Arc::new(());
             let req = ThumbRequest {
                 key: key.clone(),
                 disk_ticket: self.disk.ticket(),
-                generation: self.generation.load(Ordering::Relaxed),
+                ticket: Arc::downgrade(&ticket),
                 ctx: ctx.clone(),
             };
             let tx = if use_media_pool {
@@ -475,7 +489,7 @@ impl ThumbnailCache {
                 &self.fast_tx
             };
             if tx.try_send(req).is_ok() {
-                self.pending.insert(key);
+                self.pending.insert(key, ticket);
             } else {
                 // Old requests can still occupy a bounded queue after navigation.
                 ctx.request_repaint_after(std::time::Duration::from_millis(25));
@@ -508,6 +522,117 @@ mod tests {
     use image::{ImageBuffer, Rgba};
     use std::os::windows::fs::MetadataExt;
     use std::time::{Duration, Instant, SystemTime};
+
+    // Drive the result queue directly so that late delivery is deterministic.
+    fn test_cache() -> (ThumbnailCache, Receiver<ThumbRequest>, Sender<ThumbResult>) {
+        let (tx, requests) = bounded(MAX_INFLIGHT);
+        let (results, res_rx) = bounded(MAX_INFLIGHT);
+        let cache = ThumbnailCache {
+            disk: DiskCache::at(None, false),
+            textures: HashMap::new(),
+            pending: HashMap::new(),
+            failed: HashSet::new(),
+            use_clock: 0,
+            fast_tx: tx.clone(),
+            media_tx: tx,
+            res_rx,
+        };
+        (cache, requests, results)
+    }
+
+    fn ready(req: ThumbRequest, width: usize) -> ThumbResult {
+        ThumbResult::Ready {
+            key: req.key,
+            ticket: req.ticket,
+            width,
+            height: 1,
+            rgba: vec![255; 4 * width],
+        }
+    }
+
+    #[test]
+    fn named_changes_only_evict_immediate_matching_thumbnails() {
+        let (mut cache, requests, results) = test_cache();
+        let ctx = egui::Context::default();
+        let dir = Path::new(r"C:\Photos");
+        let [changed, keep, nested, elsewhere] = [
+            dir.join("Été.bmp"),
+            dir.join("keep.bmp"),
+            dir.join(r"more\Été.bmp"),
+            PathBuf::from(r"D:\Photos\Été.bmp"),
+        ]
+        .map(|path| {
+            cache.get_or_request(&path, "bmp", 123, 16, &ctx);
+            let request = requests.try_recv().unwrap();
+            let key = request.key.clone();
+            results.send(ready(request, 1)).unwrap();
+            key
+        });
+        cache.poll_ready(&ctx);
+        let id = cache.textures[&keep].texture.id();
+        let broken = ThumbKey {
+            path: dir.join("broken.bmp"),
+            ..changed.clone()
+        };
+        let unrelated = ThumbKey {
+            path: dir.join("other.bmp"),
+            ..changed.clone()
+        };
+        cache.failed.extend([broken.clone(), unrelated.clone()]);
+        cache.invalidate_changes(dir, Some(&HashSet::new()));
+        assert_eq!(cache.textures.len(), 4);
+        let names = HashSet::from([OsString::from("ÉTÉ.BMP"), OsString::from("broken.bmp")]);
+        cache.invalidate_changes(Path::new(r"c:\photos"), Some(&names));
+        assert!(!cache.textures.contains_key(&changed));
+        assert_eq!(cache.textures[&keep].texture.id(), id);
+        assert!(!cache.failed.contains(&broken));
+        assert!(cache.failed.contains(&unrelated));
+        cache.invalidate_changes(dir, None);
+        assert!(!cache.textures.contains_key(&keep));
+        assert!(cache.failed.is_empty());
+        assert!(cache.textures.contains_key(&nested));
+        assert!(cache.textures.contains_key(&elsewhere));
+    }
+
+    #[test]
+    fn late_decode_cannot_replace_an_identical_key_or_cancel_a_neighbor() {
+        let (mut cache, requests, results) = test_cache();
+        let ctx = egui::Context::default();
+        let dir = Path::new(r"C:\Photos");
+        let names = HashSet::from([OsString::from("edited.bmp")]);
+        let request = |cache: &mut ThumbnailCache, name: &str| {
+            assert!(matches!(
+                cache.get_or_request(&dir.join(name), "bmp", 123, 16, &ctx),
+                ThumbState::Loading
+            ));
+            requests.try_recv().unwrap()
+        };
+        let neighbor = request(&mut cache, "keep.bmp");
+        let old = request(&mut cache, "edited.bmp");
+        cache.invalidate_changes(dir, Some(&names));
+        let failed = request(&mut cache, "edited.bmp");
+        cache.invalidate_changes(dir, Some(&names));
+        let fresh = request(&mut cache, "edited.bmp");
+        let key = fresh.key.clone();
+        let other = neighbor.key.clone();
+        assert_eq!(old.key, key);
+        results
+            .send(ThumbResult::Failed {
+                key: failed.key,
+                ticket: failed.ticket,
+            })
+            .unwrap();
+        cache.poll_ready(&ctx);
+        assert!(cache.failed.is_empty());
+        assert_eq!(cache.pending.len(), 2);
+        results.send(ready(fresh, 2)).unwrap();
+        results.send(ready(old, 1)).unwrap();
+        results.send(ready(neighbor, 3)).unwrap();
+        cache.poll_ready(&ctx);
+        assert_eq!(cache.textures[&key].size, [2, 1]);
+        assert_eq!(cache.textures[&other].size, [3, 1]);
+        assert!(cache.pending.is_empty());
+    }
 
     fn worker_round(
         cache: &mut ThumbnailCache,

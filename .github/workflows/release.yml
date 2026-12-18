@@ -78,11 +78,12 @@ jobs:
           $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$ws=/velo --remap-path-prefix=$cargoHome=/cargo"
           cargo build --release --locked --target x86_64-pc-windows-msvc
 
-      - name: Stage release artifacts & SHA256SUMS.txt
+      - name: Stage portable executable, changelog and SHA256SUMS.txt
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release_assets | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\velo.exe release_assets\velo.exe -Force
+          Copy-Item CHANGELOG.md release_assets\CHANGELOG.md -Force
           $hash = (Get-FileHash release_assets\velo.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  velo.exe" | Set-Content -Path release_assets\SHA256SUMS.txt -Encoding ascii
           Get-Content release_assets\SHA256SUMS.txt
@@ -109,15 +110,31 @@ jobs:
         run: |
           $tag = $env:RELEASE_TAG
           $shaLine = (Get-Content release_assets\SHA256SUMS.txt -Raw).Trim()
+          $source = "https://github.com/$env:GITHUB_REPOSITORY/blob/$tag"
+          # Include this tag's entry in each language. Keep the full history as a download.
+          $reading = $false
+          $changes = foreach ($line in Get-Content release_assets\CHANGELOG.md -Encoding utf8) {
+            if ($line.StartsWith('## ')) { $language = $line.Substring(3) }
+            if ($line.StartsWith('### ')) {
+              $reading = $line.StartsWith("### [$tag] ")
+              if ($reading) { "### $language" }
+              continue
+            }
+            if ($line -eq '---' -or $line.StartsWith('## ')) { $reading = $false }
+            if ($reading) { $line.Replace('](README.md', "]($source/README.md") }
+          }
+          if (!$changes) { throw "Missing CHANGELOG.md entry for $tag" }
           $fence = '```'
           $lines = @(
             "## Velo $tag — Standalone Portable Windows File Manager",
             "",
-            "Built directly from public source on GitHub Actions (windows-latest, static CRT, zero external DLLs).",
+            "[Download velo.exe · 下載 velo.exe](https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/velo.exe) · [Full version history · 完整版本紀錄]($source/CHANGELOG.md)",
+            "",
+            ($changes -join "`n").TrimEnd(),
             "",
             "### Verify Download",
             "${fence}powershell",
-            "gh attestation verify velo.exe --owner dddream",
+            "gh attestation verify velo.exe --repo $env:GITHUB_REPOSITORY --source-ref refs/tags/$tag",
             "Get-FileHash velo.exe -Algorithm SHA256",
             "$fence",
             "",
@@ -130,4 +147,4 @@ jobs:
           # Create only. A rerun must never delete or replace published files.
           $extra = @()
           if ($tag.Contains('-')) { $extra += '--prerelease' }
-          gh release create $tag release_assets\velo.exe release_assets\SHA256SUMS.txt --verify-tag --repo $env:GITHUB_REPOSITORY --title "Velo $tag" --notes-file release_notes.md @extra
+          gh release create $tag release_assets\velo.exe release_assets\SHA256SUMS.txt release_assets\CHANGELOG.md --verify-tag --repo $env:GITHUB_REPOSITORY --title "Velo $tag" --notes-file release_notes.md @extra

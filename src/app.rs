@@ -6,6 +6,8 @@ use crate::fs::dir_cache::DirCache;
 use crate::fs::dir_size::DirSizeCache;
 mod keyboard;
 mod navigation;
+#[cfg(test)]
+mod refresh_tests;
 mod tabs;
 use crate::fs::media_convert::convert_and_resize_image;
 use crate::fs::ops::{FileOpsEngine, OpKind};
@@ -124,7 +126,7 @@ pub struct VeloApp {
     bitlocker_watching: Arc<Mutex<HashSet<String>>>,
     last_watch_refresh: Option<Instant>,
     last_drive_refresh: Option<Instant>,
-    pending_watch_dirs: Vec<PathBuf>,
+    pending_watch_dirs: Vec<WatchEvent>,
     dir_cache: DirCache,
     dir_sizes: DirSizeCache,
     thumbnails: ThumbnailCache,
@@ -379,7 +381,7 @@ impl VeloApp {
         let missing_dirs: Vec<PathBuf> = self
             .pane(pane)
             .active()
-            .entries
+            .entries_for_view()
             .iter()
             .filter(|e| e.is_dir && !e.is_symlink)
             .filter(|e| self.dir_sizes.get(&e.path).is_none())
@@ -483,8 +485,12 @@ impl VeloApp {
             && self.config.dual_pane
             && !self.navigation.is_pending(PaneId::Left)
             && !self.navigation.is_pending(PaneId::Right)
-            && !self.pending_watch_dirs.contains(&left.current_dir)
-            && !self.pending_watch_dirs.contains(&right.current_dir)
+            && left.refresh.is_none()
+            && right.refresh.is_none()
+            && !self
+                .pending_watch_dirs
+                .iter()
+                .any(|e| e.dir == left.current_dir || e.dir == right.current_dir)
             && self.diff_scans.is_some()
             && self.diff_scans == DiffScans::completed(left, right)
     }
@@ -497,8 +503,8 @@ impl VeloApp {
         };
         if self.diff_scans.is_some() {
             self.diff_result = compute_dual_diff(
-                &self.left_pane.active().entries,
-                &self.right_pane.active().entries,
+                self.left_pane.active().entries_for_view(),
+                self.right_pane.active().entries_for_view(),
                 self.config.show_hidden,
             );
         } else {
@@ -541,9 +547,10 @@ impl VeloApp {
         }
         tab.view_gen += 1;
 
-        if tab.entries.len() <= OFF_THREAD_THRESHOLD {
+        let entries = Arc::clone(tab.entries_for_view());
+        if entries.len() <= OFF_THREAD_THRESHOLD {
             if let Some(indices) = compute_visible_indices(
-                &tab.entries,
+                &entries,
                 tab.sort,
                 &tab.filter_query,
                 show_hidden,
@@ -561,7 +568,7 @@ impl VeloApp {
                 pane_id,
                 tab.id,
                 tab.view_gen,
-                Arc::clone(&tab.entries),
+                entries,
                 tab.sort,
                 tab.filter_query.clone(),
                 show_hidden,
@@ -598,7 +605,6 @@ impl VeloApp {
                 self.rebuild_active_view(pane_id.other(), ctx);
             }
         }
-        let tx = self.scan_tx.clone();
         let cur_dir = self.pane(pane_id).active().current_dir.clone();
         // Revalidate same-size, timestamp-preserving edits made while away.
         self.thumbnails.invalidate_dir(&cur_dir);
@@ -612,13 +618,10 @@ impl VeloApp {
         let had_cache = cached_entries.is_some();
         {
             let tab = self.pane_mut(pane_id).active_mut();
-            if let Some(prev) = tab.scan_cancel.take() {
-                prev.store(true, Ordering::SeqCst);
-            }
+            tab.refresh = None;
             if let Some(prev_v) = tab.view_cancel.take() {
                 prev_v.store(true, Ordering::SeqCst);
             }
-            tab.scan_gen += 1;
             tab.view_gen += 1;
             tab.git_branch = None;
             tab.error = None;
@@ -637,19 +640,8 @@ impl VeloApp {
                 tab.entries = Arc::new(Vec::new());
                 tab.from_cache = false;
             }
-
-            let cancel = Arc::new(AtomicBool::new(false));
-            tab.scan_cancel = Some(Arc::clone(&cancel));
-            spawn_dir_scan(
-                pane_id,
-                tab.id,
-                tab.scan_gen,
-                cur_dir.clone(),
-                cancel,
-                tx,
-                ctx.clone(),
-            );
         }
+        self.start_scan(pane_id, ctx);
 
         if had_cache {
             if self.whale_mode && pane_id == self.config.active_pane {
@@ -659,6 +651,63 @@ impl VeloApp {
             }
         }
         self.sync_watcher(pane_id, cur_dir, ctx);
+    }
+
+    /// Coalesce notifications while a previous scan, sort or interactive edit
+    /// is still in progress. Never restart a busy scan on a continuous writer.
+    fn refresh_watched(&mut self, event: WatchEvent, ctx: &egui::Context) -> bool {
+        let panes = [PaneId::Left, PaneId::Right].map(|pane| {
+            let active = self.pane(pane).active();
+            ((pane == PaneId::Left || self.config.dual_pane) && active.current_dir == event.dir)
+                .then_some(pane)
+        });
+        if panes
+            .iter()
+            .flatten()
+            .any(|&pane| !self.pane(pane).active().can_refresh())
+        {
+            self.pending_watch_dirs.push(event);
+            return false;
+        }
+        self.dir_cache.invalidate(&event.dir);
+        self.search_panel.mark_changed(&event.dir);
+        self.thumbnails
+            .invalidate_changes(&event.dir, event.changed_names.as_ref());
+        let mut scanned = false;
+        for pane in panes.into_iter().flatten() {
+            scanned = true;
+            let tab = self.pane_mut(pane).active_mut();
+            if tab.error.is_some() || tab.bitlocker_locked_root.is_some() {
+                self.trigger_scan_active_tab(pane, false, ctx);
+            } else {
+                // Keep the last successful view (including its Git badge and
+                // timings). scan_gen still disables sync and rejects stale data.
+                tab.begin_refresh();
+                self.start_scan(pane, ctx);
+                self.sync_watcher(pane, event.dir.clone(), ctx);
+            }
+        }
+        scanned
+    }
+
+    fn start_scan(&mut self, pane: PaneId, ctx: &egui::Context) {
+        let tx = self.scan_tx.clone();
+        let tab = self.pane_mut(pane).active_mut();
+        if let Some(prev) = tab.scan_cancel.take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+        tab.scan_gen += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        tab.scan_cancel = Some(Arc::clone(&cancel));
+        spawn_dir_scan(
+            pane,
+            tab.id,
+            tab.scan_gen,
+            tab.current_dir.clone(),
+            cancel,
+            tx,
+            ctx.clone(),
+        );
     }
 
     fn refresh_matching_panes(&mut self, dirs: &[PathBuf], ctx: &egui::Context) {
@@ -779,9 +828,6 @@ impl VeloApp {
         let mut whale_scan_finished_pane: Option<PaneId> = None;
         let mut diff_dirty = false;
 
-        // Track first batch per scan_gen so a cached view cleanly swaps in fresh entries
-        let mut fresh_started: HashSet<(PaneId, u64, u64)> = HashSet::new();
-
         while let Ok(ev) = self.scan_rx.try_recv() {
             match ev {
                 ScanEvent::GitBranch {
@@ -815,7 +861,10 @@ impl VeloApp {
                         .iter_mut()
                         .find(|t| t.id == tab_id && t.scan_gen == gen)
                     {
-                        if tab.from_cache && fresh_started.insert((pane, tab_id, gen)) {
+                        if tab.push_refresh_batch(&mut entries) {
+                            continue;
+                        }
+                        if tab.from_cache {
                             tab.entries = Arc::new(entries);
                             tab.visible_indices.clear();
                             tab.from_cache = false;
@@ -850,18 +899,19 @@ impl VeloApp {
                         .iter_mut()
                         .find(|t| t.id == tab_id && t.scan_gen == gen)
                     {
-                        if tab.from_cache && !fresh_started.contains(&(pane, tab_id, gen)) {
+                        if tab.from_cache {
                             // Fresh scan returned 0 items (directory became empty)
                             tab.entries = Arc::new(Vec::new());
                             tab.visible_indices.clear();
                             tab.from_cache = false;
                         }
                         tab.finish_scan();
-                        tab.last_scan_ms = elapsed_ms;
-                        // Store fresh scan into LRU DirCache for 0ms Back/Forward instant reopen
-                        if tab.entries.len() <= 20_000 {
-                            self.dir_cache
-                                .put(&tab.current_dir, Arc::clone(&tab.entries));
+                        if tab.refresh.is_none() {
+                            tab.last_scan_ms = elapsed_ms;
+                        }
+                        let fresh = tab.entries_for_view();
+                        if fresh.len() <= 20_000 {
+                            self.dir_cache.put(&tab.current_dir, Arc::clone(fresh));
                         }
                         if active_tab_id == tab_id {
                             let idx = if pane == PaneId::Left { 0 } else { 1 };
@@ -890,6 +940,7 @@ impl VeloApp {
                         .find(|t| t.id == tab_id && t.scan_gen == gen)
                     {
                         tab.is_loading = false;
+                        tab.refresh = None;
                         tab.error = None;
                         tab.bitlocker_locked_root = Some(drive_root.clone());
                         if let Some(cancel) = tab.view_cancel.take() {
@@ -928,6 +979,7 @@ impl VeloApp {
                         .find(|t| t.id == tab_id && t.scan_gen == gen)
                     {
                         tab.is_loading = false;
+                        tab.refresh = None;
                         tab.error = Some(message);
                         // A partial listing is unsafe for keyboard actions or synchronization.
                         if let Some(cancel) = tab.view_cancel.take() {
@@ -1083,8 +1135,10 @@ impl VeloApp {
 
         let mut immediate_refresh_dirs: Vec<PathBuf> = Vec::new();
         while let Ok(we) = self.watch_rx.try_recv() {
-            if !self.pending_watch_dirs.iter().any(|d| d == &we.dir) {
-                self.pending_watch_dirs.push(we.dir);
+            if let Some(pending) = self.pending_watch_dirs.iter_mut().find(|e| e.dir == we.dir) {
+                pending.merge(we);
+            } else {
+                self.pending_watch_dirs.push(we);
             }
         }
 
@@ -1114,7 +1168,9 @@ impl VeloApp {
             }
         }
 
-        // Throttle watcher-driven rescans (especially during bulk delete/copy storms) so UI stays 144 FPS
+        let mut watch_refreshed = false;
+        // Keep the throttle for bulk file operations. A completed operation
+        // already schedules a full scan, so it supersedes any matching notice.
         if !self.pending_watch_dirs.is_empty() {
             let min_gap = if self.ops.has_active_ops() {
                 Duration::from_millis(900)
@@ -1127,18 +1183,21 @@ impl VeloApp {
                     .is_none_or(|t| t.elapsed() >= min_gap)
             {
                 self.last_watch_refresh = Some(Instant::now());
-                for d in self.pending_watch_dirs.drain(..) {
-                    if !immediate_refresh_dirs.iter().any(|x| x == &d) {
-                        immediate_refresh_dirs.push(d);
+                for event in std::mem::take(&mut self.pending_watch_dirs) {
+                    if !immediate_refresh_dirs.contains(&event.dir) {
+                        watch_refreshed |= self.refresh_watched(event, ctx);
                     }
                 }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+            if !self.pending_watch_dirs.is_empty() {
+                ctx.request_repaint_after(min_gap);
             }
         }
 
         if !immediate_refresh_dirs.is_empty() {
             self.refresh_matching_panes(&immediate_refresh_dirs, ctx);
+        }
+        if watch_refreshed || !immediate_refresh_dirs.is_empty() {
             if had_op_completion && !self.shelf.items.is_empty() {
                 self.shelf.retain_existing();
             }
@@ -1403,10 +1462,6 @@ impl VeloApp {
                 }
                 AppAction::SetDefaultViewMode(mode) => {
                     self.config.view_mode = mode;
-                    self.config_dirty = true;
-                }
-                AppAction::SetClassicShortcuts(classic) => {
-                    self.config.classic_shortcuts = classic;
                     self.config_dirty = true;
                 }
                 AppAction::SetViewMode(mode) => {
@@ -1791,15 +1846,6 @@ impl VeloApp {
                     Err(e) => self.set_toast(e, true),
                 },
                 AppAction::ToggleShelf => self.shelf.open = !self.shelf.open,
-                AppAction::ShelfShortcut(pane) => {
-                    if self.config.classic_shortcuts
-                        && !self.pane(pane).active().selected.is_empty()
-                    {
-                        self.add_to_shelf(self.pane(pane).active().selected_paths_ordered());
-                    } else {
-                        self.shelf.open = !self.shelf.open;
-                    }
-                }
                 AppAction::AddToShelf(paths) => self.add_to_shelf(paths),
                 AppAction::ShelfCopyTo(pane) => {
                     if !self.shelf.items.is_empty() {
@@ -2483,7 +2529,6 @@ impl eframe::App for VeloApp {
             .iter()
             .any(|a| matches!(a, AppAction::SwitchTab { .. } | AppAction::FocusPane(_)))
             && ctx.input(|i| i.key_pressed(egui::Key::Tab));
-        let classic = self.config.classic_shortcuts;
 
         let screen_rect = ctx.screen_rect();
         if screen_rect.width().is_finite()
@@ -2564,7 +2609,6 @@ impl eframe::App for VeloApp {
                     &mut self.toolbar,
                     tab_info,
                     show_alt_hints,
-                    classic,
                     &mut actions,
                 );
             });
@@ -2621,7 +2665,6 @@ impl eframe::App for VeloApp {
                     tag_counts,
                     &mut self.drag,
                     show_alt_hints,
-                    classic,
                     &mut actions,
                 );
             });
@@ -2895,7 +2938,6 @@ impl eframe::App for VeloApp {
             &self.drives,
             [&self.left_pane, &self.right_pane],
             self.previous_workspace.is_some(),
-            classic,
             self.config.language,
             undo_label.as_deref(),
             redo_label.as_deref(),
@@ -2938,7 +2980,6 @@ impl eframe::App for VeloApp {
             self.config.language,
             self.config.theme,
             self.config.view_mode,
-            classic,
             self.config.thumbnail_disk_cache,
             &self.thumbnails,
             self.config.show_hidden,
@@ -2953,14 +2994,7 @@ impl eframe::App for VeloApp {
         );
 
         self.show_tag_modal(ctx, &pal, t, &mut actions);
-        show_hotkey_overlay(
-            ctx,
-            &pal,
-            t,
-            &mut self.hotkey_overlay,
-            classic,
-            self.config.language,
-        );
+        show_hotkey_overlay(ctx, &pal, t, &mut self.hotkey_overlay, self.config.language);
         if let Some(terminal) = &mut self.terminal {
             if terminal.show(ctx, t, &mut actions) {
                 self.terminal = None;

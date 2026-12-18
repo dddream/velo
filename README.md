@@ -1,13 +1,14 @@
 # Velo — Ultra-Fast Single-File Portable Windows File Manager
 
 <p align="center">
-  <strong>A portable Windows file manager built with Rust and egui. Run Velo from a single <code>.exe</code>. Some optional tools require separate software.</strong>
+  <strong>A portable Windows file manager built with Rust and egui. Run <code>velo.exe</code> directly. Some optional tools require separate software.</strong>
 </p>
 
 <p align="center">
   <a href="#english"><strong>English</strong></a> ·
   <a href="#繁體中文"><strong>繁體中文</strong></a> ·
-  <a href="CHANGELOG.md"><strong>Changelog / 版本紀錄</strong></a>
+  <a href="https://github.com/dddream/velo/releases/download/v0.7.1/velo.exe"><strong>velo.exe · v0.7.1 · Windows x64</strong></a> ·
+  <a href="CHANGELOG.md"><strong>Full version history / 完整版本紀錄</strong></a>
 </p>
 
 ---
@@ -16,7 +17,9 @@
 
 ## English
 
-[Keyboard shortcuts in Velo 0.7.0](#keyboard-shortcuts) · [Changes for 2026-12-17](CHANGELOG.md#english)
+[Download and verify](#download-and-verification) · [Keyboard shortcuts](#keyboard-shortcuts) · [Full version history](CHANGELOG.md#english)
+
+**Velo v0.7.1** keeps the file list visible while folders refresh. Press `F1` or `?` for a one-page guide to the shortcuts.
 
 ### Why Velo?
 
@@ -84,63 +87,46 @@ Press `Alt+N` to open **Network & servers**.
 #### Appearance & Localization
 - **6 Curated Themes**: Velo Dark, Catppuccin Mocha, Tokyo Night, Nord, One Dark, and Clean Light (synced with native Windows dark/light title bar).
 - **4 Live Languages (`Ctrl+,`)**: English, 繁體中文, 简体中文, and 日本語.
-- **Keyboard help** — Press `F1` or `?` to see the shortcuts for your current layout.
 
 ### Keyboard Shortcuts
 
-New installations use **Simple**. If you keep your `velo.toml` when upgrading from 0.6, Velo selects **Classic**. To switch, press `Ctrl+,` and choose a layout under **System Integration**.
+Press `F1` or `?` (`Shift+/`) for a one-page guide. Press `Ctrl+K` to search by command name or shortcut.
 
-- Hold `Alt` for **0.5 seconds** to see the key hints. Keep holding `Alt` and press a shown key, such as `W` for workspaces. Release `Alt` to hide them.
-- Press `F1` or `?` for the shortcut guide. Press `Ctrl+K` to find a command by name, such as **Add to Shelf** or **PowerShell**.
-
-#### Simple and Classic
-
-Classic keeps all 0.6 shortcuts and adds the new ones. In Classic, `Alt+T` opens PowerShell directly and `Alt+S` uses the current selection.
-
-| Task | Simple | Classic |
-| --- | --- | --- |
-| Find an open tab | `Alt+A` | `Alt+A` or `Ctrl+Shift+A` |
-| Save or restore a workspace | `Alt+W` | `Alt+W` or `Ctrl+Shift+S` |
-| Open network drives and servers | `Alt+N` | `Alt+N` or `Ctrl+Shift+R` |
-| Switch between panes | `Tab` | `Tab` or `F6` |
-| Switch drives | `Alt+D` | `Alt+D` or `Alt+F1` |
-| Create a file | `Ctrl+N` | `Ctrl+N` or `Ctrl+Alt+N` |
-| Search for duplicate files | `Ctrl+F` → duplicate files | Same, or `Ctrl+Shift+F` |
-| Open the disk usage treemap | `Alt+M` | `Alt+M` or `Ctrl+Shift+M` |
-| View a list sorted by size | `Alt+M` → size list | Same |
-| Toggle size analysis in the main pane | `Ctrl+K` → Whale | Also `Ctrl+Shift+W` |
-| Open PowerShell | `Alt+T` → PowerShell | `Alt+T` or `` Ctrl+` `` |
-| Open Command Prompt | `Alt+T` → CMD | `Alt+Shift+T` or `` Ctrl+Shift+` `` |
-| Show or hide the shelf | `Alt+S` | `Alt+S` with no selection |
-| Add selected files to the shelf | Right-click → **Add to Shelf** | Same, or `Alt+S` with a selection |
-| Open the command palette | `Ctrl+K` | `Ctrl+K` or `Ctrl+Shift+P` |
-| Redo | `Ctrl+Y` | `Ctrl+Y` or `Ctrl+Shift+Z` |
-
-#### Shared shortcuts
+**Hold `Alt` for half a second** to see hints. Keep holding it and press a letter. For example, press `N` for network drives. Release `Alt` to hide the hints.
 
 | Shortcut | Action |
 | --- | --- |
+| `Alt+D` | Switch drives |
+| `Alt+N` | Open network drives and servers |
+| `Alt+M` | View disk usage as a treemap or a list sorted by size |
+| `Alt+W` | Save or open a workspace |
+| `Alt+A` | Find an open tab |
+| `Alt+T` | Choose PowerShell or CMD in the current folder |
+| `Alt+S` | Show or hide the shelf. To add files, right-click them and choose **Add to Shelf**. |
+| `Alt+I` | Show or hide the file inspector |
 | `Alt+←` / `Alt+→` / `Alt+↑` | Go back, forward or up one folder |
-| `Enter` / `Backspace` | Open the selected item / go up one folder when the filter is empty |
-| `Ctrl+L` | Edit the path. Use `Tab` to complete a folder name. |
+| `Ctrl+L` | Edit the path. Use `Tab` or `Shift+Tab` to cycle through folder names. |
 | `Ctrl+P` | Find a favorite or frequently visited folder |
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | Open, close or reopen a tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Go to the next or previous tab |
-| `Alt+1` to `Alt+4` | Go to one of the first four tabs |
-| `F3` | Toggle dual panes |
-| `Ctrl+D` | Compare both folders |
+| `Alt+1` to `Alt+4` | Jump to one of the first four tabs |
+| `F3` / `Tab` | Toggle dual panes / switch between panes |
+| `Ctrl+D` | Compare the two folders |
 | `Ctrl+1` to `Ctrl+5` or `Ctrl+Wheel` | Switch between Details, Compact List, Medium Thumbnails, Large Thumbnails and Photos |
-| `Ctrl+H` / `Alt+I` | Toggle hidden files / the inspector |
+| `Ctrl+H` | Show or hide hidden files |
 | `F5` | Refresh the current folder and drives |
-| `Space` | Preview a file or browse a supported archive |
+| `Ctrl+,` | Open settings |
 | Type in the file list / `Esc` | Filter this folder / clear the filter |
-| `Ctrl+F` | Search this folder and its subfolders. Inside a ZIP, filter the current folder. |
-| `Ctrl+A` | Select all visible items |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy, cut or paste files |
-| `Ctrl+Shift+N` / `F2` | Create a folder / rename the selection |
-| `Delete` / `Shift+Delete` | Move to the Recycle Bin / request confirmation for permanent deletion |
-| `Ctrl+Z` | Undo |
+| `Ctrl+F` | Search this folder and its subfolders or select **Duplicate File Finder**. Inside a ZIP, filter the current folder. |
+| `Enter` / `Backspace` | Open the selected item / go up one folder when the filter is empty |
+| `Space` | Preview a file or browse a supported archive |
 | `Alt+Enter` | Show Windows properties |
+| `Ctrl+N` / `Ctrl+Shift+N` | Create a file / create a folder |
+| `F2` | Rename the selection |
+| `Ctrl+A` / `Shift+↑` or `Shift+↓` | Select all visible items / extend the selection |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy, cut or paste |
+| `Delete` / `Shift+Delete` | Move to the Recycle Bin / ask for confirmation before permanent deletion |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
 
 ### Opening another window
 
@@ -157,14 +143,16 @@ Each window saves its own changes. If two windows change the same setting, named
 - Duplicate cleanup keeps at least one file per group. Velo checks SHA-256 again before recycling the selected copies.
 - WebP export requires FFmpeg with libwebp. AVIF requires the AVIF muxer and libaom-av1 with still-picture support.
 
-### Download & Verification
+### Download and Verification
 
-Grab the standalone portable `velo.exe` from the [GitHub Releases](https://github.com/dddream/velo/releases) page — double-click and run, no installation required.
+Download [velo.exe](https://github.com/dddream/velo/releases/download/v0.7.1/velo.exe) and [SHA256SUMS.txt](https://github.com/dddream/velo/releases/download/v0.7.1/SHA256SUMS.txt) from the [v0.7.1 release](https://github.com/dddream/velo/releases/tag/v0.7.1). Velo runs on Windows x64 without installation.
 
-Official CI releases include `SHA256SUMS.txt` and a cryptographic GitHub Build Provenance Attestation (see [SECURITY.md](SECURITY.md)):
+The release also includes [CHANGELOG.md](https://github.com/dddream/velo/releases/download/v0.7.1/CHANGELOG.md) with the full English and Traditional Chinese history from v0.4.0 to v0.7.1.
+
+Run these commands in the download folder to verify the GitHub build and calculate the file hash. Compare the hash with `SHA256SUMS.txt`. See [SECURITY.md](SECURITY.md) for details.
 
 ```powershell
-gh attestation verify velo.exe --owner dddream
+gh attestation verify velo.exe --repo dddream/velo --source-ref refs/tags/v0.7.1
 Get-FileHash velo.exe -Algorithm SHA256
 ```
 
@@ -235,7 +223,9 @@ MIT License — see [LICENSE](LICENSE).
 
 ## 繁體中文
 
-[Velo 0.7.0 快捷鍵](#常用快捷鍵速查) · [2026-12-17 版本紀錄](CHANGELOG.md#繁體中文)
+[下載與驗證](#下載與驗證) · [常用快捷鍵速查](#常用快捷鍵速查) · [完整版本紀錄](CHANGELOG.md#繁體中文)
+
+**Velo v0.7.1** 會在更新資料夾時保留畫面上的檔案清單。按 `F1` 或 `?` 即可查看單頁快捷鍵速查表。
 
 ### 為什麼做 Velo？
 
@@ -303,66 +293,49 @@ Velo 預設使用即時搜尋。記憶體只保留一份索引，最多收錄 25
 - **批次重新命名**：支援正規表達式、尋找取代與流水號，含快取即時預覽、衝突偵測與兩階段無損安全交換。
 - **Windows 操作**。**BitLocker 加密 USB 偵測與一鍵原生解鎖**（`WM_DEVICECHANGE` 自動偵測插拔、免管理員權限、解鎖後自動開啟）、右鍵「開啟檔案方式…」、側邊欄 USB **安全退出裝置（Eject）**與磁碟內容、`Alt+Enter` 原生內容視窗、以系統管理員身分執行、在目前資料夾開啟 PowerShell 或 CMD、復原／重做（`Ctrl+Z`/`Y`）與 Git 分支顯示。
 
-#### 外觀、多語系與內建快捷鍵圖解
+#### 外觀與語言
 - **6 套精選主題**：Velo Dark、Catppuccin Mocha、Tokyo Night、Nord、One Dark、Clean Light（同步 Windows 原生深／淺色標題列）。
 - **4 國語言即時切換（`Ctrl+,`）**：繁體中文、English、简体中文、日本語。
-- **快捷鍵說明**。按 `F1` 或 `?` 查看目前配置的快捷鍵。
 
 ### 常用快捷鍵速查
 
-新安裝預設使用**精簡版**。從 0.6 升級時如沿用原有的 `velo.toml`，Velo 會保留**傳統版**。按 `Ctrl+,` 開啟設定，再到「系統整合」切換快捷鍵配置。
+按 `F1` 或 `?`（`Shift+/`）查看單頁速查表。按 `Ctrl+K` 可用指令名稱或快捷鍵搜尋功能。
 
-- 按住 `Alt` **0.5 秒**即可顯示按鍵提示。繼續按住 `Alt`，再按提示的按鍵。例如，按 `W` 可開啟工作區。放開 `Alt` 即可隱藏提示。
-- 按 `F1` 或 `?` 查看快捷鍵。按 `Ctrl+K` 開啟指令面板，按名稱搜尋指令，例如「加入暫存架」或「PowerShell」。
-
-#### 精簡版與傳統版
-
-傳統版保留 0.6 的所有快捷鍵，並加入新快捷鍵。在傳統版按 `Alt+T` 可直接開啟 PowerShell。`Alt+S` 的功能視乎有沒有選取項目。
-
-| 操作 | 精簡版 | 傳統版 |
-| --- | --- | --- |
-| 搜尋已開啟的分頁 | `Alt+A` | `Alt+A` 或 `Ctrl+Shift+A` |
-| 儲存或開啟工作區 | `Alt+W` | `Alt+W` 或 `Ctrl+Shift+S` |
-| 開啟網絡磁碟及伺服器 | `Alt+N` | `Alt+N` 或 `Ctrl+Shift+R` |
-| 切換左右窗格 | `Tab` | `Tab` 或 `F6` |
-| 切換磁碟機 | `Alt+D` | `Alt+D` 或 `Alt+F1` |
-| 新增檔案 | `Ctrl+N` | `Ctrl+N` 或 `Ctrl+Alt+N` |
-| 搜尋重複檔案 | `Ctrl+F` → 重複檔案 | 同左，或按 `Ctrl+Shift+F` |
-| 開啟磁碟空間樹狀圖 | `Alt+M` | `Alt+M` 或 `Ctrl+Shift+M` |
-| 按大小排列項目 | `Alt+M` → 大小清單 | 同左 |
-| 切換主窗格的空間分析模式 | `Ctrl+K` → Whale | 亦可按 `Ctrl+Shift+W` |
-| 開啟 PowerShell | `Alt+T` → PowerShell | `Alt+T` 或 `` Ctrl+` `` |
-| 開啟命令提示字元 | `Alt+T` → CMD | `Alt+Shift+T` 或 `` Ctrl+Shift+` `` |
-| 顯示或隱藏暫存架 | `Alt+S` | 沒有選取項目時按 `Alt+S` |
-| 把選取項目加入暫存架 | 按右鍵 →「加入暫存架」 | 同左，或選取項目後按 `Alt+S` |
-| 開啟指令面板 | `Ctrl+K` | `Ctrl+K` 或 `Ctrl+Shift+P` |
-| 重做 | `Ctrl+Y` | `Ctrl+Y` 或 `Ctrl+Shift+Z` |
-
-#### 兩個版本通用的快捷鍵
+**按住 `Alt` 半秒**即可顯示提示。繼續按住 `Alt`，再按提示的字母。例如，按 `N` 可開啟網絡磁碟。放開 `Alt` 即可隱藏提示。
 
 | 快捷鍵 | 操作 |
 | --- | --- |
+| `Alt+D` | 切換磁碟機 |
+| `Alt+N` | 開啟網絡磁碟及伺服器 |
+| `Alt+M` | 查看磁碟空間樹狀圖或按大小排列的清單 |
+| `Alt+W` | 儲存或開啟工作區 |
+| `Alt+A` | 搜尋已開啟的分頁 |
+| `Alt+T` | 選擇在目前資料夾開啟 PowerShell 或 CMD |
+| `Alt+S` | 顯示或隱藏暫存架。要加入檔案，請在檔案上按右鍵，再選「加入暫存架」。 |
+| `Alt+I` | 顯示或隱藏屬性檢視器 |
 | `Alt+←` / `Alt+→` / `Alt+↑` | 返回上一頁、前往下一頁或返回上層資料夾 |
-| `Enter` / `Backspace` | 開啟選取項目 / 沒有篩選條件時返回上層資料夾 |
-| `Ctrl+L` | 編輯路徑。按 `Tab` 可補全資料夾名稱。 |
+| `Ctrl+L` | 編輯路徑。按 `Tab` 或 `Shift+Tab` 可依次選取下一個或上一個資料夾名稱。 |
 | `Ctrl+P` | 搜尋最愛或常用資料夾 |
 | `Ctrl+T` / `Ctrl+W` / `Ctrl+Shift+T` | 新增、關閉或重開分頁 |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切換至下一個或上一個分頁 |
 | `Alt+1` 至 `Alt+4` | 切換至首四個分頁之一 |
-| `F3` | 切換單窗格或雙窗格 |
+| `F3` / `Tab` | 開關雙窗格 / 切換左右窗格 |
 | `Ctrl+D` | 比對左右窗格的資料夾 |
 | `Ctrl+1` 至 `Ctrl+5` 或 `Ctrl+滾輪` | 切換詳細資料、精簡清單、中縮圖、大縮圖和原比例相片 |
-| `Ctrl+H` / `Alt+I` | 切換隱藏檔案的顯示狀態 / 開關屬性檢視器 |
+| `Ctrl+H` | 切換隱藏檔案的顯示狀態 |
 | `F5` | 重新整理目前資料夾和磁碟機 |
-| `Space` | 預覽檔案或瀏覽支援的壓縮檔 |
+| `Ctrl+,` | 開啟設定 |
 | 在檔案清單中輸入文字 / `Esc` | 篩選目前資料夾 / 清除篩選 |
-| `Ctrl+F` | 搜尋目前資料夾及其子資料夾。在 ZIP 內只會篩選目前資料夾。 |
-| `Ctrl+A` | 選取所有可見項目 |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 複製、剪下或貼上檔案 |
-| `Ctrl+Shift+N` / `F2` | 新增資料夾 / 重新命名選取項目 |
-| `Delete` / `Shift+Delete` | 移至資源回收筒 / 要求確認永久刪除 |
-| `Ctrl+Z` | 復原 |
+| `Ctrl+F` | 搜尋目前資料夾及其子資料夾，或選取「重複檔案掃描器」。在 ZIP 內只會篩選目前資料夾。 |
+| `Enter` / `Backspace` | 開啟選取項目 / 沒有篩選條件時返回上層資料夾 |
+| `Space` | 預覽檔案或瀏覽支援的壓縮檔 |
 | `Alt+Enter` | 開啟 Windows「內容」視窗 |
+| `Ctrl+N` / `Ctrl+Shift+N` | 新增檔案 / 新增資料夾 |
+| `F2` | 重新命名選取項目 |
+| `Ctrl+A` / `Shift+↑` 或 `Shift+↓` | 選取所有可見項目 / 擴大選取範圍 |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | 複製、剪下或貼上 |
+| `Delete` / `Shift+Delete` | 移至資源回收筒 / 要求確認永久刪除 |
+| `Ctrl+Z` / `Ctrl+Y` | 復原 / 重做 |
 
 ### 開啟另一個視窗
 
@@ -379,14 +352,20 @@ Velo 預設使用即時搜尋。記憶體只保留一份索引，最多收錄 25
 - 清理重複檔案時，每組至少保留一份。回收前會再核對 SHA-256。
 - 匯出 WebP 需要支援 libwebp 的 FFmpeg。匯出 AVIF 還需要 AVIF 封裝器和支援靜態圖片的 libaom-av1。
 
-### 下載、驗證與從原始碼編譯
+### 下載與驗證
 
-可直接到 [GitHub Releases](https://github.com/dddream/velo/releases) 下載單檔免安裝的 `velo.exe`（附 `SHA256SUMS.txt` 與 GitHub 建置來源證明，詳見 [SECURITY.md](SECURITY.md)）：
+從 [v0.7.1 發佈頁](https://github.com/dddream/velo/releases/tag/v0.7.1) 下載 [velo.exe](https://github.com/dddream/velo/releases/download/v0.7.1/velo.exe) 和 [SHA256SUMS.txt](https://github.com/dddream/velo/releases/download/v0.7.1/SHA256SUMS.txt)。Velo 可在 Windows x64 直接執行，無須安裝。
+
+發佈頁另附 [CHANGELOG.md](https://github.com/dddream/velo/releases/download/v0.7.1/CHANGELOG.md)，收錄 v0.4.0 至 v0.7.1 的完整中英文版本紀錄。
+
+在下載資料夾執行以下指令，驗證 GitHub 建置來源及計算檔案的雜湊值。請核對結果是否與 `SHA256SUMS.txt` 相符。詳見 [SECURITY.md](SECURITY.md)。
 
 ```powershell
-gh attestation verify velo.exe --owner dddream
+gh attestation verify velo.exe --repo dddream/velo --source-ref refs/tags/v0.7.1
 Get-FileHash velo.exe -Algorithm SHA256
 ```
+
+### 從原始碼編譯
 
 在 Windows 安裝 Rust 1.88 或以上版本及 Visual C++ 建置工具後，可自行編譯。
 

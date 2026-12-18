@@ -155,7 +155,6 @@ pub fn show_toolbar(
     state: &mut ToolbarState,
     tabs: (usize, usize),
     show_alt_hints: bool,
-    classic: bool,
     actions: &mut Vec<AppAction>,
 ) {
     let show_alt_hints = show_alt_hints && !state.editing_path;
@@ -165,7 +164,7 @@ pub fn show_toolbar(
         if show_alt_hints {
             // Borrow the navigation and address area without moving the file
             // list or the inspector and shelf buttons at the right edge.
-            hints::show(ui, pal, t, active_pane, current_dir, tabs, classic, actions);
+            hints::show(ui, pal, t, active_pane, current_dir, tabs, actions);
         } else {
             // Left navigation & history group
             if icon_button(ui, pal, UiIcon::Back, can_back, false, t.tip_back).clicked() {
@@ -421,7 +420,7 @@ pub fn show_toolbar(
                 &format!("{} (Alt+S)", t.tip_shelf),
             );
             if shelf.clicked() {
-                actions.push(AppAction::ShelfShortcut(active_pane));
+                actions.push(AppAction::ToggleShelf);
             }
             if show_alt_hints {
                 hints::icon_key(ui, pal, inspector.rect, "I");

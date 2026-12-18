@@ -124,6 +124,7 @@ pub struct TabState {
     pub history: Vec<PathBuf>,
     pub history_idx: usize,
     pub entries: Arc<Vec<FileEntry>>,
+    pub(crate) refresh: Option<Arc<Vec<FileEntry>>>,
     pub visible_indices: Vec<usize>,
     pub sort: SortSpec,
     pub filter_query: String,
@@ -166,6 +167,7 @@ impl TabState {
             pinned: false,
             git_branch: None,
             entries: Arc::new(Vec::new()),
+            refresh: None,
             visible_indices: Vec::new(),
             sort,
             filter_query: String::new(),
@@ -210,8 +212,49 @@ impl TabState {
         self.selection_rev = self.selection_rev.wrapping_add(1).max(1);
     }
 
+    /// The file list always paints `entries` and its matching indices. A live
+    /// refresh collects changes separately until the new sort is ready.
+    pub(crate) fn begin_refresh(&mut self) {
+        self.refresh = Some(Arc::new(Vec::new()));
+        self.is_loading = true;
+    }
+
+    pub(crate) fn can_refresh(&self) -> bool {
+        !self.is_loading
+            && !self.is_sorting
+            && self.refresh.is_none()
+            && self.inline_rename.is_none()
+            && self.marquee.is_none()
+    }
+
+    /// A filter change during enumeration still operates on the published
+    /// snapshot. Once enumeration finishes every new sort uses the replacement.
+    pub(crate) fn entries_for_view(&self) -> &Arc<Vec<FileEntry>> {
+        if !self.is_loading {
+            if let Some(entries) = &self.refresh {
+                return entries;
+            }
+        }
+        &self.entries
+    }
+
+    pub(crate) fn push_refresh_batch(&mut self, entries: &mut Vec<FileEntry>) -> bool {
+        if let Some(pending) = &mut self.refresh {
+            Arc::make_mut(pending).append(entries);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn finish_scan(&mut self) {
         self.is_loading = false;
+        if self.refresh.is_none() {
+            self.retain_selection();
+        }
+    }
+
+    fn retain_selection(&mut self) {
         if !self.selected.is_empty() {
             // Do this only after the last batch. A selected item can arrive late.
             let mut remaining = HashSet::with_capacity(self.selected.len());
@@ -294,18 +337,59 @@ impl TabState {
     }
 
     pub fn apply_visible_indices(&mut self, indices: Vec<usize>) {
-        // A sort or filter reorders rows, not entries. Follow the original entries rather
-        // than leaving Enter and Shift-click attached to the previous row numbers.
+        // Sorts keep stable entry indices. A new enumeration can reuse an
+        // index for a completely different path, even when the count is equal.
+        let replacement = if self.is_loading {
+            None
+        } else {
+            self.refresh.take()
+        };
         let remap = |row: usize| {
             let old_index = self.visible_indices.get(row)?;
-            indices.iter().position(|idx| idx == old_index)
+            if let Some(entries) = &replacement {
+                let old_path = &self.entries.get(*old_index)?.path;
+                indices
+                    .iter()
+                    .position(|&idx| &entries[idx].path == old_path)
+            } else {
+                indices.iter().position(|idx| idx == old_index)
+            }
         };
         self.cursor_row = self.cursor_row.and_then(remap);
         self.anchor_row = self.anchor_row.and_then(remap);
         self.scroll_to_row = self.scroll_to_row.and_then(remap);
+        let mut changed = true;
+        if let Some(entries) = replacement {
+            // Keep photo layout, scroll anchors and size totals when only a
+            // hidden item or a directory timestamp changed.
+            changed = indices.len() != self.visible_indices.len()
+                || self
+                    .visible_indices
+                    .iter()
+                    .zip(&indices)
+                    .any(|(&old, &new)| {
+                        let a = &self.entries[old];
+                        let b = &entries[new];
+                        a.path != b.path
+                            || a.is_dir != b.is_dir
+                            || a.size != b.size
+                            || (!b.is_dir && a.modified_ft != b.modified_ft)
+                    });
+            self.entries = entries;
+            self.retain_selection();
+            if self
+                .inline_rename
+                .as_ref()
+                .is_some_and(|edit| !self.entries.iter().any(|e| e.path == edit.target_path))
+            {
+                self.inline_rename = None;
+            }
+        }
         self.visible_indices = indices;
         self.is_sorting = false;
-        self.view_rev = self.view_rev.wrapping_add(1).max(1);
+        if changed {
+            self.view_rev = self.view_rev.wrapping_add(1).max(1);
+        }
 
         // A fresh scan replaces the entire entries array. Only a matching path identifies
         // the original selection across that boundary.
@@ -2891,7 +2975,9 @@ fn show_pane_status_bar(
 
                     ui.separator();
 
-                    let perf = if tab.is_loading {
+                    let perf = if tab.refresh.is_some() {
+                        format!("{:.1} ms", tab.last_scan_ms)
+                    } else if tab.is_loading {
                         if tab.from_cache {
                             format!("0.0 ms ({})", t.cached_instant)
                         } else {
@@ -2996,6 +3082,74 @@ mod tests {
         );
         tab.apply_visible_indices(vec![0, 1, 2]);
         tab
+    }
+
+    #[test]
+    fn live_batches_keep_the_last_complete_view_until_the_sort_returns() {
+        let mut tab = sample_tab();
+        tab.select_row(0, false, false);
+        tab.select_row(1, false, true);
+        tab.scroll_to_row = Some(1);
+        tab.last_scroll_y = 93.5;
+        let old = Arc::clone(&tab.entries);
+        tab.begin_refresh();
+        let mut first = vec![old[2].clone()];
+        assert!(tab.push_refresh_batch(&mut first));
+        assert!(Arc::ptr_eq(tab.entries_for_view(), &old));
+        assert_eq!(tab.visible_indices, [0, 1, 2]);
+        assert!(!tab.can_refresh());
+        let mut second = vec![old[0].clone(), old[1].clone()];
+        tab.push_refresh_batch(&mut second);
+        tab.finish_scan();
+        assert_eq!(tab.entries_for_view()[0].name, "z.txt");
+        assert!(Arc::ptr_eq(&tab.entries, &old));
+        assert_eq!(tab.visible_indices, [0, 1, 2]);
+        assert!(!tab.can_refresh());
+        tab.apply_visible_indices(vec![0, 2, 1]);
+        assert!(tab.can_refresh());
+        assert_eq!(tab.cursor_row, Some(1));
+        assert_eq!(tab.anchor_row, Some(2));
+        assert_eq!(tab.scroll_to_row, Some(1));
+        assert_eq!(tab.last_scroll_y, 93.5);
+        assert_eq!(tab.selected.len(), 2);
+        assert_eq!(tab.primary_selected_entry().unwrap().name, "b.txt");
+    }
+
+    #[test]
+    fn background_metadata_changes_preserve_layout_and_rename() {
+        let mut tab = sample_tab();
+        let rev = tab.view_rev;
+        let mut entries = tab.entries.as_ref().clone();
+        let mut hidden = entries[0].clone();
+        hidden.is_hidden = true;
+        hidden.name = "hidden".into();
+        hidden.path = tab.current_dir.join("hidden");
+        entries.insert(0, hidden);
+        tab.begin_refresh();
+        tab.push_refresh_batch(&mut entries);
+        tab.inline_rename = Some(InlineRenameState {
+            target_path: tab.entries[0].path.clone(),
+            buffer: "unfinished".to_string(),
+            need_focus: false,
+        });
+        tab.finish_scan();
+        tab.apply_visible_indices(vec![1, 2, 3]);
+        assert_eq!(tab.view_rev, rev);
+        assert_eq!(tab.entries.len(), 4);
+        assert_eq!(tab.inline_rename.as_ref().unwrap().buffer, "unfinished");
+        assert!(!tab.can_refresh());
+        tab.inline_rename = None;
+        assert!(tab.can_refresh());
+        tab.select_row(0, false, false);
+        tab.begin_refresh();
+        tab.finish_scan();
+        assert!(!tab.visible_indices.is_empty());
+        tab.apply_visible_indices(vec![]);
+        assert!(tab.visible_indices.is_empty());
+        assert!(tab.entries.is_empty());
+        assert!(tab.selected.is_empty());
+        assert!(tab.cursor_row.is_none());
+        assert_ne!(tab.view_rev, rev);
     }
 
     #[test]

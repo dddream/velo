@@ -37,8 +37,6 @@ enum Chord {
     Ctrl,
     Alt,
     CtrlShift,
-    CtrlAlt,
-    AltShift,
     Other,
 }
 
@@ -51,8 +49,8 @@ impl Chord {
             (true, false, false) => Ctrl,
             (false, true, false) => Alt,
             (true, false, true) => CtrlShift,
-            (true, true, false) => CtrlAlt,
-            (false, true, true) => AltShift,
+            // AltGr can appear as Ctrl+Alt on Windows. Treat it and other
+            // unsupported combinations as distinct from any simpler key.
             _ => Other,
         }
     }
@@ -92,35 +90,28 @@ fn pressed(events: &[Event]) -> Option<Press> {
     })
 }
 
-fn overlay(press: Option<Press>, question: bool, classic: bool) -> Option<AppAction> {
+fn overlay(press: Option<Press>, question: bool) -> Option<AppAction> {
     use Chord::*;
     Some(match press {
         Some(Press(Ctrl, Key::K)) => AppAction::OpenCommandPalette,
-        Some(Press(CtrlShift, Key::P)) if classic => AppAction::OpenCommandPalette,
         Some(Press(Ctrl, Key::Comma)) => AppAction::OpenSettings,
         Some(Press(Alt, Key::D)) => AppAction::OpenDriveSwitcher,
-        Some(Press(Alt, Key::F1)) if classic => AppAction::OpenDriveSwitcher,
         Some(
             Press(Plain, Key::F1)
             | Press(Shift, Key::Slash)
             | Press(Shift | Plain, Key::Questionmark),
         ) => AppAction::ToggleHotkeyOverlay,
-        _ if question => AppAction::ToggleHotkeyOverlay,
+        None | Some(Press(Plain | Shift, _)) if question => AppAction::ToggleHotkeyOverlay,
         _ => return None,
     })
 }
 
-fn command(
-    Press(chord, key): Press,
-    pane: &PaneState,
-    classic: bool,
-    dual: bool,
-) -> Option<AppAction> {
+fn command(Press(chord, key): Press, pane: &PaneState, dual: bool) -> Option<AppAction> {
     use Chord::*;
     let id = pane.id;
     let dir = || pane.active().current_dir.clone();
     if matches!(chord, Ctrl | CtrlShift) {
-        if let Some(action) = tabs::shortcut(key, chord == CtrlShift, classic, pane) {
+        if let Some(action) = tabs::shortcut(key, chord == CtrlShift, pane) {
             return Some(action);
         }
     }
@@ -129,10 +120,9 @@ fn command(
         (Alt, Key::M) => AppAction::OpenTreemap(dir()),
         (Alt, Key::W) => AppAction::OpenWorkspaces,
         (Alt, Key::A) => AppAction::FindTab,
-        (Alt, Key::T) if classic => AppAction::OpenPowerShell(dir()),
         (Alt, Key::T) => AppAction::OpenTerminal(dir()),
         (Alt, Key::I) => AppAction::ToggleInspector,
-        (Alt, Key::S) => AppAction::ShelfShortcut(id),
+        (Alt, Key::S) => AppAction::ToggleShelf,
         (Alt, Key::ArrowLeft) => AppAction::GoBack(id),
         (Alt, Key::ArrowRight) => AppAction::GoForward(id),
         (Alt, Key::ArrowUp) => AppAction::GoUp(id),
@@ -196,18 +186,6 @@ fn command(
                 AppAction::OpenPath(entry.path.clone())
             }
         }
-        (CtrlShift, Key::R) if classic => AppAction::OpenNetwork,
-        (CtrlShift, Key::M) if classic => AppAction::OpenTreemap(dir()),
-        (CtrlShift, Key::W) if classic => AppAction::ToggleWhaleMode,
-        (CtrlShift, Key::F) if classic => AppAction::OpenDedupModal(dir()),
-        (CtrlAlt, Key::N) if classic => AppAction::OpenNewItemModal {
-            pane: id,
-            is_dir: false,
-        },
-        (Ctrl, Key::Backtick) if classic => AppAction::OpenPowerShell(dir()),
-        (CtrlShift, Key::Backtick) | (AltShift, Key::T) if classic => AppAction::OpenCmd(dir()),
-        (CtrlShift, Key::Z) if classic => AppAction::Redo,
-        (Plain, Key::F6) if classic && dual => AppAction::FocusPane(id.other()),
         _ => return None,
     })
 }
@@ -222,7 +200,6 @@ impl VeloApp {
         // Always drain the native shortcut, including when the editor owns it.
         let file_key = self.file_keys.take();
         let id = self.config.active_pane;
-        let classic = self.config.classic_shortcuts;
         let editing = ctx.wants_keyboard_input()
             || self.toolbar.editing_path
             || self.pane(id).renaming_tab.is_some()
@@ -286,7 +263,7 @@ impl VeloApp {
         if !focused || blocked {
             return false;
         }
-        let switch = overlay(key, question, classic);
+        let switch = overlay(key, question);
         if overlay_open {
             // The active dialog owns its input. Its own toggle may dismiss it.
             match switch {
@@ -329,7 +306,7 @@ impl VeloApp {
             None => key,
         };
         if let Some(press) = press {
-            if let Some(action) = command(press, self.pane(id), classic, self.config.dual_pane) {
+            if let Some(action) = command(press, self.pane(id), self.config.dual_pane) {
                 actions.push(action);
                 return false;
             }
@@ -371,13 +348,7 @@ impl VeloApp {
         }
 
         if matches!(Chord::from(mods), Plain | Shift)
-            && !matches!(
-                press,
-                Some(Press(
-                    Ctrl | Alt | CtrlAlt | AltShift | CtrlShift | Other,
-                    _
-                ))
-            )
+            && matches!(press, None | Some(Press(Plain | Shift, _)))
         {
             let text = ctx.input(|i| {
                 i.events
@@ -569,77 +540,100 @@ mod tests {
     }
 
     #[test]
-    fn simple_and_classic_map_the_visible_alt_hints() {
+    fn alt_hints_match_commands_with_or_without_selected_files() {
+        let mut p = pane();
+        assert!(matches!(
+            command(Press(Alt, Key::S), &p, true),
+            Some(AppAction::ToggleShelf)
+        ));
+        p.active_mut()
+            .selected
+            .insert(PathBuf::from("folder0/test.txt"));
+        let alt = |key| command(Press(Alt, key), &p, true).unwrap();
+        assert!(matches!(
+            overlay(Some(Press(Alt, Key::D)), false),
+            Some(AppAction::OpenDriveSwitcher)
+        ));
+        assert!(matches!(alt(Key::N), AppAction::OpenNetwork));
+        assert!(
+            matches!(alt(Key::M), AppAction::OpenTreemap(dir) if dir == p.active().current_dir)
+        );
+        assert!(matches!(alt(Key::A), AppAction::FindTab));
+        assert!(matches!(alt(Key::W), AppAction::OpenWorkspaces));
+        assert!(matches!(alt(Key::I), AppAction::ToggleInspector));
+        assert!(matches!(alt(Key::S), AppAction::ToggleShelf));
+        assert!(
+            matches!(alt(Key::T), AppAction::OpenTerminal(dir) if dir == p.active().current_dir)
+        );
+        assert!(matches!(
+            alt(Key::Num4),
+            AppAction::SwitchTab { index: 3, .. }
+        ));
+        assert!(matches!(
+            command(Press(Ctrl, Key::Num5), &p, false),
+            Some(AppAction::SetViewMode(ViewMode::Photos))
+        ));
+    }
+
+    #[test]
+    fn retired_shortcuts_cannot_open_an_overlay_or_run_a_file_command() {
         let p = pane();
-        for classic in [false, true] {
-            let alt = |key| command(Press(Alt, key), &p, classic, true).unwrap();
-            assert!(matches!(
-                overlay(Some(Press(Alt, Key::D)), false, classic),
-                Some(AppAction::OpenDriveSwitcher)
-            ));
-            assert!(matches!(alt(Key::N), AppAction::OpenNetwork));
-            assert!(
-                matches!(alt(Key::M),AppAction::OpenTreemap(dir) if dir == p.active().current_dir)
-            );
-            assert!(matches!(alt(Key::A), AppAction::FindTab));
-            assert!(matches!(alt(Key::W), AppAction::OpenWorkspaces));
-            assert!(matches!(alt(Key::I), AppAction::ToggleInspector));
-            assert!(matches!(
-                alt(Key::S),
-                AppAction::ShelfShortcut(PaneId::Left)
-            ));
-            assert_eq!(matches!(alt(Key::T), AppAction::OpenTerminal(_)), !classic);
-            assert_eq!(matches!(alt(Key::T), AppAction::OpenPowerShell(_)), classic);
-            assert!(matches!(
-                alt(Key::Num4),
-                AppAction::SwitchTab { index: 3, .. }
-            ));
-            assert!(matches!(
-                command(Press(Ctrl, Key::Num5), &p, classic, false),
-                Some(AppAction::SetViewMode(ViewMode::Photos))
-            ));
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        for (mods, key) in [
+            (ctrl_shift, Key::R),
+            (ctrl_shift, Key::M),
+            (ctrl_shift, Key::W),
+            (ctrl_shift, Key::F),
+            (ctrl_shift, Key::P),
+            (ctrl_shift, Key::Z),
+            (ctrl_shift, Key::A),
+            (ctrl_shift, Key::S),
+            (ctrl_shift, Key::Backtick),
+            (Modifiers::CTRL, Key::Backtick),
+            (Modifiers::CTRL | Modifiers::ALT, Key::N),
+            (Modifiers::ALT | Modifiers::SHIFT, Key::T),
+            (Modifiers::ALT, Key::F1),
+            (Modifiers::NONE, Key::F6),
+        ] {
+            let press = pressed(&[event(key, mods, false)]).unwrap();
+            assert!(overlay(Some(press), false).is_none(), "{press:?}");
+            assert!(command(press, &p, true).is_none(), "{press:?}");
         }
     }
 
     #[test]
-    fn aliases_do_not_fall_through_to_simpler_actions() {
+    fn modifier_combinations_are_exact() {
         let p = pane();
-        for key in [
-            Key::R,
-            Key::M,
-            Key::W,
-            Key::F,
-            Key::P,
-            Key::Z,
-            Key::A,
-            Key::S,
-            Key::Backtick,
-        ] {
-            assert!(command(Press(CtrlShift, key), &p, false, true).is_none());
-            assert!(command(Press(CtrlShift, key), &p, true, true).is_some());
-        }
         assert!(matches!(
-            command(Press(Ctrl, Key::N), &p, false, true),
+            command(Press(Ctrl, Key::N), &p, true),
             Some(AppAction::OpenNewItemModal { is_dir: false, .. })
         ));
         assert!(matches!(
-            command(Press(CtrlShift, Key::N), &p, false, true),
+            command(Press(CtrlShift, Key::N), &p, true),
             Some(AppAction::OpenNewItemModal { is_dir: true, .. })
         ));
         assert!(matches!(
-            command(Press(CtrlShift, Key::Tab), &p, false, true),
+            command(Press(CtrlShift, Key::Tab), &p, true),
             Some(AppAction::SwitchTab { index: 3, .. })
         ));
-        for classic in [false, true] {
-            for key in [Key::Enter, Key::Delete, Key::Z, Key::V, Key::F2] {
-                assert!(command(Press(CtrlAlt, key), &p, classic, true).is_none());
-            }
-            assert!(command(Press(Ctrl, Key::Delete), &p, classic, true).is_none());
-            assert!(matches!(
-                command(Press(Shift, Key::Delete), &p, classic, true),
-                Some(AppAction::RequestFastDelete(_))
-            ));
+        let alt_gr = Modifiers::CTRL | Modifiers::ALT;
+        for key in [
+            Key::Enter,
+            Key::Delete,
+            Key::Z,
+            Key::V,
+            Key::F2,
+            Key::Questionmark,
+        ] {
+            let press = pressed(&[event(key, alt_gr, false)]).unwrap();
+            assert!(command(press, &p, true).is_none());
+            assert!(overlay(Some(press), key == Key::Questionmark).is_none());
         }
+        assert!(command(Press(Ctrl, Key::Delete), &p, true).is_none());
+        assert!(matches!(
+            command(Press(Shift, Key::Delete), &p, true),
+            Some(AppAction::RequestFastDelete(_))
+        ));
     }
 
     #[test]
@@ -647,7 +641,7 @@ mod tests {
         let p = pane();
         let press = pressed(&[event(Key::Enter, Modifiers::ALT, false)]).unwrap();
         assert!(matches!(
-            command(press, &p, false, false),
+            command(press, &p, false),
             Some(AppAction::ShowProperties(_))
         ));
         for key in [Key::Enter, Key::Delete, Key::F3, Key::Space] {
@@ -656,13 +650,30 @@ mod tests {
         assert!(pressed(&[event(Key::ArrowDown, Modifiers::SHIFT, true)]).is_some());
         assert!(pressed(&[Event::Cut]).is_none());
         assert!(matches!(
-            overlay(None, true, false),
+            overlay(None, true),
             Some(AppAction::ToggleHotkeyOverlay)
         ));
         assert!(matches!(
-            overlay(Some(Press(Ctrl, Key::K)), false, false),
+            overlay(Some(Press(Ctrl, Key::K)), false),
             Some(AppAction::OpenCommandPalette)
         ));
+    }
+
+    #[test]
+    fn help_uses_the_same_page_for_shift_slash_question_mark_and_f1() {
+        for (key, mods) in [
+            (Key::Slash, Modifiers::SHIFT),
+            (Key::Questionmark, Modifiers::SHIFT),
+            (Key::Questionmark, Modifiers::NONE),
+            (Key::F1, Modifiers::NONE),
+        ] {
+            let press = pressed(&[event(key, mods, false)]);
+            assert!(matches!(
+                overlay(press, false),
+                Some(AppAction::ToggleHotkeyOverlay)
+            ));
+        }
+        assert!(overlay(Some(Press(Plain, Key::Slash)), false).is_none());
     }
 
     #[test]

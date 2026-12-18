@@ -1,40 +1,13 @@
 use crate::i18n::{Language, Strings};
 use crate::ui::theme::Palette;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, RichText, Sense, Stroke,
-    StrokeKind, Vec2,
+    self, pos2, vec2, Color32, FontId, Painter, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct HotkeyOverlayState {
     pub open: bool,
-}
-
-#[derive(Clone, Copy)]
-enum MiniGraphic {
-    NavArrows,
-    DriveIcon,
-    Omnibar,
-    TabStrip,
-    TabNums,
-    Clipboard,
-    RenameBox,
-    TrashFlame,
-    UndoRedo,
-    TerminalBox,
-    Funnel,
-    SpeedSearch,
-    CmdPopup,
-    SettingsSwatches,
-    ViewGrid,
-    DedupBoxes,
-    QuickLookBox,
-    DualPane,
-    DiffColumns,
-    ShelfTray,
-    InspectorPane,
-    WhaleBars,
-    Eye,
 }
 
 pub(super) fn tr(language: Language, words: [&'static str; 4]) -> &'static str {
@@ -46,262 +19,486 @@ pub(super) fn tr(language: Language, words: [&'static str; 4]) -> &'static str {
     }
 }
 
-struct ShortcutRow {
-    keys: &'static str,
-    graphic: MiniGraphic,
-    label: &'static str,
+type Row = (&'static str, &'static str);
+
+struct Sheet {
+    tips: [Row; 2],
+    titles: [&'static str; 3],
+    columns: [[Row; 16]; 3],
 }
 
-struct Card {
-    title: &'static str,
-    rows: Vec<ShortcutRow>,
-}
-
-fn shortcut_cards(t: &Strings, classic: bool, language: Language) -> Vec<Card> {
-    use MiniGraphic::*;
-    let row = |keys, graphic, label| ShortcutRow {
-        keys,
-        graphic,
-        label,
-    };
-    let word = |words| tr(language, words);
-    let shelf = if classic {
-        word([
-            "Add selection, otherwise toggle shelf",
-            "有選取項目時加入暫存架，否則切換顯示",
-            "有选中项时加入暂存架，否则切换显示",
-            "選択項目を追加、未選択なら表示切替",
-        ])
-    } else {
-        word([
-            "Show or hide shelf",
-            "顯示或隱藏暫存架",
-            "显示或隐藏暂存架",
-            "シェルフの表示切替",
-        ])
-    };
-    let pane = word([
-        "Switch pane",
-        "切換作用中窗格",
-        "切换活动窗格",
-        "ペインの切替",
-    ]);
-    let mut cards = vec![
-        Card {
-            title: word(["Quick access", "快速存取", "快速访问", "クイックアクセス"]),
-            rows: vec![
-                row("Ctrl+K", CmdPopup, t.hk_search_cmd),
-                row("Ctrl+P", SpeedSearch, t.find_folder),
-                row(
-                    "Alt",
-                    TabNums,
-                    word([
-                        "Hold to show key hints",
-                        "按住以顯示按鍵提示",
-                        "按住以显示按键提示",
-                        "長押しでキーを表示",
+// Keep each shortcut next to its action. Only the two discovery shortcuts
+// belong in the header, so they can be found without scanning the lists.
+fn shortcuts(t: &Strings, language: Language) -> Sheet {
+    let text = |words| tr(language, words);
+    let [drives, network, disk, _, workspace, terminal] = t.alt_tools;
+    Sheet {
+        tips: [
+            (
+                "Alt",
+                text([
+                    "Hold for hints",
+                    "按住顯示提示",
+                    "按住显示提示",
+                    "長押しでヒント",
+                ]),
+            ),
+            (
+                "Ctrl+K",
+                text(["Find a command", "搜尋指令", "搜索命令", "コマンド検索"]),
+            ),
+        ],
+        titles: [
+            text(["Tools & search", "工具與搜尋", "工具与搜索", "ツールと検索"]),
+            text([
+                "Navigation & views",
+                "導覽與檢視",
+                "导航与视图",
+                "移動と表示",
+            ]),
+            text([
+                "Files & folders",
+                "檔案與資料夾",
+                "文件和文件夹",
+                "ファイルとフォルダー",
+            ]),
+        ],
+        columns: [
+            [
+                ("Alt+D", drives),
+                ("Alt+N", network),
+                ("Alt+M", disk),
+                ("Alt+W", workspace),
+                (
+                    "Alt+A",
+                    text(["All tabs", "所有分頁", "所有标签页", "タブ一覧"]),
+                ),
+                ("Alt+T", terminal),
+                (
+                    "Alt+S",
+                    text([
+                        "Show / hide shelf",
+                        "顯示或隱藏暫存架",
+                        "显示或隐藏暂存架",
+                        "シェルフ切替",
                     ]),
                 ),
-                row("Alt+A", TabStrip, t.find_tab),
-                row("Alt+W", DualPane, t.workspaces),
-                row("Alt+N", DriveIcon, t.network),
-                row("Alt+M", WhaleBars, t.treemap),
-                row("Alt+D", DriveIcon, t.hk_nav_drive),
-                row(
-                    "Alt+T",
-                    TerminalBox,
-                    if classic {
-                        t.ctx_open_powershell
-                    } else {
-                        t.ctx_open_terminal
-                    },
+                (
+                    "Alt+I",
+                    text(["Inspector", "資訊側欄", "信息侧栏", "インスペクター"]),
                 ),
-                row("Alt+S", ShelfTray, shelf),
-                row("Alt+I", InspectorPane, t.hk_power_inspector),
-            ],
-        },
-        Card {
-            title: t.hk_cat_nav,
-            rows: vec![
-                row("Alt+← / → / ↑", NavArrows, t.hk_nav_history),
-                row(
-                    "Backspace",
-                    NavArrows,
-                    word(["Parent folder", "上層資料夾", "上级文件夹", "親フォルダー"]),
+                (
+                    "Ctrl+F",
+                    text(["Search files", "搜尋檔案", "搜索文件", "ファイル検索"]),
                 ),
-                row("Ctrl+L", Omnibar, t.hk_nav_omnibar),
-                row("Ctrl+T / W", TabStrip, t.hk_nav_tabs),
-                row("Ctrl+Shift+T", TabStrip, t.tab_reopen),
-                row(
-                    "Ctrl+Tab",
-                    TabStrip,
-                    word(["Next tab", "下一個分頁", "下一个标签页", "次のタブ"]),
+                (
+                    t.hk_search_type_key,
+                    text(["Filter list", "即時篩選", "即时筛选", "絞り込み"]),
                 ),
-                row(
-                    "Ctrl+Shift+Tab",
-                    TabStrip,
-                    word(["Previous tab", "上一個分頁", "上一个标签页", "前のタブ"]),
-                ),
-                row("Alt+1–4", TabNums, t.hk_nav_tab_jump),
-                row(
-                    "F3",
-                    DualPane,
-                    word([
-                        "Toggle dual pane",
-                        "切換單窗格或雙窗格",
-                        "切换单窗格或双窗格",
-                        "2 ペイン表示の切替",
+                (
+                    "Ctrl+P",
+                    text([
+                        "Frequent & favorites",
+                        "常用及最愛",
+                        "常用和收藏",
+                        "履歴・お気に入り",
                     ]),
                 ),
-                row("Tab", DualPane, pane),
-            ],
-        },
-        Card {
-            title: t.hk_cat_ops,
-            rows: vec![
-                row("Ctrl+N", RenameBox, t.new_file_title),
-                row("Ctrl+Shift+N", RenameBox, t.new_folder_title),
-                row(
-                    "Ctrl+A",
-                    Clipboard,
-                    word(["Select all", "全選", "全选", "すべて選択"]),
-                ),
-                row("Ctrl+C / X / V", Clipboard, t.hk_ops_clip),
-                row("F2", RenameBox, t.hk_ops_rename),
-                row("Ctrl+Z / Y", UndoRedo, t.hk_ops_undo),
-                row(
-                    "Del",
-                    TrashFlame,
-                    word([
-                        "Move to Recycle Bin",
-                        "移至資源回收筒",
-                        "移至回收站",
-                        "ごみ箱に移動",
+                (
+                    "Ctrl+H",
+                    text([
+                        "Hidden files",
+                        "切換隱藏檔案",
+                        "切换隐藏文件",
+                        "隠しファイル",
                     ]),
                 ),
-                row(
-                    "Shift+Del",
-                    TrashFlame,
-                    word(["Delete permanently", "永久刪除", "永久删除", "完全に削除"]),
+                (
+                    text(["Ctrl+Wheel", "Ctrl+滾輪", "Ctrl+滚轮", "Ctrl+ホイール"]),
+                    text(["Change view", "切換檢視", "切换视图", "表示切替"]),
                 ),
-                row(
-                    "Alt+Enter",
-                    InspectorPane,
-                    word(["Properties", "內容", "属性", "プロパティ"]),
-                ),
-                row("Space", QuickLookBox, t.hk_power_quicklook),
-                row(
-                    "Enter",
-                    NavArrows,
-                    word([
-                        "Open selection",
-                        "開啟選取項目",
-                        "打开选中项",
-                        "選択項目を開く",
-                    ]),
-                ),
-            ],
-        },
-        Card {
-            title: word(["Search and views", "搜尋及檢視", "搜索及视图", "検索と表示"]),
-            rows: vec![
-                row(t.hk_search_type_key, Funnel, t.hk_search_filter),
-                row("Ctrl+F", SpeedSearch, t.hk_search_find),
-                row("Ctrl+D", DiffColumns, t.hk_power_diff),
-                row("Ctrl+H", Eye, t.hk_power_hidden),
-                row(
-                    "Ctrl+1–4",
-                    ViewGrid,
-                    word([
-                        "Details, list, medium or large thumbnails",
-                        "詳細資料、清單、中縮圖或大縮圖",
-                        "详细信息、列表、中缩略图或大缩略图",
-                        "詳細、一覧、中・大サムネイル",
-                    ]),
-                ),
-                row("Ctrl+5", ViewGrid, t.view_photos),
-                row(
-                    word(["Ctrl+Wheel", "Ctrl+滾輪", "Ctrl+滚轮", "Ctrl+ホイール"]),
-                    ViewGrid,
-                    t.hk_search_view,
-                ),
-                row(
-                    "F5",
-                    NavArrows,
-                    word([
-                        "Refresh current folder",
-                        "重新整理目前資料夾",
-                        "刷新当前文件夹",
-                        "現在のフォルダーを更新",
-                    ]),
-                ),
-                row("Ctrl+,", SettingsSwatches, t.hk_search_settings),
-                row("F1 / ?", CmdPopup, t.hk_title),
-                row(
+                ("F5", text(["Refresh", "重新整理", "刷新", "更新"])),
+                (
                     "Esc",
-                    Funnel,
-                    word([
-                        "Clear filter or close dialog",
-                        "清除篩選或關閉對話框",
-                        "清除筛选或关闭对话框",
-                        "絞り込み解除・ダイアログを閉じる",
+                    text([
+                        "Cancel / clear filter",
+                        "取消或清除篩選",
+                        "取消或清除筛选",
+                        "取消／絞り込み解除",
                     ]),
                 ),
+                ("Ctrl+,", text(["Settings", "設定", "设置", "設定"])),
             ],
-        },
-    ];
-    if classic {
-        cards.push(Card {
-            title: word([
-                "Classic shortcuts",
-                "傳統版快捷鍵",
-                "传统版快捷键",
-                "クラシックのショートカット",
-            ]),
-            rows: vec![
-                row("Ctrl+Shift+P", CmdPopup, t.hk_search_cmd),
-                row("Ctrl+Shift+A", TabStrip, t.find_tab),
-                row("Ctrl+Shift+S", DualPane, t.workspaces),
-                row("Ctrl+Shift+R", DriveIcon, t.network),
-                row("Ctrl+Shift+M", WhaleBars, t.treemap),
-                row("Ctrl+Shift+W", WhaleBars, t.hk_power_whale),
-                row("Ctrl+Shift+F", DedupBoxes, t.hk_search_dedup),
+            [
+                (
+                    "Ctrl+L",
+                    text(["Address bar", "地址列", "地址栏", "アドレスバー"]),
+                ),
+                (
+                    "Alt+← / →",
+                    text([
+                        "Back / forward",
+                        "上一頁／下一頁",
+                        "后退／前进",
+                        "戻る／進む",
+                    ]),
+                ),
+                (
+                    "Alt+↑",
+                    text(["Parent folder", "上層資料夾", "上级文件夹", "親フォルダー"]),
+                ),
+                (
+                    "Backspace",
+                    text([
+                        "Erase or go up",
+                        "刪一字或回上層",
+                        "删除筛选字符或回上级",
+                        "1 文字削除／親へ",
+                    ]),
+                ),
+                (
+                    "Ctrl+T",
+                    text(["New tab", "新增分頁", "新建标签页", "新しいタブ"]),
+                ),
+                (
+                    "Ctrl+W",
+                    text(["Close tab", "關閉分頁", "关闭标签页", "タブを閉じる"]),
+                ),
+                (
+                    "Ctrl+Shift+T",
+                    text(["Reopen tab", "重開分頁", "重开标签页", "タブを復元"]),
+                ),
+                (
+                    "Ctrl+Tab",
+                    text(["Next tab", "下一個分頁", "下一个标签页", "次のタブ"]),
+                ),
+                (
+                    "Ctrl+Shift+Tab",
+                    text(["Previous tab", "上一個分頁", "上一个标签页", "前のタブ"]),
+                ),
+                (
+                    "Alt+1–4",
+                    text(["Jump to tab", "跳至分頁", "切换标签页", "タブへ移動"]),
+                ),
+                (
+                    "F3",
+                    text(["Dual pane", "雙窗格", "双窗格", "2 ペイン表示"]),
+                ),
+                (
+                    "Tab",
+                    text(["Switch pane", "切換窗格", "切换窗格", "ペイン切替"]),
+                ),
+                (
+                    "Ctrl+D",
+                    text([
+                        "Compare folders",
+                        "比較資料夾",
+                        "比较文件夹",
+                        "フォルダー比較",
+                    ]),
+                ),
+                (
+                    "Ctrl+1 / 2",
+                    text([
+                        "Details / list",
+                        "詳細資料／清單",
+                        "详细信息／列表",
+                        "詳細／一覧",
+                    ]),
+                ),
+                (
+                    "Ctrl+3 / 4",
+                    text([
+                        "M / L thumbnails",
+                        "中型／大型縮圖",
+                        "中型／大型缩略图",
+                        "中／大サムネイル",
+                    ]),
+                ),
+                ("Ctrl+5", text(["Photos", "相片", "照片", "写真"])),
             ],
-        });
-        cards.push(Card {
-            title: word([
-                "Classic alternatives",
-                "傳統版替代按鍵",
-                "传统版替代按键",
-                "クラシックの代替キー",
-            ]),
-            rows: vec![
-                row("Alt+F1", DriveIcon, t.hk_nav_drive),
-                row("F6", DualPane, pane),
-                row("Ctrl+Alt+N", RenameBox, t.new_file_title),
-                row("Ctrl+Shift+Z", UndoRedo, t.redo_prefix),
-                row("Ctrl+`", TerminalBox, t.ctx_open_powershell),
-                row("Ctrl+Shift+`", TerminalBox, t.ctx_open_cmd),
-                row("Alt+Shift+T", TerminalBox, t.ctx_open_cmd),
+            [
+                ("Enter", text(["Open", "開啟", "打开", "開く"])),
+                ("Space", text(["Preview", "預覽", "预览", "プレビュー"])),
+                (
+                    "Alt+Enter",
+                    text([
+                        "Properties",
+                        "Windows 檔案內容",
+                        "Windows 属性",
+                        "プロパティ",
+                    ]),
+                ),
+                ("F2", text(["Rename", "重新命名", "重命名", "名前の変更"])),
+                (
+                    "Ctrl+N",
+                    text(["New file", "新增檔案", "新建文件", "新規ファイル"]),
+                ),
+                (
+                    "Ctrl+Shift+N",
+                    text(["New folder", "新增資料夾", "新建文件夹", "新規フォルダー"]),
+                ),
+                (
+                    "Home / End",
+                    text([
+                        "First / last item",
+                        "第一項／最後一項",
+                        "首项／末项",
+                        "先頭／末尾",
+                    ]),
+                ),
+                ("Ctrl+A", text(["Select all", "全選", "全选", "すべて選択"])),
+                (
+                    "Shift+↑ / ↓",
+                    text([
+                        "Extend selection",
+                        "擴展選取範圍",
+                        "扩展选择范围",
+                        "範囲選択",
+                    ]),
+                ),
+                ("Ctrl+C", text(["Copy", "複製", "复制", "コピー"])),
+                ("Ctrl+X", text(["Cut", "剪下", "剪切", "切り取り"])),
+                ("Ctrl+V", text(["Paste", "貼上", "粘贴", "貼り付け"])),
+                ("Ctrl+Z", t.undo_prefix),
+                ("Ctrl+Y", t.redo_prefix),
+                (
+                    "Del",
+                    text(["Recycle", "移至回收筒", "移至回收站", "ごみ箱に移動"]),
+                ),
+                (
+                    "Shift+Del",
+                    text(["Delete permanently", "永久刪除", "永久删除", "完全に削除"]),
+                ),
             ],
-        });
-    } else {
-        cards.push(Card {
-            title: word([
-                "Find tools with Ctrl+K",
-                "用 Ctrl+K 搜尋工具",
-                "用 Ctrl+K 搜索工具",
-                "Ctrl+K でツールを検索",
-            ]),
-            rows: vec![
-                row("Ctrl+K", DedupBoxes, t.dedup_title),
-                row("Ctrl+K", ShelfTray, t.ctx_add_shelf),
-                row("Ctrl+K", WhaleBars, t.hk_power_whale),
-                row("Ctrl+K", TerminalBox, t.hk_ops_terminal),
-            ],
-        });
+        ],
     }
-    cards
+}
+
+/// Keep each command on one line. Measure the actual fallback glyphs too,
+/// since the Windows CJK font metrics depend on the installed language packs.
+fn fit(
+    p: &Painter,
+    text: &str,
+    mut font: FontId,
+    max: egui::Vec2,
+    color: Color32,
+) -> Arc<egui::Galley> {
+    let mut galley = p.layout_no_wrap(text.to_owned(), font.clone(), color);
+    for _ in 0..3 {
+        let size = galley.size();
+        if size.x <= max.x && size.y <= max.y {
+            break;
+        }
+        font.size *= (max.x / size.x).min(max.y / size.y).clamp(0.1, 0.99);
+        galley = p.layout_no_wrap(text.to_owned(), font.clone(), color);
+    }
+    galley
+}
+
+fn label(p: &Painter, rect: Rect, text: &str, size: f32, color: Color32) -> f32 {
+    let g = fit(p, text, FontId::proportional(size), rect.size(), color);
+    let w = g.size().x;
+    p.galley(
+        pos2(rect.left(), rect.center().y - g.size().y * 0.5),
+        g,
+        color,
+    );
+    w
+}
+
+struct Layout {
+    bounds: Rect,
+    gap: f32,
+    header: f32,
+    row: f32,
+    font: f32,
+}
+
+impl Layout {
+    fn new(screen: Rect, sheet: &Sheet) -> Self {
+        let gap = (screen.height() * 0.016).clamp(5.0, 14.0);
+        let width = (screen.width() - gap * 2.0).clamp(280.0, 1190.0);
+        let height = (screen.height() - gap * 2.0)
+            .clamp(210.0, 720.0)
+            .min(width * 0.88);
+        let bounds = Rect::from_center_size(screen.center(), vec2(width, height));
+        let header = (height * 0.10).min(68.0);
+        // One heading, a half-row of breathing room around the dividers and
+        // an inset at the bottom of each column.
+        let row = (height - header - gap * 1.5) / (sheet.columns[0].len() as f32 + 1.85);
+        let font = (width / 54.0).min(row * 0.69).min(16.5);
+        Self {
+            bounds,
+            gap,
+            header,
+            row,
+            font,
+        }
+    }
+
+    fn paint_rows(&self, p: &Painter, pal: &Palette, column: Rect, rows: &[Row], breaks: &[usize]) {
+        let pad = self.gap;
+        let mut y = column.top();
+        let between = self.row * 0.5 / breaks.len() as f32;
+        for (i, &(key, description)) in rows.iter().enumerate() {
+            if breaks.contains(&i) {
+                p.hline(
+                    column.left() + pad..=column.right() - pad,
+                    y + between * 0.5,
+                    Stroke::new(1.0_f32, pal.border),
+                );
+                y += between;
+            }
+            let cy = y + self.row * 0.5;
+            y += self.row;
+            let color = if key == "Shift+Del" {
+                pal.danger
+            } else {
+                pal.text_primary
+            };
+            let h = (self.row - 3.0).min(self.font * 1.55);
+            let g = fit(
+                p,
+                key,
+                FontId::monospace(self.font * 0.92),
+                vec2(column.width() * 0.48, h),
+                color,
+            );
+            let w = (g.size().x + self.font * 0.94).max(h * 1.55);
+            let cap = Rect::from_center_size(pos2(column.right() - pad - w * 0.5, cy), vec2(w, h));
+            p.rect_filled(cap.translate(vec2(0.0, 1.0)), 4.0, pal.border);
+            p.rect(
+                cap,
+                4.0,
+                pal.bg_elevated,
+                Stroke::new(0.8_f32, pal.border),
+                StrokeKind::Inside,
+            );
+            p.galley(cap.center() - g.size() * 0.5, g, color);
+            let text_rect = Rect::from_min_max(
+                pos2(column.left() + pad, cy - self.row * 0.47),
+                pos2(cap.left() - pad * 0.8, cy + self.row * 0.47),
+            );
+            label(p, text_rect, description, self.font, color);
+        }
+    }
+
+    fn paint_body(&self, p: &Painter, pal: &Palette, sheet: &Sheet) {
+        let gap = self.gap;
+        let heading = self.row * 1.35;
+        let left = self.bounds.left() + gap;
+        let top = self.bounds.top() + self.header;
+        let w = (self.bounds.width() - 4.0 * gap) / 3.0;
+        let body_h = self.bounds.height() - self.header - gap;
+        let dividers: [&[usize]; 3] = [&[8, 12], &[4, 10, 13], &[6, 9, 12, 14]];
+        for (i, title) in sheet.titles.iter().enumerate() {
+            let x = left + i as f32 * (w + gap);
+            let card = Rect::from_min_size(pos2(x, top), vec2(w, body_h));
+            p.rect(
+                card,
+                8.0,
+                pal.bg_sidebar,
+                Stroke::new(1.0_f32, pal.border),
+                StrokeKind::Inside,
+            );
+            let title_rect =
+                Rect::from_min_size(card.min + vec2(gap, 0.0), vec2(w - gap * 2.0, heading));
+            let accent = [pal.accent, pal.success, pal.warning][i];
+            let mark = Rect::from_center_size(
+                pos2(title_rect.left() + 2.0, title_rect.center().y),
+                vec2(3.0, self.font),
+            );
+            p.rect_filled(mark, 1.5, accent);
+            let mut title_text = title_rect;
+            title_text.min.x += gap + 3.0;
+            label(p, title_text, title, self.font * 1.13, pal.text_primary);
+            p.hline(
+                title_rect.x_range(),
+                title_rect.bottom(),
+                Stroke::new(1.0_f32, pal.border),
+            );
+            let main = Rect::from_min_max(pos2(x, top + heading), card.max);
+            self.paint_rows(p, pal, main, &sheet.columns[i], dividers[i]);
+        }
+    }
+
+    fn header(&self, ui: &egui::Ui, pal: &Palette, t: &Strings, sheet: &Sheet) -> bool {
+        let p = ui.painter();
+        let gap = self.gap;
+        let cy = self.bounds.top() + self.header * 0.5;
+        let logo = Rect::from_center_size(
+            pos2(self.bounds.left() + gap + self.header * 0.29, cy),
+            Vec2::splat(self.header * 0.58),
+        );
+        p.rect_filled(logo, self.font * 0.4, pal.accent);
+        let c = logo.center();
+        let v = logo.width() * 0.26;
+        p.add(egui::Shape::line(
+            vec![
+                c + vec2(-v, -v * 0.78),
+                c + vec2(0.0, v * 0.86),
+                c + vec2(v, -v * 0.78),
+            ],
+            Stroke::new(self.font * 0.17, pal.bg_base),
+        ));
+        let title = Rect::from_min_size(
+            pos2(logo.right() + gap, self.bounds.top()),
+            vec2(self.bounds.width() * 0.275, self.header),
+        );
+        label(p, title, t.hk_title, self.font * 1.29, pal.text_primary);
+        let close = Rect::from_center_size(
+            pos2(self.bounds.right() - gap - self.header * 0.34, cy),
+            Vec2::splat(self.header * 0.68),
+        );
+        let hint = fit(
+            p,
+            t.hk_footer_hint,
+            FontId::proportional(self.font * 0.94),
+            vec2(self.bounds.width() * 0.115, self.header),
+            pal.text_secondary,
+        );
+        p.galley(
+            pos2(close.left() - gap - hint.size().x, cy - hint.size().y * 0.5),
+            hint,
+            pal.text_secondary,
+        );
+        let start = title.right() + gap;
+        let step = self.bounds.width() * 0.225;
+        for (i, &(key, action)) in sheet.tips.iter().enumerate() {
+            let x = start + step * i as f32;
+            let g = fit(
+                p,
+                key,
+                FontId::monospace(self.font * 0.93),
+                vec2(step * 0.35, self.header * 0.54),
+                pal.accent,
+            );
+            let cap = Rect::from_center_size(
+                pos2(x + g.size().x * 0.5 + gap * 0.65, cy),
+                vec2(g.size().x + 1.3 * gap, self.font * 1.65),
+            );
+            p.rect_filled(cap, 4.0, pal.accent_soft);
+            p.galley(cap.center() - g.size() * 0.5, g, pal.accent);
+            let line = Rect::from_min_max(
+                pos2(cap.right() + gap * 0.6, title.top()),
+                pos2(x + step - gap, title.bottom()),
+            );
+            label(p, line, action, self.font * 0.98, pal.text_primary);
+        }
+        let response = ui.interact(close, ui.id().with("close"), Sense::click());
+        if response.hovered() {
+            p.rect_filled(close, 6.0, pal.row_hover);
+        }
+        for dir in [1.0, -1.0] {
+            let offset = vec2(dir, 1.0) * self.font * 0.35;
+            p.line_segment(
+                [close.center() - offset, close.center() + offset],
+                Stroke::new(1.6_f32, pal.text_primary),
+            );
+        }
+        response.clicked()
+    }
 }
 
 pub fn show_hotkey_overlay(
@@ -309,902 +506,159 @@ pub fn show_hotkey_overlay(
     pal: &Palette,
     t: &Strings,
     state: &mut HotkeyOverlayState,
-    classic: bool,
     language: Language,
 ) {
     if !state.open {
         return;
     }
-
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.open = false;
-        return;
-    }
-
-    let screen = ctx.screen_rect();
-    // Dimmed backdrop; clicking outside closes the infographic
-    egui::Area::new(egui::Id::new("velo_hotkey_backdrop"))
-        .order(egui::Order::Middle)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let resp = ui.allocate_response(screen.size(), Sense::click());
-            ui.painter().rect_filled(
-                screen,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 155),
-            );
-            if resp.clicked() {
-                state.open = false;
-            }
-        });
-
-    let win_w = (screen.width() - 64.0).clamp(300.0, 1040.0);
-    let profile = if classic {
-        tr(language, ["Classic", "傳統版", "传统版", "クラシック"])
-    } else {
-        tr(language, ["Simple", "精簡版", "精简版", "シンプル"])
-    };
-    let mut close_now = false;
-
-    egui::Window::new("VeloHotkeys")
-        .id(egui::Id::new("velo_hotkey_overlay_win"))
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
+    let sheet = shortcuts(t, language);
+    let layout = Layout::new(ctx.screen_rect(), &sheet);
+    let id = egui::Id::new("velo_hotkey_overlay_win");
+    let area = egui::Area::new(id)
+        .kind(egui::UiKind::Modal)
         .order(egui::Order::Foreground)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .default_width(win_w)
-        .min_width(win_w)
-        .max_width(win_w)
-        .frame(
-            egui::Frame::new()
-                .fill(pal.bg_base)
-                .stroke(Stroke::new(1.2_f32, pal.border))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::same(18)),
-        )
+        .sense(Sense::hover())
+        .fixed_pos(layout.bounds.min)
+        .default_size(layout.bounds.size())
+        .constrain(false);
+    let modal = egui::Modal::new(id)
+        .area(area)
+        .backdrop_color(Color32::from_black_alpha(150))
+        .frame(egui::Frame::NONE)
         .show(ctx, |ui| {
-            // Subtle background blueprint grid
-            paint_subtle_grid(ui.painter(), ui.max_rect(), pal);
-
-            // Header with Velo V-logo badge
-            ui.horizontal(|ui| {
-                let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-                paint_velo_badge(ui.painter(), logo_rect, pal.accent);
-                ui.add_space(6.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new(t.hk_title)
-                            .strong()
-                            .size(19.0)
-                            .color(pal.text_primary),
-                    );
-                    ui.horizontal(|ui| {
-                        let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        ui.painter().circle_filled(dot_r.center(), 3.2, pal.success);
-                        ui.label(
-                            RichText::new(format!("{}  ·  {}", profile, t.hk_subtitle))
-                                .size(11.5)
-                                .color(pal.text_secondary),
-                        );
-                    });
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("×").size(18.0).color(pal.text_muted))
-                                .frame(false),
-                        )
-                        .clicked()
-                    {
-                        close_now = true;
-                    }
-                });
-            });
-
-            ui.add_space(12.0);
-
-            let cards = shortcut_cards(t, classic, language);
-            let page = (screen.height() - 164.0).max(140.0);
-            egui::ScrollArea::vertical()
-                .id_salt(("hotkey_cards", classic))
-                .max_height(page)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (key, dy) in [
-                        (egui::Key::PageDown, 32.0 - page),
-                        (egui::Key::PageUp, page - 32.0),
-                        (egui::Key::ArrowDown, -32.0),
-                        (egui::Key::ArrowUp, 32.0),
-                    ] {
-                        if ui.input(|i| i.key_pressed(key)) {
-                            ui.scroll_with_delta(egui::vec2(0.0, dy));
-                        }
-                    }
-                    // Use a single column in narrow windows and wrap long translations.
-                    let columns = if ui.available_width() >= 730.0 { 2 } else { 1 };
-                    let gap = 12.0;
-                    let width = ui.available_width();
-                    for group in cards.chunks(columns) {
-                        let card_width =
-                            (width - gap * (group.len() - 1) as f32) / group.len() as f32;
-                        let height = group
-                            .iter()
-                            .map(|card| card_height(ui.painter(), card_width, card))
-                            .fold(0.0, f32::max);
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-                        if ui.is_rect_visible(rect) {
-                            for (i, card) in group.iter().enumerate() {
-                                let origin =
-                                    rect.min + egui::vec2(i as f32 * (card_width + gap), 0.0);
-                                paint_card(
-                                    ui.painter(),
-                                    Rect::from_min_size(origin, Vec2::new(card_width, height)),
-                                    pal,
-                                    card,
-                                );
-                            }
-                        }
-                        ui.add_space(gap - ui.spacing().item_spacing.y);
-                    }
-                });
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(t.hk_footer_hint)
-                        .size(11.5)
-                        .color(pal.text_muted),
-                );
-                ui.separator();
-                ui.label(
-                    RichText::new(tr(
-                        language,
-                        [
-                            "Ctrl+K   Search by shortcut, tool or folder",
-                            "Ctrl+K   用快捷鍵、工具名稱或資料夾搜尋",
-                            "Ctrl+K   用快捷键、工具名称或文件夹搜索",
-                            "Ctrl+K   キー、ツール、フォルダーを検索",
-                        ],
-                    ))
-                    .size(11.5)
-                    .color(pal.text_secondary),
-                );
-            });
+            ui.set_min_size(layout.bounds.size());
+            ui.painter().rect(
+                layout.bounds,
+                12.0,
+                pal.bg_base,
+                Stroke::new(1.0_f32, pal.border),
+                StrokeKind::Inside,
+            );
+            layout.paint_body(ui.painter(), pal, &sheet);
+            layout.header(ui, pal, t, &sheet)
         });
-
-    if close_now {
+    if modal.inner || modal.should_close() {
         state.open = false;
-    }
-}
-
-fn paint_subtle_grid(painter: &Painter, rect: Rect, pal: &Palette) {
-    let step = 28.0;
-    let line_c =
-        Color32::from_rgba_unmultiplied(pal.border.r(), pal.border.g(), pal.border.b(), 32);
-    let mut x = rect.left() + step;
-    while x < rect.right() {
-        painter.line_segment(
-            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-            Stroke::new(0.5_f32, line_c),
-        );
-        x += step;
-    }
-    let mut y = rect.top() + step;
-    while y < rect.bottom() {
-        painter.line_segment(
-            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-            Stroke::new(0.5_f32, line_c),
-        );
-        y += step;
-    }
-}
-
-fn paint_velo_badge(painter: &Painter, rect: Rect, accent: Color32) {
-    painter.rect_filled(rect, CornerRadius::same(9), accent);
-    let c = rect.center();
-    let s = rect.width() * 0.28;
-    let pts = vec![
-        Pos2::new(c.x - s, c.y - s * 0.78),
-        Pos2::new(c.x, c.y + s * 0.85),
-        Pos2::new(c.x + s, c.y - s * 0.78),
-    ];
-    painter.add(egui::Shape::line(
-        pts,
-        Stroke::new(3.4_f32, Color32::from_rgb(248, 251, 255)),
-    ));
-}
-
-const LABEL_X: f32 = 202.0;
-
-fn row_label(
-    painter: &Painter,
-    width: f32,
-    row: &ShortcutRow,
-    color: Color32,
-) -> std::sync::Arc<egui::Galley> {
-    painter.layout(
-        row.label.into(),
-        FontId::proportional(12.5),
-        color,
-        (width - LABEL_X - 10.0).max(60.0),
-    )
-}
-
-fn card_height(painter: &Painter, width: f32, card: &Card) -> f32 {
-    44.0 + card
-        .rows
-        .iter()
-        .map(|row| (row_label(painter, width, row, Color32::WHITE).size().y + 6.0).max(32.0))
-        .sum::<f32>()
-}
-
-fn paint_card(painter: &Painter, rect: Rect, pal: &Palette, card: &Card) {
-    painter.rect_filled(rect, CornerRadius::same(10), pal.bg_sidebar);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(10),
-        Stroke::new(1.0_f32, pal.border),
-        StrokeKind::Inside,
-    );
-
-    // Header pill + title
-    let pill = Rect::from_min_size(rect.min + Vec2::new(14.0, 16.0), Vec2::new(12.0, 4.0));
-    painter.rect_filled(pill, CornerRadius::same(2), pal.accent);
-    painter.text(
-        rect.min + Vec2::new(32.0, 18.0),
-        Align2::LEFT_CENTER,
-        card.title,
-        FontId::proportional(13.5),
-        pal.text_primary,
-    );
-
-    let mut y = rect.top() + 36.0;
-    for row in &card.rows {
-        let label = row_label(painter, rect.width(), row, pal.text_primary);
-        let height = (label.size().y + 6.0).max(32.0);
-        let cy = y + height * 0.5;
-        paint_key_sequence(painter, Pos2::new(rect.left() + 14.0, cy), row.keys, pal);
-        let icon = Rect::from_center_size(
-            Pos2::new(rect.left() + LABEL_X - 34.0, cy),
-            Vec2::new(56.0, 26.0),
-        );
-        paint_mini_graphic(painter, icon, row.graphic, pal);
-        painter.galley(
-            Pos2::new(rect.left() + LABEL_X, cy - label.size().y * 0.5),
-            label,
-            pal.text_primary,
-        );
-        y += height;
-    }
-}
-
-fn paint_key_sequence(painter: &Painter, start: Pos2, keys: &str, pal: &Palette) {
-    let mut x = start.x;
-    let font = FontId::proportional(11.0);
-    for (index, txt) in keys.split('+').enumerate() {
-        if index > 0 {
-            painter.text(
-                Pos2::new(x + 7.0, start.y),
-                Align2::CENTER_CENTER,
-                "+",
-                font.clone(),
-                pal.text_muted,
-            );
-            x += 14.0;
-        }
-        let galley = painter.layout_no_wrap(txt.to_string(), font.clone(), pal.text_primary);
-        let w = (galley.size().x + 10.0).max(20.0);
-        let cap = Rect::from_min_size(Pos2::new(x, start.y - 11.0), Vec2::new(w, 22.0));
-        let shadow = cap.translate(Vec2::new(0.0, 2.0));
-        painter.rect_filled(shadow, CornerRadius::same(5), pal.bg_input);
-        painter.rect_filled(cap, CornerRadius::same(5), pal.bg_elevated);
-        painter.rect_stroke(
-            cap,
-            CornerRadius::same(5),
-            Stroke::new(1.0_f32, pal.border),
-            StrokeKind::Inside,
-        );
-        painter.galley(cap.center() - galley.size() * 0.5, galley, pal.text_primary);
-        x += w;
-    }
-}
-
-fn paint_mini_graphic(painter: &Painter, r: Rect, kind: MiniGraphic, pal: &Palette) {
-    let c = r.center();
-    let accent_s = Stroke::new(1.6_f32, pal.accent);
-    let muted_s = Stroke::new(1.1_f32, pal.border);
-    let thin_sec = Stroke::new(1.2_f32, pal.text_secondary);
-
-    match kind {
-        MiniGraphic::NavArrows => {
-            // ← → ↑ trio in vibrant accent blue
-            let pts = [c.x - 16.0, c.x, c.x + 16.0];
-            // Left arrow
-            painter.line_segment(
-                [Pos2::new(pts[0] + 5.0, c.y), Pos2::new(pts[0] - 5.0, c.y)],
-                accent_s,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(pts[0] - 1.5, c.y - 3.5),
-                    Pos2::new(pts[0] - 5.0, c.y),
-                ],
-                accent_s,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(pts[0] - 1.5, c.y + 3.5),
-                    Pos2::new(pts[0] - 5.0, c.y),
-                ],
-                accent_s,
-            );
-            // Right arrow
-            painter.line_segment(
-                [Pos2::new(pts[1] - 5.0, c.y), Pos2::new(pts[1] + 5.0, c.y)],
-                accent_s,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(pts[1] + 1.5, c.y - 3.5),
-                    Pos2::new(pts[1] + 5.0, c.y),
-                ],
-                accent_s,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(pts[1] + 1.5, c.y + 3.5),
-                    Pos2::new(pts[1] + 5.0, c.y),
-                ],
-                accent_s,
-            );
-            // Up arrow
-            painter.line_segment(
-                [Pos2::new(pts[2], c.y + 5.0), Pos2::new(pts[2], c.y - 5.0)],
-                accent_s,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(pts[2] - 3.5, c.y - 1.5),
-                    Pos2::new(pts[2], c.y - 5.0),
-                ],
-                accent_s,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(pts[2] + 3.5, c.y - 1.5),
-                    Pos2::new(pts[2], c.y - 5.0),
-                ],
-                accent_s,
-            );
-        }
-        MiniGraphic::DriveIcon => {
-            // Sleek SSD/Drive bay with C: / D: letter pill and status LED
-            let bay = Rect::from_center_size(c, Vec2::new(42.0, 18.0));
-            painter.rect_filled(bay, CornerRadius::same(4), pal.bg_input);
-            painter.rect_stroke(
-                bay,
-                CornerRadius::same(4),
-                Stroke::new(1.1_f32, pal.accent),
-                StrokeKind::Inside,
-            );
-            painter.text(
-                Pos2::new(bay.left() + 6.0, c.y),
-                Align2::LEFT_CENTER,
-                "C: D:",
-                FontId::monospace(9.5),
-                pal.text_primary,
-            );
-            painter.circle_filled(Pos2::new(bay.right() - 6.0, c.y), 2.5, pal.success);
-        }
-        MiniGraphic::Omnibar => {
-            let box_r = Rect::from_center_size(c, Vec2::new(56.0, 18.0));
-            painter.rect_filled(box_r, CornerRadius::same(4), pal.bg_input);
-            painter.rect_stroke(
-                box_r,
-                CornerRadius::same(4),
-                Stroke::new(1.0_f32, pal.accent),
-                StrokeKind::Inside,
-            );
-            painter.text(
-                Pos2::new(box_r.left() + 6.0, c.y),
-                Align2::LEFT_CENTER,
-                ">  /  \\",
-                FontId::monospace(10.0),
-                pal.accent,
-            );
-        }
-        MiniGraphic::TabStrip => {
-            let t1 = Rect::from_min_size(Pos2::new(c.x - 26.0, c.y - 7.0), Vec2::new(26.0, 14.0));
-            let t2 = Rect::from_min_size(Pos2::new(c.x + 2.0, c.y - 7.0), Vec2::new(16.0, 14.0));
-            painter.rect_filled(t1, CornerRadius::same(3), pal.bg_elevated);
-            painter.rect_stroke(
-                t1,
-                CornerRadius::same(3),
-                Stroke::new(1.0_f32, pal.accent),
-                StrokeKind::Inside,
-            );
-            painter.rect_filled(t2, CornerRadius::same(3), pal.bg_input);
-            painter.rect_stroke(t2, CornerRadius::same(3), muted_s, StrokeKind::Inside);
-            painter.text(
-                t1.center(),
-                Align2::CENTER_CENTER,
-                "×",
-                FontId::proportional(9.5),
-                pal.text_secondary,
-            );
-            painter.text(
-                t2.center(),
-                Align2::CENTER_CENTER,
-                "+",
-                FontId::proportional(10.5),
-                pal.accent,
-            );
-        }
-        MiniGraphic::TabNums => {
-            for i in 0..4 {
-                let x = c.x - 27.0 + (i as f32) * 14.0;
-                let pill = Rect::from_min_size(Pos2::new(x, c.y - 7.0), Vec2::new(12.0, 14.0));
-                let active = i == 0;
-                painter.rect_filled(
-                    pill,
-                    CornerRadius::same(3),
-                    if active { pal.accent } else { pal.bg_elevated },
-                );
-                painter.text(
-                    pill.center(),
-                    Align2::CENTER_CENTER,
-                    (i + 1).to_string(),
-                    FontId::monospace(9.5),
-                    if active {
-                        pal.bg_base
-                    } else {
-                        pal.text_secondary
-                    },
-                );
-            }
-        }
-        MiniGraphic::Clipboard => {
-            let board =
-                Rect::from_center_size(Pos2::new(c.x - 3.0, c.y + 1.0), Vec2::new(15.0, 18.0));
-            painter.rect_filled(board, CornerRadius::same(2), pal.bg_elevated);
-            painter.rect_stroke(board, CornerRadius::same(2), thin_sec, StrokeKind::Inside);
-            let clip =
-                Rect::from_center_size(Pos2::new(c.x - 3.0, board.top()), Vec2::new(7.0, 4.0));
-            painter.rect_filled(clip, CornerRadius::same(1), pal.accent);
-            let doc =
-                Rect::from_center_size(Pos2::new(c.x + 7.0, c.y + 4.0), Vec2::new(11.0, 13.0));
-            painter.rect_filled(doc, CornerRadius::same(2), pal.accent_soft);
-            painter.rect_stroke(
-                doc,
-                CornerRadius::same(2),
-                Stroke::new(1.0_f32, pal.accent),
-                StrokeKind::Inside,
-            );
-        }
-        MiniGraphic::RenameBox => {
-            let box_r = Rect::from_center_size(c, Vec2::new(50.0, 16.0));
-            painter.rect_filled(box_r, CornerRadius::same(3), pal.bg_input);
-            painter.rect_stroke(
-                box_r,
-                CornerRadius::same(3),
-                Stroke::new(1.1_f32, pal.accent),
-                StrokeKind::Inside,
-            );
-            let sel = Rect::from_min_size(box_r.min + Vec2::new(4.0, 3.0), Vec2::new(26.0, 10.0));
-            painter.rect_filled(sel, CornerRadius::same(1), pal.accent_soft);
-            painter.line_segment(
-                [
-                    Pos2::new(sel.right() + 1.0, sel.top() - 1.0),
-                    Pos2::new(sel.right() + 1.0, sel.bottom() + 1.0),
-                ],
-                accent_s,
-            );
-        }
-        MiniGraphic::TrashFlame => {
-            // Trash bin on left + lightning/flame accent on right
-            let bin =
-                Rect::from_center_size(Pos2::new(c.x - 4.0, c.y + 2.0), Vec2::new(14.0, 15.0));
-            painter.rect_filled(bin, CornerRadius::same(2), pal.bg_elevated);
-            painter.rect_stroke(bin, CornerRadius::same(2), thin_sec, StrokeKind::Inside);
-            painter.line_segment(
-                [
-                    Pos2::new(bin.left() - 2.0, bin.top() - 2.0),
-                    Pos2::new(bin.right() + 2.0, bin.top() - 2.0),
-                ],
-                thin_sec,
-            );
-            // Lightning bolt inside bin
-            let bolt = vec![
-                Pos2::new(bin.center().x + 1.5, bin.top() + 2.0),
-                Pos2::new(bin.center().x - 2.0, bin.center().y + 0.5),
-                Pos2::new(bin.center().x + 1.0, bin.center().y + 0.5),
-                Pos2::new(bin.center().x - 1.5, bin.bottom() - 2.0),
-            ];
-            painter.add(egui::Shape::line(bolt, Stroke::new(1.4_f32, pal.warning)));
-            // Flame dot for Shift+Del
-            painter.circle_filled(
-                Pos2::new(bin.right() + 5.0, bin.bottom() - 4.0),
-                4.5,
-                pal.danger,
-            );
-            painter.circle_filled(
-                Pos2::new(bin.right() + 5.0, bin.bottom() - 3.0),
-                2.2,
-                pal.warning,
-            );
-        }
-        MiniGraphic::UndoRedo => {
-            let undo_s = Stroke::new(1.6_f32, pal.success);
-            let redo_s = Stroke::new(1.6_f32, pal.accent);
-            // Left green undo curve
-            let lx = c.x - 11.0;
-            painter.add(egui::Shape::line(
-                vec![
-                    Pos2::new(lx - 6.0, c.y - 3.0),
-                    Pos2::new(lx + 4.0, c.y - 3.0),
-                    Pos2::new(lx + 4.0, c.y + 5.0),
-                    Pos2::new(lx - 2.0, c.y + 5.0),
-                ],
-                undo_s,
-            ));
-            painter.line_segment(
-                [
-                    Pos2::new(lx - 2.5, c.y - 6.0),
-                    Pos2::new(lx - 6.0, c.y - 3.0),
-                ],
-                undo_s,
-            );
-            painter.line_segment(
-                [Pos2::new(lx - 2.5, c.y), Pos2::new(lx - 6.0, c.y - 3.0)],
-                undo_s,
-            );
-            // Right blue redo curve
-            let rx = c.x + 11.0;
-            painter.add(egui::Shape::line(
-                vec![
-                    Pos2::new(rx + 6.0, c.y - 3.0),
-                    Pos2::new(rx - 4.0, c.y - 3.0),
-                    Pos2::new(rx - 4.0, c.y + 5.0),
-                    Pos2::new(rx + 2.0, c.y + 5.0),
-                ],
-                redo_s,
-            ));
-            painter.line_segment(
-                [
-                    Pos2::new(rx + 2.5, c.y - 6.0),
-                    Pos2::new(rx + 6.0, c.y - 3.0),
-                ],
-                redo_s,
-            );
-            painter.line_segment(
-                [Pos2::new(rx + 2.5, c.y), Pos2::new(rx + 6.0, c.y - 3.0)],
-                redo_s,
-            );
-        }
-        MiniGraphic::TerminalBox => {
-            let term = Rect::from_center_size(c, Vec2::new(42.0, 20.0));
-            painter.rect_filled(term, CornerRadius::same(4), pal.bg_input);
-            painter.rect_stroke(
-                term,
-                CornerRadius::same(4),
-                Stroke::new(1.1_f32, pal.accent),
-                StrokeKind::Inside,
-            );
-            painter.text(
-                Pos2::new(term.left() + 7.0, c.y),
-                Align2::LEFT_CENTER,
-                ">_",
-                FontId::monospace(10.5),
-                pal.success,
-            );
-        }
-        MiniGraphic::Funnel => {
-            let pts = vec![
-                Pos2::new(c.x - 10.0, c.y - 7.0),
-                Pos2::new(c.x + 10.0, c.y - 7.0),
-                Pos2::new(c.x + 2.5, c.y + 1.0),
-                Pos2::new(c.x + 2.5, c.y + 8.0),
-                Pos2::new(c.x - 2.5, c.y + 6.0),
-                Pos2::new(c.x - 2.5, c.y + 1.0),
-                Pos2::new(c.x - 10.0, c.y - 7.0),
-            ];
-            painter.add(egui::Shape::line(pts, accent_s));
-        }
-        MiniGraphic::SpeedSearch => {
-            // Speed lines on left + glowing magnifier
-            for dy in [-4.0_f32, 0.0, 4.0] {
-                painter.line_segment(
-                    [
-                        Pos2::new(c.x - 18.0, c.y + dy),
-                        Pos2::new(c.x - 10.0, c.y + dy),
-                    ],
-                    Stroke::new(1.2_f32, pal.accent),
-                );
-            }
-            let mc = Pos2::new(c.x + 2.0, c.y - 1.5);
-            painter.circle_filled(mc, 6.0, pal.accent_soft);
-            painter.circle_stroke(mc, 6.0, accent_s);
-            painter.line_segment([mc + Vec2::splat(4.3), mc + Vec2::splat(9.0)], accent_s);
-        }
-        MiniGraphic::CmdPopup => {
-            let pop = Rect::from_center_size(c, Vec2::new(42.0, 22.0));
-            painter.rect_filled(pop, CornerRadius::same(4), pal.bg_input);
-            painter.rect_stroke(
-                pop,
-                CornerRadius::same(4),
-                Stroke::new(1.0_f32, pal.accent),
-                StrokeKind::Inside,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(pop.left() + 4.0, pop.top() + 7.0),
-                    Pos2::new(pop.right() - 4.0, pop.top() + 7.0),
-                ],
-                muted_s,
-            );
-            let bar1 = Rect::from_min_size(pop.min + Vec2::new(4.0, 10.0), Vec2::new(26.0, 3.0));
-            let bar2 = Rect::from_min_size(pop.min + Vec2::new(4.0, 15.0), Vec2::new(18.0, 3.0));
-            painter.rect_filled(bar1, CornerRadius::same(1), pal.accent);
-            painter.rect_filled(bar2, CornerRadius::same(1), pal.border);
-        }
-        MiniGraphic::SettingsSwatches => {
-            // Mini gear + 3 theme color dots
-            let gc = Pos2::new(c.x - 13.0, c.y);
-            painter.circle_stroke(gc, 4.5, thin_sec);
-            painter.circle_filled(gc, 1.8, pal.text_secondary);
-            for (i, col) in [pal.accent, pal.success, pal.warning].iter().enumerate() {
-                painter.circle_filled(Pos2::new(c.x + 2.0 + (i as f32) * 9.0, c.y), 3.3, *col);
-            }
-        }
-        MiniGraphic::ViewGrid => {
-            // 2x2 crisp thumbnail squares with accent highlight
-            let sz = 9.0;
-            let g = 3.0;
-            for gy in 0..2 {
-                for gx in 0..2 {
-                    let x = c.x - (sz + g * 0.5) + (gx as f32) * (sz + g);
-                    let y = c.y - (sz + g * 0.5) + (gy as f32) * (sz + g);
-                    let sq = Rect::from_min_size(Pos2::new(x, y), Vec2::splat(sz));
-                    let active = gx == 0 && gy == 0;
-                    painter.rect_filled(
-                        sq,
-                        CornerRadius::same(2),
-                        if active {
-                            pal.accent_soft
-                        } else {
-                            pal.bg_input
-                        },
-                    );
-                    painter.rect_stroke(
-                        sq,
-                        CornerRadius::same(2),
-                        Stroke::new(1.0_f32, if active { pal.accent } else { pal.border }),
-                        StrokeKind::Inside,
-                    );
-                }
-            }
-        }
-        MiniGraphic::DedupBoxes => {
-            // Two overlapping identical document cards with green checkmark accent
-            let a = Rect::from_min_size(Pos2::new(c.x - 16.0, c.y - 9.0), Vec2::new(15.0, 16.0));
-            let b = Rect::from_min_size(Pos2::new(c.x - 3.0, c.y - 6.0), Vec2::new(15.0, 16.0));
-            painter.rect_filled(a, CornerRadius::same(2), pal.bg_input);
-            painter.rect_stroke(a, CornerRadius::same(2), thin_sec, StrokeKind::Inside);
-            painter.rect_filled(b, CornerRadius::same(2), pal.accent_soft);
-            painter.rect_stroke(
-                b,
-                CornerRadius::same(2),
-                Stroke::new(1.1_f32, pal.warning),
-                StrokeKind::Inside,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(b.left() + 3.0, b.center().y),
-                    Pos2::new(b.right() - 3.0, b.center().y),
-                ],
-                Stroke::new(1.2_f32, pal.warning),
-            );
-        }
-        MiniGraphic::QuickLookBox => {
-            // Crisp preview frame with mountain photo silhouette + magnifying gleam
-            let fr = Rect::from_center_size(c, Vec2::new(38.0, 22.0));
-            painter.rect_filled(fr, CornerRadius::same(4), pal.bg_input);
-            painter.rect_stroke(
-                fr,
-                CornerRadius::same(4),
-                Stroke::new(1.2_f32, pal.accent),
-                StrokeKind::Inside,
-            );
-            let mtn = vec![
-                Pos2::new(fr.left() + 4.0, fr.bottom() - 3.0),
-                Pos2::new(fr.left() + 13.0, fr.top() + 8.0),
-                Pos2::new(fr.left() + 20.0, fr.bottom() - 6.0),
-                Pos2::new(fr.left() + 26.0, fr.top() + 10.0),
-                Pos2::new(fr.right() - 4.0, fr.bottom() - 3.0),
-            ];
-            painter.add(egui::Shape::line(mtn, Stroke::new(1.3_f32, pal.success)));
-            painter.circle_filled(
-                Pos2::new(fr.right() - 9.0, fr.top() + 6.5),
-                2.2,
-                pal.warning,
-            );
-        }
-        MiniGraphic::DualPane => {
-            let win = Rect::from_center_size(c, Vec2::new(46.0, 22.0));
-            painter.rect_filled(win, CornerRadius::same(4), pal.bg_input);
-            painter.rect_stroke(win, CornerRadius::same(4), thin_sec, StrokeKind::Inside);
-            painter.line_segment(
-                [Pos2::new(c.x, win.top()), Pos2::new(c.x, win.bottom())],
-                Stroke::new(1.2_f32, pal.accent),
-            );
-            // ↔ arrow in center
-            painter.line_segment(
-                [Pos2::new(c.x - 8.0, c.y), Pos2::new(c.x + 8.0, c.y)],
-                accent_s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x - 5.0, c.y - 3.0), Pos2::new(c.x - 8.0, c.y)],
-                accent_s,
-            );
-            painter.line_segment(
-                [Pos2::new(c.x + 5.0, c.y + 3.0), Pos2::new(c.x + 8.0, c.y)],
-                accent_s,
-            );
-        }
-        MiniGraphic::DiffColumns => {
-            let l = Rect::from_min_size(Pos2::new(c.x - 22.0, c.y - 10.0), Vec2::new(19.0, 20.0));
-            let ri = Rect::from_min_size(Pos2::new(c.x + 3.0, c.y - 10.0), Vec2::new(19.0, 20.0));
-            painter.rect_filled(l, CornerRadius::same(3), pal.bg_input);
-            painter.rect_filled(ri, CornerRadius::same(3), pal.bg_input);
-            painter.rect_stroke(l, CornerRadius::same(3), muted_s, StrokeKind::Inside);
-            painter.rect_stroke(ri, CornerRadius::same(3), muted_s, StrokeKind::Inside);
-            // Green / Amber diff bars
-            painter.rect_filled(
-                Rect::from_min_size(l.min + Vec2::new(3.0, 4.0), Vec2::new(13.0, 3.0)),
-                CornerRadius::same(1),
-                pal.success,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(l.min + Vec2::new(3.0, 10.0), Vec2::new(10.0, 3.0)),
-                CornerRadius::same(1),
-                pal.accent,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(ri.min + Vec2::new(3.0, 4.0), Vec2::new(13.0, 3.0)),
-                CornerRadius::same(1),
-                pal.warning,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(ri.min + Vec2::new(3.0, 10.0), Vec2::new(11.0, 3.0)),
-                CornerRadius::same(1),
-                pal.success,
-            );
-        }
-        MiniGraphic::ShelfTray => {
-            // Tray base + 3 tiny collected file cards
-            let tray = vec![
-                Pos2::new(c.x - 22.0, c.y + 2.0),
-                Pos2::new(c.x - 19.0, c.y + 9.0),
-                Pos2::new(c.x + 19.0, c.y + 9.0),
-                Pos2::new(c.x + 22.0, c.y + 2.0),
-            ];
-            painter.add(egui::Shape::line(tray, accent_s));
-            for i in 0..3 {
-                let fx = c.x - 15.0 + (i as f32) * 11.0;
-                let doc = Rect::from_min_size(Pos2::new(fx, c.y - 7.0), Vec2::new(8.0, 11.0));
-                painter.rect_filled(doc, CornerRadius::same(2), pal.bg_elevated);
-                painter.rect_stroke(doc, CornerRadius::same(2), thin_sec, StrokeKind::Inside);
-            }
-        }
-        MiniGraphic::InspectorPane => {
-            let win = Rect::from_center_size(c, Vec2::new(46.0, 22.0));
-            painter.rect_filled(win, CornerRadius::same(4), pal.bg_input);
-            painter.rect_stroke(win, CornerRadius::same(4), thin_sec, StrokeKind::Inside);
-            let side = Rect::from_min_max(
-                Pos2::new(win.right() - 16.0, win.top() + 1.0),
-                Pos2::new(win.right() - 1.0, win.bottom() - 1.0),
-            );
-            painter.rect_filled(side, CornerRadius::same(2), pal.accent_soft);
-            painter.line_segment(
-                [
-                    Pos2::new(side.left(), win.top()),
-                    Pos2::new(side.left(), win.bottom()),
-                ],
-                Stroke::new(1.1_f32, pal.accent),
-            );
-            painter.circle_filled(
-                Pos2::new(side.center().x, side.top() + 6.5),
-                2.5,
-                pal.accent,
-            );
-        }
-        MiniGraphic::WhaleBars => {
-            // Red, Amber, Blue horizontal heat bars
-            let bars = [
-                (pal.danger, 44.0, -6.5_f32),
-                (pal.warning, 30.0, 0.0_f32),
-                (pal.accent, 18.0, 6.5_f32),
-            ];
-            for (col, w, dy) in bars {
-                let br =
-                    Rect::from_min_size(Pos2::new(c.x - 22.0, c.y + dy - 2.0), Vec2::new(w, 4.0));
-                painter.rect_filled(br, CornerRadius::same(2), col);
-            }
-        }
-        MiniGraphic::Eye => {
-            let w = 13.0;
-            let h = 7.0;
-            let top = vec![
-                Pos2::new(c.x - w, c.y),
-                Pos2::new(c.x - w * 0.45, c.y - h),
-                Pos2::new(c.x + w * 0.45, c.y - h),
-                Pos2::new(c.x + w, c.y),
-            ];
-            let bot = vec![
-                Pos2::new(c.x - w, c.y),
-                Pos2::new(c.x - w * 0.45, c.y + h),
-                Pos2::new(c.x + w * 0.45, c.y + h),
-                Pos2::new(c.x + w, c.y),
-            ];
-            painter.add(egui::Shape::line(top, accent_s));
-            painter.add(egui::Shape::line(bot, accent_s));
-            painter.circle_filled(c, 3.6, pal.accent);
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ThemeMode;
 
     #[test]
-    fn both_profiles_show_current_keys_and_only_classic_has_old_bindings() {
+    fn only_current_bindings_are_listed_once() {
         for lang in Language::ALL {
             let t = crate::i18n::strings(lang);
-            for classic in [false, true] {
-                let cards = shortcut_cards(t, classic, lang);
-                let find = |key: &str| {
-                    cards
-                        .iter()
-                        .flat_map(|c| &c.rows)
-                        .find(|r| r.keys == key)
-                        .map(|r| r.label)
-                };
-                for shortcut in [
-                    "F1 / ?",
-                    "Ctrl+K",
-                    "Alt+W",
-                    "Alt+A",
-                    "Alt+N",
-                    "Alt+M",
-                    "Alt+S",
-                    "Ctrl+N",
-                    "Ctrl+Shift+T",
-                    "Ctrl+Shift+Tab",
-                ] {
-                    assert!(find(shortcut).is_some(), "{shortcut}");
-                }
-                assert_eq!(find("Ctrl+5"), Some(t.view_photos));
-                assert_eq!(
-                    find("Alt+T"),
-                    Some(if classic {
-                        t.ctx_open_powershell
-                    } else {
-                        t.ctx_open_terminal
-                    })
-                );
-                for key in [
-                    "F6",
-                    "Ctrl+Shift+F",
-                    "Ctrl+Shift+R",
-                    "Ctrl+Shift+M",
-                    "Alt+Shift+T",
-                    "Ctrl+Shift+Z",
-                ] {
-                    assert_eq!(find(key).is_some(), classic, "{key}");
+            let sheet = shortcuts(t, lang);
+            let keys: Vec<_> = sheet
+                .tips
+                .iter()
+                .chain(sheet.columns.iter().flatten())
+                .map(|r| r.0)
+                .collect();
+            let unique = keys.iter().collect::<std::collections::HashSet<_>>();
+            assert_eq!(keys.len(), unique.len());
+            for k in [
+                "Alt",
+                "Ctrl+K",
+                "Alt+W",
+                "Alt+A",
+                "Alt+N",
+                "Alt+M",
+                "Alt+S",
+                "Ctrl+N",
+                "Ctrl+Shift+T",
+                "Ctrl+Shift+Tab",
+                "Ctrl+5",
+                "Ctrl+C",
+                "Ctrl+X",
+                "Ctrl+V",
+            ] {
+                assert!(keys.contains(&k), "{k}");
+            }
+            for k in [
+                "F6",
+                "Alt+F1",
+                "Ctrl+Shift+P",
+                "Ctrl+Shift+F",
+                "Ctrl+Shift+S",
+                "Ctrl+Shift+A",
+                "Ctrl+Shift+R",
+                "Ctrl+Shift+M",
+                "Ctrl+Shift+W",
+                "Ctrl+Alt+N",
+                "Ctrl+`",
+                "Ctrl+Shift+`",
+                "Alt+Shift+T",
+                "Ctrl+Shift+Z",
+            ] {
+                assert!(!keys.contains(&k), "{k}");
+            }
+            assert!(sheet.columns[0].contains(&("Alt+T", t.alt_tools[5])));
+        }
+    }
+
+    #[test]
+    fn all_labels_and_keys_fit_on_one_page_in_every_language() {
+        let ctx = egui::Context::default();
+        crate::win::fonts::configure_windows_fonts(&ctx);
+        let mut state = HotkeyOverlayState { open: true };
+        for size in [
+            vec2(1340.0, 840.0),
+            vec2(1165.0, 788.0),
+            vec2(820.0, 500.0),
+            vec2(640.0, 400.0),
+            vec2(1024.0, 600.0),
+        ] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            for language in Language::ALL {
+                let t = crate::i18n::strings(language);
+                for theme in [ThemeMode::CleanLight, ThemeMode::VeloDark] {
+                    let palette = Palette::for_mode(theme);
+                    let mut frame = || {
+                        ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                show_hotkey_overlay(ctx, &palette, t, &mut state, language);
+                            },
+                        )
+                    };
+                    // Allow the modal area to finish its initial sizing pass.
+                    let _ = frame();
+                    let output = frame();
+                    let sheet = shortcuts(t, language);
+                    let bounds = Layout::new(screen, &sheet).bounds;
+                    assert!(screen.contains_rect(bounds));
+                    let mut expected = vec![t.hk_title, t.hk_footer_hint];
+                    expected.extend(sheet.titles);
+                    for &(key, label) in sheet.columns.iter().flatten().chain(sheet.tips.iter()) {
+                        expected.extend([key, label]);
+                    }
+                    let mut shown: Vec<(&str, Rect)> = Vec::new();
+                    for clipped in &output.shapes {
+                        let egui::Shape::Text(text) = &clipped.shape else {
+                            continue;
+                        };
+                        let name = text.galley.text();
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        assert!(
+                            bounds.contains_rect(rect) && clipped.clip_rect.contains_rect(rect),
+                            "{language:?}, theme={theme:?}, {size:?}, clipped {name:?}: {rect:?}"
+                        );
+                        for &(other, previous) in &shown {
+                            assert!(!previous.intersects(rect),"{language:?}, theme={theme:?}, {size:?}: {name:?} overlaps {other:?}");
+                        }
+                        shown.push((name, rect));
+                    }
+                    let mut actual = shown.iter().map(|row| row.0).collect::<Vec<_>>();
+                    actual.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(actual, expected, "{language:?}, theme={theme:?}, {size:?}");
                 }
             }
         }

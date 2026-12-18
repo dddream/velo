@@ -91,15 +91,16 @@ pub fn spawn_dir_scan(
                     ctx.request_repaint();
                     // Remote .git probes must not delay either the UI or scan completion.
                     if !cancel.load(Ordering::Relaxed) {
-                        if let Some(branch) = super::git_info::detect_git_branch(&dir) {
-                            let _ = tx.send(ScanEvent::GitBranch {
-                                pane,
-                                tab_id,
-                                gen,
-                                branch: Some(branch),
-                            });
-                            ctx.request_repaint();
-                        }
+                        // A live refresh keeps the previous badge during enumeration.
+                        // Publish None too, so removing .git also clears the badge.
+                        let branch = super::git_info::detect_git_branch(&dir);
+                        let _ = tx.send(ScanEvent::GitBranch {
+                            pane,
+                            tab_id,
+                            gen,
+                            branch,
+                        });
+                        ctx.request_repaint();
                     }
                 }
             }

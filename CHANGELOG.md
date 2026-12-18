@@ -13,6 +13,21 @@ All notable changes to **Velo** are documented in this file.
 
 ## English
 
+### [v0.7.1] — 2026-12-18
+
+#### Keyboard shortcuts
+
+- Velo uses one set of shortcuts for all installations. You can keep your `velo.toml`. The old aliases and layout selector have been removed.
+- `Alt+T` opens a choice of PowerShell or CMD. `Alt+S` shows or hides the shelf, even with files selected. Right-click selected files and choose **Add to Shelf** to collect them.
+- Press `F1` or `?` to see the [shortcut guide](README.md#keyboard-shortcuts) on one page without scrolling. Hold `Alt` for key hints or press `Ctrl+K` to search for a command.
+
+#### Folder refresh
+
+- Fixed file list flicker in frequently updated folders, including the Windows user folder. Velo keeps the current list visible until the new items are scanned and sorted.
+- Velo combines repeated change notifications, keeps the selection on the same files and preserves thumbnails for unchanged items.
+
+---
+
 ### [v0.7.0] — 2026-12-17
 
 #### Keyboard shortcuts
@@ -23,7 +38,7 @@ All notable changes to **Velo** are documented in this file.
 - In Simple, `Alt+T` offers PowerShell or CMD. `Alt+S` shows or hides the shelf, even with files selected. Right-click selected files and choose **Add to Shelf** to collect them.
 - Classic keeps all 0.6 shortcuts alongside the new keys. `Alt+T` opens PowerShell directly. `Alt+S` adds selected items to the shelf. With no selection, it shows or hides the shelf.
 
-[Compare the two layouts](README.md#keyboard-shortcuts)
+[Compare the two layouts in v0.7.0](https://github.com/dddream/velo/blob/v0.7.0/README.md#keyboard-shortcuts)
 
 ---
 
@@ -145,6 +160,21 @@ All notable changes to **Velo** are documented in this file.
 
 本文件記錄 **Velo** 每個版本的新增功能、效能優化與重要修復。
 
+### [v0.7.1] — 2026-12-18
+
+#### 快捷鍵
+
+- Velo 統一使用一套快捷鍵。可以繼續使用原有的 `velo.toml`。已移除舊版替代按鍵和配置選項。
+- 按 `Alt+T` 可選擇 PowerShell 或 CMD。即使已選取檔案，按 `Alt+S` 也只會顯示或隱藏暫存架。要加入檔案，請在選取項目上按右鍵，再選「加入暫存架」。
+- 按 `F1` 或 `?` 即可在一頁內查看[快捷鍵速查表](README.md#常用快捷鍵速查)，無須捲動。按住 `Alt` 可顯示按鍵提示。按 `Ctrl+K` 可搜尋指令。
+
+#### 資料夾更新
+
+- 修正檔案清單在 Windows 使用者資料夾等頻繁更新的目錄中閃爍的問題。Velo 會保留目前清單，直至新清單完成掃描及排序。
+- Velo 會合併重複的變更通知，保留已選取的檔案及未變更項目的縮圖。
+
+---
+
 ### [v0.7.0] — 2026-12-17
 
 #### 快捷鍵
@@ -155,7 +185,7 @@ All notable changes to **Velo** are documented in this file.
 - 精簡版按 `Alt+T` 可選取 PowerShell 或 CMD。即使已選取檔案，`Alt+S` 也只會顯示或隱藏暫存架。如要加入檔案，請在選取項目上按右鍵，再選取「加入暫存架」。
 - 傳統版保留 0.6 的所有快捷鍵，並加入新快捷鍵。按 `Alt+T` 可直接開啟 PowerShell。按 `Alt+S` 可將選取項目加入暫存架。沒有選取項目時，按 `Alt+S` 可顯示或隱藏暫存架。
 
-[查看兩版快捷鍵對照表](README.md#常用快捷鍵速查)
+[查看 v0.7.0 的兩版快捷鍵對照表](https://github.com/dddream/velo/blob/v0.7.0/README.md#常用快捷鍵速查)
 
 ---
 

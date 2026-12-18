@@ -118,12 +118,7 @@ pub(super) fn build_tabs(saved: &[SavedTab], next_id: &mut u64, dirs_first: bool
     tabs
 }
 
-pub(super) fn shortcut(
-    key: egui::Key,
-    shift: bool,
-    classic: bool,
-    pane: &PaneState,
-) -> Option<AppAction> {
+pub(super) fn shortcut(key: egui::Key, shift: bool, pane: &PaneState) -> Option<AppAction> {
     use egui::Key;
     if key == Key::T {
         return Some(if shift {
@@ -135,18 +130,8 @@ pub(super) fn shortcut(
             }
         });
     }
-    if classic && shift && key == Key::S {
-        return Some(AppAction::OpenWorkspaces);
-    }
-    if classic && shift && key == Key::A {
-        return Some(AppAction::FindTab);
-    }
-    if key == Key::P && (!shift || classic) {
-        return Some(if shift {
-            AppAction::OpenCommandPalette
-        } else {
-            AppAction::FindFolder
-        });
+    if key == Key::P && !shift {
+        return Some(AppAction::FindFolder);
     }
     if key == Key::Tab {
         let count = pane.tabs.len();
@@ -299,33 +284,29 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_do_not_confuse_reopen_with_new_or_finder_with_select_all() {
+    fn tab_shortcuts_match_only_supported_combinations() {
         let p = pane();
         for (key, shift, expected) in [
             (egui::Key::T, true, "reopen"),
             (egui::Key::T, false, "new"),
-            (egui::Key::A, true, "tabs"),
+            (egui::Key::A, true, "pass"),
             (egui::Key::A, false, "pass"),
             (egui::Key::P, false, "folders"),
-            (egui::Key::S, true, "workspaces"),
+            (egui::Key::P, true, "pass"),
+            (egui::Key::S, true, "pass"),
             (egui::Key::Tab, false, "next"),
             (egui::Key::Tab, true, "back"),
         ] {
-            let actual = match shortcut(key, shift, true, &p) {
+            let actual = match shortcut(key, shift, &p) {
                 Some(AppAction::ReopenTab) => "reopen",
                 Some(AppAction::NewTab { .. }) => "new",
-                Some(AppAction::FindTab) => "tabs",
                 Some(AppAction::FindFolder) => "folders",
-                Some(AppAction::OpenWorkspaces) => "workspaces",
                 Some(AppAction::SwitchTab { index: 2, .. }) => "next",
                 Some(AppAction::SwitchTab { index: 0, .. }) => "back",
                 None => "pass",
                 other => panic!("{other:?}"),
             };
             assert_eq!(actual, expected);
-            if shift && matches!(key, egui::Key::S | egui::Key::A | egui::Key::P) {
-                assert!(shortcut(key, true, false, &p).is_none());
-            }
         }
     }
 
